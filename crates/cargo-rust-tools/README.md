@@ -49,11 +49,11 @@ warning.
 |---|---|
 | `CARGO_RUST=0` | build without the store |
 | `CARGO_RUST=stock` | run the toolchain's own Cargo |
-| `cargo-rust.enabled = false` | turn sharing off in a configuration; units restored from the store are rebuilt |
+| `cargo-rust.enabled = false` | turn sharing off in a configuration; units restored from the store are rebuilt (see Limits) |
 | `cargo-rust.private-profiles` | profiles never shared, `["dist"]` by default: builds that ship do not depend on the store |
 | `cargo rust status` | whether cargo-rust is installed, and the store used here |
 | `cargo rust sources <program>` | the units linked into a program, and the checkout and commit each was built in |
-| `cargo rust clear --yes` | empty the store used here; the units checkouts restored from it are rebuilt by their next build |
+| `cargo rust clear --yes` | empty the store used here; the units checkouts restored from it are rebuilt by their next build of the same profile and target (see Limits) |
 
 `cargo clean` removes the checkout's build directory only; the store is
 kept. `<build-dir>/cargo-rust/last-build.json` counts the units the last
@@ -83,6 +83,17 @@ not stored.
   environment variables they read without telling rustc are not covered,
   as with Cargo, which does not rebuild when they change either.
 - Build scripts run in every checkout.
+- Units restored from a store that was emptied or turned off are rebuilt
+  by removing their outputs before the build; outputs that cannot be
+  removed are used as they are, with a warning, and removed by a later
+  build.
+- Path packages are hashed relative to the checkout root, found from the
+  workspace, the path dependencies its members declare and the packages
+  resolved. A path package reached only through a dependency that `-p`
+  leaves out can move the root, and give units other names.
+- On Windows the store and the build directory are taken to be on the same
+  volume when they are under the same drive or share; volumes mounted in
+  folders are not told apart.
 - A crate restored from the store has no incremental cache in this
   checkout, unless the checkout compiled it before: rustc ties the cache
   to the checkout's paths. The first edit

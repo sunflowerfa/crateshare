@@ -252,11 +252,16 @@ fn read_id(path: &Path) -> io::Result<String> {
 }
 
 impl Entry {
-    /// The entry in `dir`, if its manifest can be read and is of this format.
+    /// The entry in `dir`, if its manifest can be read, is of this format
+    /// and has the keys the entry is stored under.
     pub fn load(dir: &Path) -> Option<Entry> {
         let manifest = fs::read(dir.join("manifest.json")).ok()?;
         let manifest: Manifest = serde_json::from_slice(&manifest).ok()?;
-        (manifest.format == crate::FORMAT).then(|| Entry {
+        let name = |p: Option<&Path>| p?.file_name()?.to_str().map(str::to_owned);
+        let in_place = manifest.format == crate::FORMAT
+            && name(Some(dir))? == manifest.entry_key().to_hex()
+            && name(dir.parent().and_then(Path::parent))? == manifest.pre_key;
+        in_place.then(|| Entry {
             dir: dir.to_path_buf(),
             manifest,
         })
@@ -409,6 +414,16 @@ mod tests {
         staging.add_file("libx.rlib", &src).unwrap();
         assert!(store.publish(staging, &m).unwrap().1);
         assert!(Entry::load(&entry.dir).is_some_and(|e| e.intact()));
+        // 清单能读、产物也对，但键和所在位置不符：同样不认
+        let mut wrong = m.clone();
+        wrong.pre_key = KeyHasher::new("t").str("other").finish().to_hex();
+        make_writable(&manifest_path).unwrap();
+        fs::write(&manifest_path, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        assert!(Entry::load(&entry.dir).is_none());
+        assert!(store.entries(&pk).iter().all(|e| e.dir != entry.dir));
+        let staging = store.stage().unwrap();
+        staging.add_file("libx.rlib", &src).unwrap();
+        assert!(store.publish(staging, &m).unwrap().1);
         // 不同输入：另一个条目
         let staging = store.stage().unwrap();
         staging.add_file("libx.rlib", &src).unwrap();

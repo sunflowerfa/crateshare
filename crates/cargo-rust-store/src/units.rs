@@ -57,7 +57,9 @@ pub fn load_units(path: &Path) -> Units {
 
 /// Changes the records at `path` with `change`, holding a lock: builds of
 /// other profiles or targets in the same build directory run alongside and
-/// change them too. The records are written atomically.
+/// change them too. The records are written atomically. Records that cannot
+/// be read, or a lock that cannot be taken, are an error: writing anyway
+/// could lose the records of units restored from a store.
 pub fn update_units<T>(path: &Path, change: impl FnOnce(&mut Units) -> T) -> io::Result<T> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -67,13 +69,17 @@ pub fn update_units<T>(path: &Path, change: impl FnOnce(&mut Units) -> T) -> io:
         .truncate(false)
         .write(true)
         .open(path.with_extension("lock"))?;
-    // 不支持锁的文件系统上照样写，最多丢掉同时写的另一份记录
     #[expect(
         clippy::disallowed_methods,
-        reason = "the records degrade to no locking where locks are unsupported"
+        reason = "a lock that cannot be taken is reported, not worked around"
     )]
-    let _ = lock.lock();
-    let mut units = load_units(path);
+    lock.lock()?;
+    let mut units: Units = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| io::Error::other(format!("cannot read `{}`: {e}", path.display())))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Units::new(),
+        Err(e) => return Err(e),
+    };
     let result = change(&mut units);
     let tmp = path.with_extension(format!("json.{}", std::process::id()));
     fs::write(&tmp, serde_json::to_vec(&units)?)?;
@@ -106,5 +112,9 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(load_units(&path).len(), 160);
+        // 读不出来的记录不覆盖
+        fs::write(&path, "{").unwrap();
+        assert!(update_units(&path, |_| ()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{");
     }
 }

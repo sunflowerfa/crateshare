@@ -1201,18 +1201,37 @@ static METADATA_ROOT: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
 /// store that is gone (emptied by `cargo rust clear`, of an older format, or
 /// no longer configured), so cargo restores them again or compiles them.
 /// Units recorded before origins were, that came from a store, are treated
-/// alike. A unit whose outputs cannot all be removed keeps its record, to be
-/// tried again by the next build.
+/// alike. Only the units of the profile and targets of this build are
+/// looked at: cargo lets builds of others run alongside. A unit whose
+/// outputs cannot all be removed keeps its record, to be tried again by the
+/// next build, and is used as it is, with a warning.
 fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
     let build = bcx.ws.build_dir().into_path_unlocked();
     let path = build.join("cargo-rust").join("units.json");
     if !path.exists() {
         return;
     }
+    // 只动这次构建的档位、目标目录：别的档位可能正在并行构建，由它自己的构建来清
+    let profile = bcx.profiles.get_dir_name();
+    let mut dirs = vec![profile.to_string()];
+    for kind in &bcx.build_config.requested_kinds {
+        if !kind.is_host() {
+            dirs.push(format!("{}/{profile}", bcx.target_data.short_name(kind)));
+        }
+    }
+    let ours = |rel: &str| {
+        dirs.iter().any(|d| {
+            rel.strip_prefix(d.as_str())
+                .is_some_and(|r| r.starts_with('/'))
+        })
+    };
     let current = store_dir.and_then(Store::id_of);
     let kept = update_units(&path, |units| {
         let mut kept = Vec::new();
         units.retain(|rel, record| {
+            if !ours(rel) {
+                return true;
+            }
             let stale = match &record.origin {
                 Origin::Compiled => false,
                 Origin::Restored(id) => current.as_ref() != Some(id),
