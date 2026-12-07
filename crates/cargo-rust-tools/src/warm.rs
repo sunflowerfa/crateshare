@@ -5,27 +5,32 @@
 //! One runs at a time per build directory, and takes the units listed while
 //! it runs too. Each unit is compiled holding the lock Cargo holds while it
 //! builds, with its restored outputs moved aside and put back after, so
-//! builds never see what this rustc writes. A unit whose outputs changed
-//! since it was restored was compiled again by a build, with its cache, and
-//! is skipped. A build about to start leaves `warm.stop` (see the launcher):
-//! the unit being compiled is given up, its outputs put back, and what is
-//! left is warmed after that build.
+//! builds never see what this rustc writes; a journal lets the next build,
+//! or the next `warm`, put them back if this one is killed. A unit whose
+//! outputs changed since it was restored was compiled again by a build,
+//! with its cache, and is skipped.
+//!
+//! A build about to start leaves `warm.stop` (see the launcher). A stop
+//! left after this `warm` started makes it give up the unit being compiled
+//! (with every process rustc started, on Unix), put its outputs back and
+//! end; what is left is warmed after that build. It waits a moment before
+//! the first unit, so that a build run right after the one that started it
+//! takes the lock first.
 
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, SystemTime};
 
-use cargo_rust_store::warm::{WarmUnit, listed};
+use cargo_rust_store::warm::{ASIDE, Journal, WarmUnit, aside_name, listed};
 
 use crate::Result;
 
 /// Set by Cargo for rustc to share its job slots; this rustc runs alone.
 const JOBSERVER_ENV: &[&str] = &["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
 
-/// Appended to the name of a restored output while it is moved aside.
-const ASIDE: &str = ".cargo-rust-warm";
+/// How long to leave builds run right after the one that started `warm`.
+const GRACE: Duration = Duration::from_secs(2);
 
 /// What happened to one unit.
 enum Done {
@@ -35,10 +40,42 @@ enum Done {
     Stopped,
 }
 
+/// A stop asked by builds started after this `warm`.
+struct Stop {
+    file: PathBuf,
+    since: SystemTime,
+}
+
+impl Stop {
+    fn asked(&self) -> bool {
+        fs::metadata(&self.file)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t >= self.since)
+    }
+
+    /// Waits `d`; `true` when a stop is asked meanwhile.
+    fn wait(&self, d: Duration) -> bool {
+        let step = Duration::from_millis(100);
+        let mut waited = Duration::ZERO;
+        while waited < d {
+            if self.asked() {
+                return true;
+            }
+            std::thread::sleep(step);
+            waited += step;
+        }
+        self.asked()
+    }
+}
+
 pub fn warm(build: &Path) -> Result<()> {
+    let since = SystemTime::now();
     let dir = build.join("cargo-rust");
     let queue = dir.join("warm");
-    let stop = dir.join("warm.stop");
+    let stop = Stop {
+        file: dir.join("warm.stop"),
+        since,
+    };
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -49,11 +86,16 @@ pub fn warm(build: &Path) -> Result<()> {
         // 已经有一个在预热这个构建目录，新列出的单元它会接着做
         return Ok(());
     }
-    // 上一次叫停留下的标记：叫停它的构建已经结束，才会启动这一次
-    let _ = fs::remove_file(&stop);
+    // 启动之前留下的停止标记属于已经结束或正在等锁的构建，不管它
+    if !stop.asked() {
+        let _ = fs::remove_file(&stop.file);
+    }
     crate::gc::lower_priority();
     let journal = dir.join("warm-journal");
     recover(&journal);
+    if stop.wait(GRACE) {
+        return Ok(());
+    }
     loop {
         let files = listed(&queue);
         if files.is_empty() || !build.is_dir() {
@@ -75,7 +117,6 @@ pub fn warm(build: &Path) -> Result<()> {
                     let _ = fs::rename(&taken, &file);
                 }
                 let _ = fs::remove_file(&taken);
-                let _ = fs::remove_file(&stop);
                 return Ok(());
             }
             let _ = fs::remove_file(&taken);
@@ -84,7 +125,7 @@ pub fn warm(build: &Path) -> Result<()> {
     Ok(())
 }
 
-fn warm_unit(unit: &WarmUnit, journal: &Path, stop: &Path) -> Done {
+fn warm_unit(unit: &WarmUnit, journal_path: &Path, stop: &Stop) -> Done {
     let Some(out_dir) = unit.out_dir() else {
         return Done::Skipped;
     };
@@ -93,42 +134,43 @@ fn warm_unit(unit: &WarmUnit, journal: &Path, stop: &Path) -> Done {
     };
     // 等正在进行的构建结束
     while build_lock.try_lock().is_err() {
-        if stop.exists() {
+        if stop.wait(Duration::from_millis(200)) {
             return Done::Stopped;
         }
-        std::thread::sleep(Duration::from_millis(200));
     }
-    // 拿到锁之后再核一次：构建刚重编过它，就已经有缓存了
-    if !unit.unchanged() || stop.exists() {
-        return if stop.exists() {
-            Done::Stopped
-        } else {
-            Done::Skipped
-        };
+    if stop.asked() {
+        return Done::Stopped;
     }
-    let Some(originals) = files_in(&out_dir) else {
+    // 拿到锁之后再核一次：构建刚重编过它，就已经有缓存了；还有没放回的就先不动
+    if !unit.unchanged() || journal_path.exists() {
+        return Done::Skipped;
+    }
+    let Some(names) = files_in(&out_dir) else {
         return Done::Skipped;
     };
-    if write_journal(journal, &unit.lock, &out_dir, &originals).is_err() {
+    let journal = Journal {
+        lock: unit.lock.clone(),
+        out_dir: out_dir.clone(),
+        names,
+    };
+    if journal.write(journal_path).is_err() {
         return Done::Skipped;
     }
-    let mut aside = Vec::new();
-    for name in &originals {
+    for name in &journal.names {
         if fs::rename(out_dir.join(name), out_dir.join(aside_name(name))).is_err() {
-            put_back(&out_dir, &originals, &aside);
-            let _ = fs::remove_file(journal);
+            journal.recover(journal_path);
             return Done::Skipped;
         }
-        aside.push(name.clone());
     }
     let stopped = run(unit, stop);
-    put_back(&out_dir, &originals, &aside);
-    let _ = fs::remove_file(journal);
+    // 放不回去就留着日志，下一次构建开始前接着放
+    journal.recover(journal_path);
+    drop(build_lock);
     if stopped { Done::Stopped } else { Done::Warmed }
 }
 
 /// Runs rustc; `true` when it was stopped for a build.
-fn run(unit: &WarmUnit, stop: &Path) -> bool {
+fn run(unit: &WarmUnit, stop: &Stop) -> bool {
     let mut rustc = Command::new(&unit.program);
     rustc.args(&unit.args);
     for name in JOBSERVER_ENV {
@@ -143,6 +185,12 @@ fn run(unit: &WarmUnit, stop: &Path) -> bool {
     if let Some(cwd) = &unit.cwd {
         rustc.current_dir(cwd);
     }
+    #[cfg(unix)]
+    {
+        // 自成一个进程组：叫停时连同它起的链接器一起停下
+        use std::os::unix::process::CommandExt;
+        rustc.process_group(0);
+    }
     let Ok(mut child) = rustc
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -156,17 +204,35 @@ fn run(unit: &WarmUnit, stop: &Path) -> bool {
             Ok(Some(_)) | Err(_) => return false,
             Ok(None) => {}
         }
-        if stop.exists() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return true;
+        if stop.wait(Duration::from_millis(100)) {
+            return stop_all(&mut child);
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
+/// Stops rustc and what it started; `true` once they are gone.
+#[cfg(unix)]
+fn stop_all(child: &mut Child) -> bool {
+    if let Ok(group) = i32::try_from(child.id()) {
+        // SAFETY: a libc call signalling the process group made for rustc.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+    }
+    let _ = child.wait();
+    true
+}
+
+/// On Windows the processes rustc started cannot all be told apart: rustc
+/// is left to finish, then `warm` stops.
+#[cfg(not(unix))]
+fn stop_all(child: &mut Child) -> bool {
+    let _ = child.wait();
+    true
+}
+
 /// The regular files in `dir`, none of them moved aside.
-fn files_in(dir: &Path) -> Option<Vec<OsString>> {
+fn files_in(dir: &Path) -> Option<Vec<std::ffi::OsString>> {
     let mut names = Vec::new();
     for entry in fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
@@ -175,7 +241,7 @@ fn files_in(dir: &Path) -> Option<Vec<OsString>> {
         }
         let name = entry.file_name();
         if name.to_string_lossy().ends_with(ASIDE) {
-            // 上次中断留下的：先恢复了再说
+            // 上次中断留下的：等恢复了再说
             return None;
         }
         names.push(name);
@@ -183,136 +249,23 @@ fn files_in(dir: &Path) -> Option<Vec<OsString>> {
     Some(names)
 }
 
-fn aside_name(name: &OsString) -> OsString {
-    let mut aside = name.clone();
-    aside.push(ASIDE);
-    aside
-}
-
-/// Removes what rustc wrote in `out_dir` and moves back the outputs moved
-/// aside, over what rustc wrote in their place.
-fn put_back(out_dir: &Path, originals: &[OsString], aside: &[OsString]) {
-    if let Ok(entries) = fs::read_dir(out_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let is_file = entry.file_type().is_ok_and(|t| t.is_file());
-            if is_file && !originals.contains(&name) && !name.to_string_lossy().ends_with(ASIDE) {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-    }
-    for name in aside {
-        let _ = fs::rename(out_dir.join(aside_name(name)), out_dir.join(name));
-    }
-}
-
-/// Records the outputs being moved aside, so they are put back if this
-/// process ends before it does: the lock, the output directory, then the
-/// file names, one per line.
-fn write_journal(
-    journal: &Path,
-    lock: &str,
-    out_dir: &Path,
-    names: &[OsString],
-) -> std::io::Result<()> {
-    let mut text = format!("{lock}\n{}\n", out_dir.display());
-    for name in names {
-        text.push_str(&name.to_string_lossy());
-        text.push('\n');
-    }
-    fs::write(journal, text)
-}
-
-/// Puts back the outputs a warm that ended unexpectedly left aside. An
-/// output written meanwhile, by rustc or by a build, is kept: it is never
-/// replaced by an older one.
-fn recover(journal: &Path) {
-    let Ok(text) = fs::read_to_string(journal) else {
+/// Puts back what a `warm` that ended unexpectedly left aside, holding the
+/// lock it held.
+fn recover(path: &Path) {
+    let Some(journal) = Journal::read(path) else {
         return;
     };
-    let mut lines = text.lines();
-    let (Some(lock), Some(out_dir)) = (lines.next(), lines.next()) else {
-        let _ = fs::remove_file(journal);
+    let Ok(build_lock) = fs::OpenOptions::new().write(true).open(&journal.lock) else {
         return;
     };
-    let Ok(build_lock) = fs::OpenOptions::new().write(true).open(lock) else {
-        return;
-    };
-    if build_lock.lock().is_err() {
-        return;
+    if build_lock.lock().is_ok() {
+        journal.recover(path);
     }
-    let out_dir = PathBuf::from(out_dir);
-    for name in lines {
-        let name = OsString::from(name);
-        let path = out_dir.join(&name);
-        let moved = out_dir.join(aside_name(&name));
-        if !moved.exists() {
-            continue;
-        }
-        let _ = if path.exists() {
-            fs::remove_file(&moved)
-        } else {
-            fs::rename(&moved, &path)
-        };
-    }
-    let _ = fs::remove_file(journal);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn names(dir: &Path) -> Vec<String> {
-        let mut v: Vec<String> = fs::read_dir(dir)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        v.sort();
-        v
-    }
-
-    #[test]
-    fn outputs_are_put_back_over_what_rustc_wrote() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path();
-        fs::write(out.join("liba.rlib"), b"restored").unwrap();
-        fs::write(out.join("liba.rmeta"), b"restored").unwrap();
-        let originals = files_in(out).unwrap();
-        let mut aside = Vec::new();
-        for name in &originals {
-            fs::rename(out.join(name), out.join(aside_name(name))).unwrap();
-            aside.push(name.clone());
-        }
-        // rustc 写了新的产物和 dep-info
-        fs::write(out.join("liba.rlib"), b"warm").unwrap();
-        fs::write(out.join("a.d"), b"warm").unwrap();
-        put_back(out, &originals, &aside);
-        assert_eq!(names(out), ["liba.rlib", "liba.rmeta"]);
-        assert_eq!(fs::read(out.join("liba.rlib")).unwrap(), b"restored");
-        assert_eq!(fs::read(out.join("liba.rmeta")).unwrap(), b"restored");
-    }
-
-    #[test]
-    fn recovery_never_replaces_newer_outputs() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("out");
-        fs::create_dir(&out).unwrap();
-        let lock = dir.path().join(".cargo-build-lock");
-        fs::write(&lock, b"").unwrap();
-        // 中断时：rlib 已经挪开、构建又写了新的；rmeta 挪开后没人写
-        fs::write(out.join(format!("liba.rlib{ASIDE}")), b"restored").unwrap();
-        fs::write(out.join("liba.rlib"), b"built").unwrap();
-        fs::write(out.join(format!("liba.rmeta{ASIDE}")), b"restored").unwrap();
-        let journal = dir.path().join("warm-journal");
-        let moved = [OsString::from("liba.rlib"), OsString::from("liba.rmeta")];
-        write_journal(&journal, lock.to_str().unwrap(), &out, &moved).unwrap();
-        recover(&journal);
-        assert_eq!(names(&out), ["liba.rlib", "liba.rmeta"]);
-        assert_eq!(fs::read(out.join("liba.rlib")).unwrap(), b"built");
-        assert_eq!(fs::read(out.join("liba.rmeta")).unwrap(), b"restored");
-        assert!(!journal.exists());
-    }
 
     #[test]
     fn a_directory_left_aside_is_not_warmed_again() {
@@ -320,5 +273,21 @@ mod tests {
         fs::write(dir.path().join("liba.rlib"), b"").unwrap();
         fs::write(dir.path().join(format!("liba.rmeta{ASIDE}")), b"").unwrap();
         assert!(files_in(dir.path()).is_none());
+    }
+
+    #[test]
+    fn only_stops_left_after_the_start_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("warm.stop");
+        fs::write(&file, b"").unwrap();
+        let old = filetime::FileTime::from_unix_time(1_000_000, 0);
+        filetime::set_file_mtime(&file, old).unwrap();
+        let stop = Stop {
+            file: file.clone(),
+            since: SystemTime::now() - Duration::from_secs(1),
+        };
+        assert!(!stop.asked());
+        fs::write(&file, b"").unwrap();
+        assert!(stop.asked());
     }
 }

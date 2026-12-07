@@ -831,3 +831,59 @@ fn fresh_units_are_marked_used() {
         assert!(at > long_ago, "{}", unit.display());
     }
 }
+
+#[cargo_test]
+fn outputs_a_killed_warm_left_aside_are_put_back_first() {
+    let (a, b) = checkouts(&[]);
+    shared(&a, "build").run();
+    shared(&b, "build").run();
+    assert_eq!(report(&b), (2, 0));
+    // 找到 bar 库单元的输出目录，照预热被杀时的样子摆好：
+    // 产物挪开、原位置留下半个 rlib，再写上日志
+    let build = b.root().join("target/debug/build/bar");
+    let unit = fs::read_dir(&build)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|d| {
+            fs::read_dir(d.join("out")).is_ok_and(|mut l| {
+                l.any(|f| f.unwrap().file_name().to_string_lossy().ends_with(".rlib"))
+            })
+        })
+        .unwrap();
+    let out = unit.join("out");
+    let mut names = Vec::new();
+    for f in fs::read_dir(&out).unwrap() {
+        let name = f.unwrap().file_name().into_string().unwrap();
+        fs::rename(out.join(&name), out.join(format!("{name}.cargo-rust-warm"))).unwrap();
+        names.push(name);
+    }
+    let rlib = names.iter().find(|n| n.ends_with(".rlib")).unwrap().clone();
+    fs::write(out.join(&rlib), b"half").unwrap();
+    fs::write(out.join("bar.d"), b"warm").unwrap();
+    let lock = b.root().join("target/debug/.cargo-build-lock");
+    let journal = b.root().join("target/cargo-rust/warm-journal");
+    fs::write(
+        &journal,
+        format!(
+            "{}\n{}\n{}\n",
+            lock.display(),
+            out.display(),
+            names.join("\n")
+        ),
+    )
+    .unwrap();
+
+    shared(&b, "build")
+        .with_stderr_does_not_contain("[COMPILING] [..]")
+        .run();
+    assert!(!journal.exists());
+    let mut now: Vec<String> = fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    now.sort();
+    names.sort();
+    assert_eq!(now, names);
+    assert_ne!(fs::read(out.join(&rlib)).unwrap(), b"half");
+    assert_eq!(run(&b, "debug"), "hello\n");
+}

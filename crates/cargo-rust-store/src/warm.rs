@@ -11,6 +11,7 @@
 //! code again. So the restored outputs are moved aside while rustc runs and
 //! put back after, unchanged.
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -78,6 +79,97 @@ impl WarmUnit {
     }
 }
 
+/// Appended to the name of a restored output while it is moved aside.
+pub const ASIDE: &str = ".cargo-rust-warm";
+
+pub fn aside_name(name: &OsStr) -> OsString {
+    let mut aside = name.to_owned();
+    aside.push(ASIDE);
+    aside
+}
+
+/// The outputs of a unit moved aside while rustc runs again, written
+/// before they are moved (`<build-dir>/cargo-rust/warm-journal`).
+#[derive(Debug, PartialEq)]
+pub struct Journal {
+    /// The lock held meanwhile.
+    pub lock: String,
+    pub out_dir: PathBuf,
+    /// The files of `out_dir` before rustc ran.
+    pub names: Vec<OsString>,
+}
+
+impl Journal {
+    /// Written as the lock, the output directory, then the file names, one
+    /// per line.
+    pub fn write(&self, path: &Path) -> io::Result<()> {
+        let mut text = format!(
+            "{}\n{}\n",
+            self.lock,
+            self.out_dir
+                .to_str()
+                .ok_or_else(|| { io::Error::other("output directory not in UTF-8") })?
+        );
+        for name in &self.names {
+            text.push_str(
+                name.to_str()
+                    .ok_or_else(|| io::Error::other("file name not in UTF-8"))?,
+            );
+            text.push('\n');
+        }
+        fs::write(path, text)
+    }
+
+    pub fn read(path: &Path) -> Option<Journal> {
+        let text = fs::read_to_string(path).ok()?;
+        let mut lines = text.lines();
+        let lock = lines.next()?.to_owned();
+        let out_dir = PathBuf::from(lines.next()?);
+        let names = lines.map(OsString::from).collect();
+        Some(Journal {
+            lock,
+            out_dir,
+            names,
+        })
+    }
+
+    /// Puts back every output moved aside, over whatever is in its place,
+    /// and removes the other files rustc wrote. Only to be called holding
+    /// the lock, when no `warm` can be between moving the outputs aside and
+    /// putting them back: what is in their place can then only come from
+    /// rustc run by `warm`, whole or not. Removes the journal at `path`
+    /// once everything is back; `false` when something could not be put
+    /// back, and the journal is kept to try again.
+    pub fn recover(&self, path: &Path) -> bool {
+        if !self.out_dir.is_dir() {
+            // 整个输出目录已经被清掉了（cargo clean）：没什么可放回的
+            let _ = fs::remove_file(path);
+            return true;
+        }
+        let mut back = true;
+        for name in &self.names {
+            let moved = self.out_dir.join(aside_name(name));
+            if moved.exists() && fs::rename(&moved, self.out_dir.join(name)).is_err() {
+                back = false;
+            }
+        }
+        if !back {
+            return false;
+        }
+        if let Ok(entries) = fs::read_dir(&self.out_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let is_file = entry.file_type().is_ok_and(|t| t.is_file());
+                if is_file && !self.names.contains(&name) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        let _ = fs::remove_file(path);
+        true
+    }
+}
+
 /// The units listed in `dir`, the most recently listed first: those depend
 /// on the others, and are compiled again whatever is changed below them.
 pub fn listed(dir: &Path) -> Vec<PathBuf> {
@@ -142,6 +234,38 @@ mod tests {
         assert!(!u.unchanged());
         fs::remove_file(&out).unwrap();
         assert!(!u.unchanged());
+    }
+
+    #[test]
+    fn recovery_puts_back_every_output_over_what_rustc_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let journal_path = dir.path().join("warm-journal");
+        let journal = Journal {
+            lock: "/b/.cargo-build-lock".into(),
+            out_dir: out.clone(),
+            names: vec!["liba.rlib".into(), "liba.rmeta".into(), "a".into()],
+        };
+        journal.write(&journal_path).unwrap();
+        assert_eq!(Journal::read(&journal_path).unwrap(), journal);
+        // 中断时：rlib 挪开后 rustc 写了半个，rmeta 挪开后没写，a 还没挪；rustc 另写了 dep-info
+        fs::write(out.join(format!("liba.rlib{ASIDE}")), b"restored").unwrap();
+        fs::write(out.join("liba.rlib"), b"half").unwrap();
+        fs::write(out.join(format!("liba.rmeta{ASIDE}")), b"restored").unwrap();
+        fs::write(out.join("a"), b"restored").unwrap();
+        fs::write(out.join("a.d"), b"warm").unwrap();
+        assert!(journal.recover(&journal_path));
+        let mut names: Vec<_> = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a", "liba.rlib", "liba.rmeta"]);
+        for n in &names {
+            assert_eq!(fs::read(out.join(n)).unwrap(), b"restored");
+        }
+        assert!(!journal_path.exists());
     }
 
     #[test]

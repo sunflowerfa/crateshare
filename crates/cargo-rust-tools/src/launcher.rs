@@ -115,14 +115,11 @@ fn stop_warm(args: &[OsString]) {
     }
     for dir in dirs {
         let dir = dir.join("cargo-rust");
-        let Ok(lock) = fs::File::open(dir.join("warm.lock")) else {
-            continue;
-        };
-        // 锁拿得到说明没有在预热
-        if lock.try_lock_shared().is_err() {
+        // 预热过的构建目录才留标记；不看有没有在跑，留着的标记只对之后启动的预热无效
+        if dir.join("warm.lock").is_file() {
             let _ = fs::write(dir.join("warm.stop"), b"");
+            return;
         }
-        return;
     }
 }
 

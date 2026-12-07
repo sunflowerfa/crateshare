@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, Weak};
 use cargo_rust_store::{
     CheckoutUse, ContentIndex, Entry, Input, Key, KeyHasher, Kind, Manifest, Origin, Provenance,
     Roots, Snapshot, Stat, Store, UnitLock, UnitRecord, Units, UnitsLock, hash_bytes, read_file,
-    warm::WarmUnit,
+    warm::{Journal, WarmUnit},
 };
 use cargo_util::{ProcessBuilder, paths};
 use filetime::FileTime;
@@ -33,7 +33,8 @@ use tracing::debug;
 
 use crate::compiler::build_runner::OutputFile;
 use crate::compiler::{
-    BuildContext, BuildRunner, CompileMode, CrateType, Executor, FileFlavor, Unit, fingerprint,
+    BuildContext, BuildRunner, CompileKind, CompileMode, CrateType, Executor, FileFlavor, Unit,
+    fingerprint,
 };
 use crate::context::ConfigRelativePath;
 use crate::util::{CargoResult, GlobalContext};
@@ -121,6 +122,8 @@ pub struct Session {
     warm_listed: std::sync::atomic::AtomicBool,
     /// The variables that pick the toolchain, for the rustc run later.
     rustup_env: Vec<(String, Option<String>)>,
+    /// The rustc of this build: units run through a wrapper are not warmed.
+    rustc_path: PathBuf,
 }
 
 /// What happened to the units of a build, written to
@@ -234,6 +237,8 @@ impl Session {
         private_profiles.sort();
         let private_dir = build.join("cargo-rust");
         paths::create_dir_all(&private_dir)?;
+        // 预热进程中途被杀留下的：先把恢复出来的产物放回再编
+        recover_warm(build_runner, &private_dir.join("warm-journal"));
         let gc_tool = Some(
             home.join("bin")
                 .join(format!("cargo-rust{}", std::env::consts::EXE_SUFFIX)),
@@ -279,6 +284,7 @@ impl Session {
             warm_dir,
             warm_listed: std::sync::atomic::AtomicBool::new(false),
             rustup_env,
+            rustc_path: bcx.rustc().path.clone(),
             roots,
         }))
     }
@@ -933,6 +939,20 @@ impl UnitShare {
         let Some(args) = args else {
             return;
         };
+        // 经过 wrapper 的、链接参数或输出路径自定的，可能写到输出目录以外：不预热
+        if Path::new(rustc.get_program()) != session.rustc_path {
+            return;
+        }
+        let writes_elsewhere = |a: &String| {
+            a == "-o"
+                || a.contains("link-arg")
+                || a.contains("save-temps")
+                || a.strip_prefix("--emit=")
+                    .is_some_and(|kinds| kinds.split(',').any(|k| k.contains('=')))
+        };
+        if args.iter().any(writes_elsewhere) {
+            return;
+        }
         let mut incremental = false;
         let mut links = false;
         for (i, arg) in args.iter().enumerate() {
@@ -1108,6 +1128,30 @@ impl UnitShare {
 /// Runs rustc for a unit like [`Executor::exec`], through the unit's
 /// [`Started`] if it has one: prints what rustc printed for a restored unit
 /// instead of running it, and records what it prints otherwise.
+/// Puts back the outputs a killed `cargo rust warm` left aside in one of
+/// the profiles of this build, see [`cargo_rust_store::warm`]. This build
+/// holds their locks, so no `warm` is between moving outputs aside and
+/// putting them back there.
+fn recover_warm(build_runner: &BuildRunner<'_, '_>, path: &Path) {
+    let Some(journal) = Journal::read(path) else {
+        return;
+    };
+    let lock = Path::new(&journal.lock);
+    let files = build_runner.files();
+    let held = build_runner
+        .bcx
+        .all_kinds
+        .iter()
+        .copied()
+        .chain([CompileKind::Host])
+        .filter_map(|kind| files.layout(kind).build_dir().incremental().parent())
+        .any(|profile| profile.join(".cargo-build-lock") == lock);
+    // 别的档位的输出这次构建不碰：留给那个档位的构建或下一次预热
+    if held {
+        journal.recover(path);
+    }
+}
+
 /// Marks the directory of `unit` used by this build, fresh or not:
 /// `cargo rust gc` removes the unit directories of a build directory that
 /// no build used for a while.

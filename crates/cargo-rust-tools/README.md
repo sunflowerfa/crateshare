@@ -141,15 +141,25 @@ priority. It runs each of their rustc invocations again, unchanged:
 rustc keeps the front end's results when only the output directory
 differs, but generates all the code again. Each runs holding the lock
 Cargo holds while it builds, with the restored outputs moved aside and
-put back after, unchanged; a journal puts them back if `warm` is killed,
-never over an output written meanwhile. The first edit then compiles
+put back after, unchanged. If `warm` is killed meanwhile, the next build
+of that profile, which holds the same lock, first puts every output back
+from the journal `warm` wrote and removes what rustc wrote, whole or not;
+so does the next `warm`. Crates compiled through a wrapper, or whose
+rustc invocation names other files to write (`-o`, `--emit` paths, linker
+arguments, `save-temps`), are not warmed. The first edit then compiles
 incrementally (in a 22-crate workspace: 54 s without the cache, 6.8 s
 with it). One `warm` runs at a time in a build directory and takes the
 crates listed while it runs too; a crate built again meanwhile is
-skipped. A build about to start in the checkout stops it (the launcher
-leaves `warm.stop`): the crate being compiled is given up, and what is
-left is warmed after that build. It costs a compilation of those crates
-in the background, and the space of their caches.
+skipped. A build about to start in a checkout that was warmed leaves
+`warm.stop` (the launcher, when it finds the build directory from the
+current directory or `CARGO_TARGET_DIR`); a `warm` that started before
+gives up the crate being compiled, with every process rustc started (on
+Windows it lets rustc finish), and what is left is warmed after that
+build. It waits two seconds before the first crate, so that a build run
+right after the one that started it takes the lock first. `cargo clean`
+of the whole build directory does not wait for `warm`. It costs a
+compilation of those crates in the background, and the space of their
+caches.
 
 `gc` then cleans the build directories registered that are still there,
 so they do not grow without end either. Each build marks the directory of
