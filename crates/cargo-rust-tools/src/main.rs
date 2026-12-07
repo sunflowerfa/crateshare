@@ -21,6 +21,7 @@
     reason = "a command line tool outside Cargo, printing its results"
 )]
 
+mod builds;
 mod common;
 mod gc;
 mod warm;
@@ -93,6 +94,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 opts.dry_run,
                 opts.auto,
                 opts.old_formats,
+                &configured_private()?,
             )
         }
         ["warm", build] => warm::warm(Path::new(build)),
@@ -340,6 +342,19 @@ fn configured_max() -> Result<Option<u64>> {
         }
     }
     Ok(None)
+}
+
+/// `cargo-rust.private-profiles`, `["dist"]` by default.
+fn configured_private() -> Result<Vec<String>> {
+    for (_, section) in sections()? {
+        if let Some(list) = section.get("private-profiles").and_then(|v| v.as_array()) {
+            return Ok(list
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect());
+        }
+    }
+    Ok(vec!["dist".to_owned()])
 }
 
 fn find_store(opts: &Opts) -> Result<Found> {

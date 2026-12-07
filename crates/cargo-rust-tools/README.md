@@ -151,6 +151,18 @@ leaves `warm.stop`): the crate being compiled is given up, and what is
 left is warmed after that build. It costs a compilation of those crates
 in the background, and the space of their caches.
 
+`gc` then cleans the build directories registered that are still there,
+so they do not grow without end either. Each build marks the directory of
+every unit of its graph used, fresh or not; in each profile directory,
+`gc` removes the unit directories no build used for a week (a month in
+private profiles, never restored from the store), the incremental caches
+rustc did not touch for two weeks, and what the old layout of Cargo left
+(`deps`, `.fingerprint`, `build/<package>-<hash>`) unused for a week. A
+unit removed is restored from the store, or compiled, when a build needs
+it again. A profile directory is skipped while any Cargo holds it: `gc`
+takes, without waiting, both the lock Cargo takes now and the one older
+Cargo takes.
+
 `cargo clean` removes the checkout's build directory only; the store is
 kept, and `gc` then counts the build directory as removed.
 `<build-dir>/cargo-rust/last-build.json` counts the units the last

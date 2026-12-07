@@ -537,6 +537,7 @@ name = "cargo-rust-tools"
 version = "0.1.0"
 dependencies = [
  "cargo-rust-store",
+ "filetime",
  "home 0.5.12",
  "libc",
  "tempfile",

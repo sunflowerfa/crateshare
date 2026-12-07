@@ -1108,6 +1108,20 @@ impl UnitShare {
 /// Runs rustc for a unit like [`Executor::exec`], through the unit's
 /// [`Started`] if it has one: prints what rustc printed for a restored unit
 /// instead of running it, and records what it prints otherwise.
+/// Marks the directory of `unit` used by this build, fresh or not:
+/// `cargo rust gc` removes the unit directories of a build directory that
+/// no build used for a while.
+pub fn mark_used(build_runner: &BuildRunner<'_, '_>, unit: &Unit) {
+    if !matches!(Session::get(build_runner), Ok(Some(_))) {
+        return;
+    }
+    let lock = build_runner.files().build_unit_lock(unit);
+    if let Some(dir) = lock.parent() {
+        // 还没编过的单元目录不存在，编的时候自然是新的
+        let _ = filetime::set_file_mtime(dir, FileTime::now());
+    }
+}
+
 pub fn runner<'a>(started: Option<&'a Started>, inner: &'a dyn Executor) -> Runner<'a> {
     Runner { started, inner }
 }

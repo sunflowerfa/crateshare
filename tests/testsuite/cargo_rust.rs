@@ -806,3 +806,28 @@ fn all_keys_of_the_table_are_known() {
         .run();
     assert_eq!(report(&a), (0, 2));
 }
+
+#[cargo_test]
+fn fresh_units_are_marked_used() {
+    let (a, _b) = checkouts(&[]);
+    shared(&a, "build").run();
+    let mut units = Vec::new();
+    for pkg in fs::read_dir(a.root().join("target/debug/build")).unwrap() {
+        for unit in fs::read_dir(pkg.unwrap().path()).unwrap() {
+            units.push(unit.unwrap().path());
+        }
+    }
+    assert!(!units.is_empty());
+    let long_ago = filetime::FileTime::from_unix_time(1_000_000, 0);
+    for unit in &units {
+        filetime::set_file_mtime(unit, long_ago).unwrap();
+    }
+    // 不用编也打上用过的标记，清理时不会当成没人用
+    shared(&a, "build")
+        .with_stderr_does_not_contain("[COMPILING] [..]")
+        .run();
+    for unit in &units {
+        let at = filetime::FileTime::from_last_modification_time(&fs::metadata(unit).unwrap());
+        assert!(at > long_ago, "{}", unit.display());
+    }
+}

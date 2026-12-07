@@ -195,6 +195,8 @@ fn compile<'gctx>(
     if !build_runner.compiled.insert(unit.clone()) {
         return Ok(());
     }
+    // cargo-rust: marks the unit's directory used, see `rust_share`.
+    rust_share::mark_used(build_runner, unit);
 
     let lock = if build_runner.bcx.gctx.cli_unstable().fine_grain_locking {
         Some(build_runner.lock_manager.lock_shared(build_runner, unit)?)

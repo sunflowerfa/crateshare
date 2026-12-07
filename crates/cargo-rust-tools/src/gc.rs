@@ -29,7 +29,7 @@ use cargo_rust_store::{CheckoutUse, Entry, Store};
 use crate::{Result, remove_tree, size};
 
 const HOUR: u64 = 60 * 60;
-const DAY: u64 = 24 * HOUR;
+pub(crate) const DAY: u64 = 24 * HOUR;
 /// How long a build directory that does not build stays in use.
 const IN_USE_FOR: u64 = 7 * DAY;
 /// How long a build directory whose state cannot be told stays in use.
@@ -162,14 +162,16 @@ pub fn plan(entries: &[EntryInfo], checkouts: &[CheckoutInfo], max: Option<u64>,
     out
 }
 
-/// Runs `cargo rust gc` on the store in `dir`; `old_formats` removes the
-/// stores of older formats too.
+/// Runs `cargo rust gc` on the store in `dir`, then on the build
+/// directories registered in it (see [`crate::builds`]); `old_formats`
+/// removes the stores of older formats too.
 pub fn gc(
     dir: &Path,
     max: Option<u64>,
     dry_run: bool,
     auto: bool,
     old_formats: bool,
+    private_profiles: &[String],
 ) -> Result<()> {
     let say = |msg: String| {
         if !auto {
@@ -243,6 +245,7 @@ pub fn gc(
             plan.remove_gone.len() + plan.remove_other.len(),
             size(plan.removed_bytes)
         ));
+        clean_builds(&checkouts, private_profiles, now, true, &say);
         return Ok(());
     }
 
@@ -294,7 +297,43 @@ pub fn gc(
             size(bytes)
         ));
     }
+    clean_builds(&checkouts, private_profiles, now, false, &say);
     Ok(())
+}
+
+/// Cleans the build directories still there, see [`crate::builds`].
+fn clean_builds(
+    checkouts: &[CheckoutInfo],
+    private_profiles: &[String],
+    now: u64,
+    dry_run: bool,
+    say: &dyn Fn(String),
+) {
+    for c in checkouts {
+        if !matches!(c.state, CheckoutState::InUse | CheckoutState::Idle) {
+            continue;
+        }
+        let build = Path::new(&c.used.build_dir);
+        let done = crate::builds::clean(build, private_profiles, now, dry_run);
+        if done.units + done.incremental + done.old_layout == 0 && done.busy == 0 {
+            continue;
+        }
+        say(format!(
+            "{}: {} {} unit directories, {} incremental caches and {} directories of the old \
+             layout ({}, part of it shared with the store){}",
+            build.display(),
+            if dry_run { "would remove" } else { "removed" },
+            done.units,
+            done.incremental,
+            done.old_layout,
+            size(done.bytes),
+            if done.busy > 0 {
+                format!("; {} profiles skipped while building", done.busy)
+            } else {
+                String::new()
+            }
+        ));
+    }
 }
 
 #[allow(clippy::print_stderr, reason = "a command line tool reporting")]
@@ -302,7 +341,7 @@ fn eprintln_warning(msg: &str) {
     eprintln!("warning: {msg}");
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     secs(SystemTime::now())
 }
 
@@ -311,7 +350,7 @@ fn secs(t: SystemTime) -> u64 {
 }
 
 /// When `path` was last modified, in seconds since the Unix epoch.
-fn modified(path: &Path) -> Option<u64> {
+pub(crate) fn modified(path: &Path) -> Option<u64> {
     fs::metadata(path).and_then(|m| m.modified()).ok().map(secs)
 }
 
@@ -347,7 +386,7 @@ fn list_entries(store: &Store) -> Vec<EntryInfo> {
     out
 }
 
-fn tree_bytes(dir: &Path) -> u64 {
+pub(crate) fn tree_bytes(dir: &Path) -> u64 {
     let mut bytes = 0;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
