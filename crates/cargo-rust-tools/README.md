@@ -84,7 +84,7 @@ files and its empty directories. Restoring fills a directory beside
 the swap fails; a restore that fails leaves `OUT_DIR` as it was, and the
 script runs. Should moving it back fail too, it is kept beside, as
 `out.replaced-<pid>`, the build does not try to restore that run again,
-and the script runs. List a package
+and the script runs in an empty `OUT_DIR`. List a package
 only after reading its script: what it reads without declaring it (other
 files, the network, other variables, programs on the system) is not
 verified.

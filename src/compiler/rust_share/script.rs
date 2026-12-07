@@ -406,6 +406,8 @@ impl ScriptShare {
                 }
                 // 旧的 OUT_DIR 挪不回去了：留着备份，不再试别的条目（下一次会先清掉备份所在的位置）
                 Err(RestoreFailed::Displaced(e, aside)) => {
+                    // 脚本照常运行，它和 Cargo 一样预期 OUT_DIR 已经建好
+                    let _ = fs::create_dir_all(&self.out_dir);
                     debug!(
                         "cargo-rust: cannot restore {}: {e}; the previous OUT_DIR is in {}",
                         entry.dir.display(),
