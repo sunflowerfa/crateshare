@@ -58,6 +58,7 @@ warning.
 | `cargo rust sources <program>` | the units linked into a program, and the checkout and commit each was built in |
 | `cargo-rust.max-size` | the size `cargo rust gc` keeps the store under, when what it keeps allows it |
 | `cargo rust gc` | remove what the checkouts in use do not need; `-n` to see what, without removing anything; `--max <size>` for another limit |
+| `cargo-rust.warm-incremental = false` | do not warm the incremental caches of restored crates, see below |
 | `cargo rust clear --yes` | empty the store used here; the units checkouts restored from it are rebuilt by their next build of the same profile and target (see Limits) |
 
 A build script runs in every checkout unless its package is listed in
@@ -131,6 +132,25 @@ listed, and removed only with `--old-formats`. When `cargo-rust` is
 installed, a build that shared units starts `gc` in the background at its
 end, once a day.
 
+A crate restored from the store comes without its incremental cache,
+which rustc ties to the paths of the checkout that made it. When
+`cargo-rust` is installed, a build that restored crates compiled
+incrementally (path packages, in profiles with `incremental`) lists them
+and, at its end, starts `cargo rust warm` in the background, at a lower
+priority. It runs each of their rustc invocations again, unchanged:
+rustc keeps the front end's results when only the output directory
+differs, but generates all the code again. Each runs holding the lock
+Cargo holds while it builds, with the restored outputs moved aside and
+put back after, unchanged; a journal puts them back if `warm` is killed,
+never over an output written meanwhile. The first edit then compiles
+incrementally (in a 22-crate workspace: 54 s without the cache, 6.8 s
+with it). One `warm` runs at a time in a build directory and takes the
+crates listed while it runs too; a crate built again meanwhile is
+skipped. A build about to start in the checkout stops it (the launcher
+leaves `warm.stop`): the crate being compiled is given up, and what is
+left is warmed after that build. It costs a compilation of those crates
+in the background, and the space of their caches.
+
 `cargo clean` removes the checkout's build directory only; the store is
 kept, and `gc` then counts the build directory as removed.
 `<build-dir>/cargo-rust/last-build.json` counts the units the last
@@ -182,9 +202,7 @@ not stored.
   volume when they are under the same drive or share; volumes mounted in
   folders are not told apart.
 - A crate restored from the store has no incremental cache in this
-  checkout, unless the checkout compiled it before: rustc ties the cache
-  to the checkout's paths. The first edit
-  after restoring compiles it, and the crates depending on it, in full;
-  later edits are incremental as usual. Counting from a new checkout, the
-  first edited build still comes sooner than with Cargo, which compiles
-  everything first.
+  checkout until `cargo rust warm` made it, unless the checkout compiled it
+  before. An edit before then compiles it, and the crates depending on it,
+  in full. Crates only checked (`cargo check`, `cargo clippy`) are not
+  warmed.

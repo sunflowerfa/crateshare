@@ -75,7 +75,55 @@ fn main() {
         env::set_var("RUSTUP_TOOLCHAIN", name);
         env::set_var("RUSTUP_HOME", &rustup_home);
     }
+    stop_warm(rest);
     run(&cargo, rest);
+}
+
+/// Subcommands that build, and wait for the lock of the build directory.
+const BUILDS: &[&str] = &[
+    "build", "b", "check", "c", "clippy", "test", "t", "run", "r", "bench", "rustc", "doc", "d",
+    "fix",
+];
+
+/// Global options taking a value, before the subcommand.
+const WITH_VALUE: &[&str] = &["-Z", "-C", "--config", "--color"];
+
+/// Asks `cargo rust warm`, when it runs in the build directory of this
+/// checkout, to stop for this build: it would hold the build directory's
+/// lock for as long as rustc takes on one unit.
+fn stop_warm(args: &[OsString]) {
+    let mut it = args.iter().filter_map(|a| a.to_str());
+    let command = loop {
+        match it.next() {
+            Some(a) if WITH_VALUE.contains(&a) => {
+                it.next();
+            }
+            Some(a) if a.starts_with('-') => {}
+            other => break other,
+        }
+    };
+    if !command.is_some_and(|c| BUILDS.contains(&c)) {
+        return;
+    }
+    let mut dirs: Vec<PathBuf> = ["CARGO_BUILD_BUILD_DIR", "CARGO_TARGET_DIR"]
+        .iter()
+        .filter_map(env::var_os)
+        .map(PathBuf::from)
+        .collect();
+    if let Ok(cwd) = env::current_dir() {
+        dirs.extend(cwd.ancestors().map(|d| d.join("target")));
+    }
+    for dir in dirs {
+        let dir = dir.join("cargo-rust");
+        let Ok(lock) = fs::File::open(dir.join("warm.lock")) else {
+            continue;
+        };
+        // 锁拿得到说明没有在预热
+        if lock.try_lock_shared().is_err() {
+            let _ = fs::write(dir.join("warm.stop"), b"");
+        }
+        return;
+    }
 }
 
 /// The full name and directory of the toolchain rustup would pick.

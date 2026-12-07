@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, Weak};
 use cargo_rust_store::{
     CheckoutUse, ContentIndex, Entry, Input, Key, KeyHasher, Kind, Manifest, Origin, Provenance,
     Roots, Snapshot, Stat, Store, UnitLock, UnitRecord, Units, UnitsLock, hash_bytes, read_file,
+    warm::WarmUnit,
 };
 use cargo_util::{ProcessBuilder, paths};
 use filetime::FileTime;
@@ -53,6 +54,12 @@ struct Config {
     /// Packages whose build script runs are shared, once reviewed: what a
     /// build script reads without declaring it is not verified.
     build_scripts: Option<Vec<String>>,
+    /// Whether restored units compiled incrementally are compiled again in
+    /// the background for their caches (on unless `false`).
+    warm_incremental: Option<bool>,
+    /// Read by `cargo rust gc`; named here so Cargo does not warn about it.
+    #[allow(dead_code, reason = "read by the gc tool")]
+    max_size: Option<serde::de::IgnoredAny>,
 }
 
 const DEFAULT_PRIVATE_PROFILES: &[&str] = &["dist"];
@@ -104,8 +111,16 @@ pub struct Session {
     units_path: PathBuf,
     /// This build's log of restored units, see [`Session::record`].
     log_path: PathBuf,
-    /// The `cargo-rust` tool, run once a day to clean the store.
+    /// The `cargo-rust` tool, run once a day to clean the store, and after
+    /// builds that restored units to warm their incremental caches.
     gc_tool: Option<PathBuf>,
+    /// Where restored units to warm are listed, when they are warmed, see
+    /// [`cargo_rust_store::warm`].
+    warm_dir: Option<PathBuf>,
+    /// Whether this build listed units to warm.
+    warm_listed: std::sync::atomic::AtomicBool,
+    /// The variables that pick the toolchain, for the rustc run later.
+    rustup_env: Vec<(String, Option<String>)>,
 }
 
 /// What happened to the units of a build, written to
@@ -219,6 +234,22 @@ impl Session {
         private_profiles.sort();
         let private_dir = build.join("cargo-rust");
         paths::create_dir_all(&private_dir)?;
+        let gc_tool = Some(
+            home.join("bin")
+                .join(format!("cargo-rust{}", std::env::consts::EXE_SUFFIX)),
+        )
+        .filter(|p| p.is_file());
+        let warm_dir = (config.warm_incremental != Some(false) && gc_tool.is_some())
+            .then(|| private_dir.join("warm"));
+        let rustup_env = ["RUSTUP_TOOLCHAIN", "RUSTUP_HOME"]
+            .into_iter()
+            .map(|name| {
+                let value = gctx
+                    .get_env_os(name)
+                    .and_then(|v| v.to_str().map(str::to_owned));
+                (name.to_owned(), value)
+            })
+            .collect();
         Ok(Some(Session {
             store,
             remap,
@@ -244,11 +275,10 @@ impl Session {
             units: Mutex::new(Units::new()),
             units_path: private_dir.join("units.json"),
             log_path: private_dir.join(format!("units-{}.log", std::process::id())),
-            gc_tool: Some(
-                home.join("bin")
-                    .join(format!("cargo-rust{}", std::env::consts::EXE_SUFFIX)),
-            )
-            .filter(|p| p.is_file()),
+            gc_tool,
+            warm_dir,
+            warm_listed: std::sync::atomic::AtomicBool::new(false),
+            rustup_env,
             roots,
         }))
     }
@@ -371,6 +401,31 @@ impl Session {
             debug!("cargo-rust: cannot start cleaning the store: {e}");
         }
     }
+
+    /// Starts `cargo rust warm` in the background when restored units are
+    /// listed to warm, by this build or by one that stopped warming.
+    fn start_warm(&self) {
+        let listed = self.warm_listed.load(std::sync::atomic::Ordering::Relaxed)
+            || self.warm_dir.as_ref().is_some_and(|dir| {
+                fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
+            });
+        if !listed {
+            return;
+        }
+        let Some(tool) = &self.gc_tool else {
+            return;
+        };
+        let started = std::process::Command::new(tool)
+            .arg("warm")
+            .arg(self.roots.build())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if let Err(e) = started {
+            debug!("cargo-rust: cannot start warming incremental caches: {e}");
+        }
+    }
 }
 
 impl Drop for Session {
@@ -411,6 +466,7 @@ impl Drop for Session {
             Ok(()) => self.start_gc(),
             Err(e) => debug!("cargo-rust: cannot save the unit records: {e}"),
         }
+        self.start_warm();
         if let Ok(report) = serde_json::to_vec_pretty(&*self.report.lock().unwrap()) {
             if let Some(dir) = self.report_path.parent() {
                 let _ = fs::create_dir_all(dir);
@@ -850,6 +906,7 @@ impl UnitShare {
                 Ok(replay) => {
                     session.count(|r| r.restored += 1);
                     debug!("cargo-rust: restored {}", entry.dir.display());
+                    self.list_warm(&entry, rustc);
                     return Some(replay);
                 }
                 Err(e) => {
@@ -859,6 +916,107 @@ impl UnitShare {
             }
         }
         None
+    }
+
+    /// Lists a unit just restored from `entry` to be compiled again in the
+    /// background, when rustc compiles it incrementally: it comes without
+    /// its incremental cache, see [`cargo_rust_store::warm`].
+    fn list_warm(&self, entry: &Entry, rustc: &ProcessBuilder) {
+        let session = &self.session;
+        let Some(dir) = &session.warm_dir else {
+            return;
+        };
+        let args: Option<Vec<String>> = rustc
+            .get_args()
+            .map(|a| a.to_str().map(str::to_owned))
+            .collect();
+        let Some(args) = args else {
+            return;
+        };
+        let mut incremental = false;
+        let mut links = false;
+        for (i, arg) in args.iter().enumerate() {
+            let codegen = match arg.strip_prefix("-C") {
+                Some("") => args.get(i + 1).map(String::as_str),
+                other => other,
+            };
+            incremental |= codegen.is_some_and(|c| c.starts_with("incremental="));
+            // 只检查不生成代码的单元（check、clippy）不预热：再编一次也便宜
+            links |= arg
+                .strip_prefix("--emit=")
+                .is_some_and(|kinds| kinds.split(',').any(|k| k == "link"));
+        }
+        if !incremental || !links {
+            return;
+        }
+        let mut env: Vec<(String, Option<String>)> = session
+            .rustup_env
+            .iter()
+            .filter(|(name, _)| !rustc.get_envs().contains_key(name))
+            .cloned()
+            .collect();
+        for (name, value) in rustc.get_envs() {
+            if VOLATILE_ENV.contains(&name.as_str()) {
+                continue;
+            }
+            let value = match value {
+                Some(v) => match v.to_str() {
+                    Some(s) => Some(s.to_owned()),
+                    None => return,
+                },
+                None => None,
+            };
+            env.push((name.clone(), value));
+        }
+        let m = &entry.manifest;
+        let mut outputs = Vec::new();
+        for (name, _) in &m.files {
+            if m.dep_info.as_ref() == Some(name) {
+                continue;
+            }
+            let path = self.out_dir.join(name);
+            let (Some(p), Some((s, n))) = (path.to_str(), WarmUnit::mtime(&path)) else {
+                return;
+            };
+            outputs.push((p.to_owned(), s, n));
+        }
+        let Some(program) = rustc.get_program().to_str() else {
+            return;
+        };
+        // 预热要拿 cargo 构建时拿的那把锁：它在档位目录里，输出目录的上级
+        let build = session.roots.build();
+        let lock = self
+            .out_dir
+            .ancestors()
+            .take_while(|dir| dir.starts_with(build))
+            .map(|dir| dir.join(".cargo-build-lock"))
+            .find(|lock| lock.is_file());
+        let Some(lock) = lock.as_deref().and_then(Path::to_str) else {
+            return;
+        };
+        let unit = WarmUnit {
+            program: program.to_owned(),
+            args,
+            env,
+            cwd: rustc.get_cwd().and_then(Path::to_str).map(str::to_owned),
+            outputs,
+            lock: lock.to_owned(),
+        };
+        let Some(name) = self
+            .out_dir
+            .strip_prefix(session.roots.build())
+            .ok()
+            .and_then(Path::to_str)
+            .map(|rel| rel.replace(['/', '\\', ':'], "_"))
+        else {
+            return;
+        };
+        match unit.write(dir, &name) {
+            Ok(()) => session
+                .warm_listed
+                .store(true, std::sync::atomic::Ordering::Relaxed),
+            Err(e) => debug!("cargo-rust: cannot list {name} to warm: {e}"),
+        }
     }
 
     /// Whether every input `entry` lists has the same content here, and

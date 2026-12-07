@@ -8,6 +8,7 @@
 //! cargo rust sources <file>           where the units linked into a program came from
 //! cargo rust clear [--yes]            empty the store used here
 //! cargo rust gc [--max <size>]        remove what the checkouts in use do not need
+//! cargo rust warm <build-dir>         warm the incremental caches of restored units
 //! ```
 //!
 //! `status`, `sources` and `clear` take `--store <dir>`, and `sources`
@@ -22,6 +23,7 @@
 
 mod common;
 mod gc;
+mod warm;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -93,6 +95,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 opts.old_formats,
             )
         }
+        ["warm", build] => warm::warm(Path::new(build)),
         _ => {
             println!("{}", HELP);
             Ok(())
@@ -111,6 +114,9 @@ usage: cargo rust <command>
   gc [--max <size>]       remove the entries the checkouts in use do not need,
                           down to the limit (`cargo-rust.max-size`); -n to see;
                           --old-formats removes stores of older formats too
+  warm <build-dir>        compile again the units a build there restored, for
+                          their incremental caches (Cargo runs it after such
+                          a build; `cargo-rust.warm-incremental = false` stops it)
 
   --store <dir>           the store, when not found from the current directory
   --build-dir <dir>       for `sources`, the build directory of the program

@@ -712,3 +712,97 @@ fn opt_out() {
     assert!(!b.root().join("target/cargo-rust").exists());
     assert_eq!(run(&b, "debug"), "hello\n");
 }
+
+/// Installs a `cargo-rust` tool that only logs how it is run.
+#[cfg(unix)]
+fn logging_tool() -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let log = paths::root().join("tool.log");
+    let tool = paths::cargo_home().join("bin/cargo-rust");
+    fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    fs::write(
+        &tool,
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    log
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn restored_incremental_units_are_warmed() {
+    let (a, b) = checkouts(&[]);
+    let log = logging_tool();
+    // 测试环境默认关增量编译
+    let incremental = |p: &Project, args: &str| {
+        let mut e = shared(p, args);
+        e.env("CARGO_INCREMENTAL", "1");
+        e
+    };
+    incremental(&a, "build").run();
+    incremental(&b, "build").run();
+    assert_eq!(report(&b), (2, 0));
+
+    // 两个都是本地包、增量编译：都列出来，构建结束后启动预热
+    let warm = b.root().join("target/cargo-rust/warm");
+    let listed: Vec<_> = fs::read_dir(&warm).unwrap().flatten().collect();
+    assert_eq!(listed.len(), 2);
+    for file in &listed {
+        let unit: serde_json::Value =
+            serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
+        let args: Vec<&str> = unit["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        assert!(args.contains(&"--out-dir"));
+        assert!(args.iter().any(|a| a.starts_with("incremental=")));
+        assert!(!unit["outputs"].as_array().unwrap().is_empty());
+        assert!(
+            unit["lock"]
+                .as_str()
+                .unwrap()
+                .ends_with(".cargo-build-lock")
+        );
+    }
+    let started = format!("warm {}", b.root().join("target").display());
+    let mut text = String::new();
+    for _ in 0..100 {
+        text = fs::read_to_string(&log).unwrap_or_default();
+        if text.contains(&started) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(text.contains(&started), "{text}");
+
+    // 不预热时不列出
+    fs::write(
+        paths::root().join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\nwarm-incremental = false\n",
+    )
+    .unwrap();
+    incremental(&b, "clean").run();
+    incremental(&b, "build").run();
+    assert_eq!(report(&b), (2, 0));
+    assert!(!warm.exists());
+}
+
+#[cargo_test]
+fn all_keys_of_the_table_are_known() {
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\nmax-size = \"1GB\"\nwarm-incremental = false\n\
+         private-profiles = [\"dist\"]\nbuild-scripts = []\n",
+    )
+    .unwrap();
+    let a = checkout("a", &[]);
+    shared(&a, "build")
+        .with_stderr_does_not_contain("[..]unused config key[..]")
+        .run();
+    assert_eq!(report(&a), (0, 2));
+}

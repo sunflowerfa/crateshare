@@ -589,7 +589,7 @@ fn clean_tmp(store: &Store, now: u64) {
 }
 
 #[cfg(unix)]
-fn lower_priority() {
+pub(crate) fn lower_priority() {
     // SAFETY: a libc call on the current process.
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 10);
@@ -597,7 +597,7 @@ fn lower_priority() {
 }
 
 #[cfg(not(unix))]
-fn lower_priority() {}
+pub(crate) fn lower_priority() {}
 
 /// Parses a size like `40GB`, `512MB` or `1.5TB` (powers of 1024).
 pub fn parse_size(s: &str) -> Option<u64> {

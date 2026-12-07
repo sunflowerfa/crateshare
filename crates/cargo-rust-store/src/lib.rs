@@ -33,6 +33,7 @@ mod snapshot;
 mod stat;
 mod store;
 mod units;
+pub mod warm;
 
 pub use checkouts::CheckoutUse;
 pub use hash::{Key, KeyHasher, hash_bytes, hash_file};
