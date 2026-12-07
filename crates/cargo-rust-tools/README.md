@@ -56,6 +56,8 @@ warning.
 | `cargo-rust.build-scripts` | packages whose build script runs are shared, by name or `name@version`, see below; none by default |
 | `cargo rust status` | whether cargo-rust is installed, and the store used here |
 | `cargo rust sources <program>` | the units linked into a program, and the checkout and commit each was built in |
+| `cargo rust why` | what the last build here compiled, or ran, rather than restored, and why: the file that changed, the dependency that changed, the flags or the toolchain |
+| `cargo rust usage` | the size of the store, and of each build directory using it: in all, restored from the store, incremental caches |
 | `cargo-rust.max-size` | the size `cargo rust gc` keeps the store under, when what it keeps allows it |
 | `cargo rust gc` | remove what the checkouts in use do not need; `-n` to see what, without removing anything; `--max <size>` for another limit |
 | `cargo-rust.warm-incremental = false` | do not warm the incremental caches of restored crates, see below |
@@ -133,7 +135,7 @@ installed, a build that shared units starts `gc` in the background at its
 end, once a day.
 
 A crate restored from the store comes without its incremental cache,
-which rustc ties to the paths of the checkout that made it. When
+which rustc ties to the paths of the checkout that made it. On Unix, when
 `cargo-rust` is installed, a build that restored crates compiled
 incrementally (path packages, in profiles with `incremental`) lists them
 and, at its end, starts `cargo rust warm` in the background, at a lower
@@ -141,12 +143,15 @@ priority. It runs each of their rustc invocations again, unchanged:
 rustc keeps the front end's results when only the output directory
 differs, but generates all the code again. Each runs holding the lock
 Cargo holds while it builds, with the restored outputs moved aside and
-put back after, unchanged. If `warm` is killed meanwhile, the lock is
-held until the rustc it started ends too (on Unix); then the next build
-of that profile, which takes the same lock, first puts every output back
-from the journal `warm` wrote and removes what rustc wrote, whole or not;
-so does the next `warm`. Crates compiled through a wrapper, or whose
-rustc invocation names other files to write (`-o`, `--emit` paths, linker
+put back after, unchanged; rustc inherits that lock (a crate is skipped
+when it cannot), so if `warm` is killed meanwhile, the lock is held until
+the rustc it started ends too. Then the next build of that profile, which
+takes the same lock, first puts every output back from the journal
+`warm` wrote and removes what rustc wrote, whole or not; when an output
+cannot be put back, it removes every output of the crate, which is then
+compiled again. The next `warm` does the same, reading the journal again
+once it holds the lock. Crates compiled through a wrapper, or whose rustc
+invocation names other files to write (`-o`, `--emit` paths, linker
 arguments, `save-temps`), are not warmed. The first edit then compiles
 incrementally (in a 22-crate workspace: 54 s without the cache, 6.8 s
 with it). One `warm` runs at a time in a build directory and takes the
@@ -154,10 +159,12 @@ crates listed while it runs too; a crate built again meanwhile is
 skipped. A build about to start in a checkout that was warmed leaves
 `warm.stop` (the launcher, when it finds the build directory from the
 current directory or `CARGO_TARGET_DIR`); a `warm` that started before
-gives up the crate being compiled, with every process rustc started (on
-Windows it lets rustc finish), and what is left is warmed after that
-build. It waits two seconds before the first crate, so that a build run
-right after the one that started it takes the lock first. `cargo clean`
+gives up the crate being compiled, with every process rustc started, and
+what is left is warmed after that build. Only stops left after a `warm`
+started count, by their time, and none are removed. It waits two seconds
+before the first crate, so that a build run right after the one that
+started it takes the lock first. On Windows, a `warm` killed would not
+leave the lock held by its rustc, so crates are not warmed there yet. `cargo clean`
 of the whole build directory does not wait for `warm`. It costs a
 compilation of those crates in the background, and the space of their
 caches.
@@ -228,4 +235,8 @@ not stored.
   checkout until `cargo rust warm` made it, unless the checkout compiled it
   before. An edit before then compiles it, and the crates depending on it,
   in full. Crates only checked (`cargo check`, `cargo clippy`) are not
-  warmed.
+  warmed, nor any crate on Windows.
+- `cargo rust why` names what changed since the last build of a crate in
+  this build directory; the first build of a crate here cannot tell, nor a
+  build that found its key in the store but no entry whose inputs match
+  (then the first input that differs is named).

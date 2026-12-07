@@ -409,7 +409,7 @@ pub(crate) fn tree_bytes(dir: &Path) -> u64 {
 /// above it that exists is on the volume it was registered on (or, for
 /// registrations without one, the store's): a volume not mounted, or an
 /// error reading, is not taken for a removal.
-fn checkout_state(used: &CheckoutUse, store_root: &Path, now: u64) -> CheckoutState {
+pub(crate) fn checkout_state(used: &CheckoutUse, store_root: &Path, now: u64) -> CheckoutState {
     let build = Path::new(&used.build_dir);
     match fs::metadata(build) {
         // 同一路径上出现的是另一块卷上的目录（原来的盘掉了）：看不出来

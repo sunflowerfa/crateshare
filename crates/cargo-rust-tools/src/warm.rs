@@ -86,10 +86,7 @@ pub fn warm(build: &Path) -> Result<()> {
         // 已经有一个在预热这个构建目录，新列出的单元它会接着做
         return Ok(());
     }
-    // 启动之前留下的停止标记属于已经结束或正在等锁的构建，不管它
-    if !stop.asked() {
-        let _ = fs::remove_file(&stop.file);
-    }
+    // 启动之前留下的停止标记只看修改时间就不算数，不删：删的同时构建可能正好写了新的
     crate::gc::lower_priority();
     let journal = dir.join("warm-journal");
     recover(&journal);
@@ -162,18 +159,21 @@ fn warm_unit(unit: &WarmUnit, journal_path: &Path, stop: &Stop) -> Done {
             return Done::Skipped;
         }
     }
-    let stopped = run(unit, stop, &build_lock);
+    let Some(stopped) = run(unit, stop, &build_lock) else {
+        journal.recover(journal_path);
+        return Done::Skipped;
+    };
     // 放不回去就留着日志，下一次构建开始前接着放
     journal.recover(journal_path);
     drop(build_lock);
     if stopped { Done::Stopped } else { Done::Warmed }
 }
 
-/// Runs rustc; `true` when it was stopped for a build. rustc inherits the
-/// lock of the build directory (on Unix): if `warm` is killed, the lock is
-/// held until rustc and what it started end too, and only then can a
-/// build put the outputs back.
-fn run(unit: &WarmUnit, stop: &Stop, build_lock: &fs::File) -> bool {
+/// Runs rustc; `true` when it was stopped for a build, `None` when it
+/// could not be run as it must. rustc inherits the lock of the build
+/// directory: if `warm` is killed, the lock is held until rustc and what it
+/// started end too, and only then can a build put the outputs back.
+fn run(unit: &WarmUnit, stop: &Stop, build_lock: &fs::File) -> Option<bool> {
     let mut rustc = Command::new(&unit.program);
     rustc.args(&unit.args);
     for name in JOBSERVER_ENV {
@@ -193,7 +193,7 @@ fn run(unit: &WarmUnit, stop: &Stop, build_lock: &fs::File) -> bool {
         // 自成一个进程组：叫停时连同它起的链接器一起停下
         use std::os::unix::process::CommandExt;
         rustc.process_group(0);
-        inherit(build_lock);
+        inherit(build_lock).ok()?;
     }
     #[cfg(not(unix))]
     let _ = build_lock;
@@ -203,15 +203,15 @@ fn run(unit: &WarmUnit, stop: &Stop, build_lock: &fs::File) -> bool {
         .stderr(Stdio::null())
         .spawn()
     else {
-        return false;
+        return Some(false);
     };
     loop {
         match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return false,
+            Ok(Some(_)) | Err(_) => return Some(false),
             Ok(None) => {}
         }
         if stop.wait(Duration::from_millis(100)) {
-            return stop_all(&mut child);
+            return Some(stop_all(&mut child));
         }
     }
 }
@@ -219,28 +219,42 @@ fn run(unit: &WarmUnit, stop: &Stop, build_lock: &fs::File) -> bool {
 /// Lets the processes started from now on keep `file` open, and so the
 /// lock on it.
 #[cfg(unix)]
-fn inherit(file: &fs::File) {
+fn inherit(file: &fs::File) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let fd = file.as_raw_fd();
     // SAFETY: libc calls on a descriptor this process owns.
-    unsafe {
+    let done = unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFD);
-        if flags >= 0 {
-            libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
-        }
+        flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == 0
+    };
+    if done {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
 /// Stops rustc and what it started; `true` once they are gone.
 #[cfg(unix)]
 fn stop_all(child: &mut Child) -> bool {
+    let _ = child.kill();
     if let Ok(group) = i32::try_from(child.id()) {
-        // SAFETY: a libc call signalling the process group made for rustc.
+        // SAFETY: libc calls signalling the process group made for rustc.
         unsafe {
             libc::killpg(group, libc::SIGKILL);
         }
+        let _ = child.wait();
+        // 等整组都退出：链接器这类子进程退出前还拿着输出文件
+        for _ in 0..100 {
+            // SAFETY: as above; signal 0 only checks the group exists.
+            if unsafe { libc::killpg(group, 0) } != 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    } else {
+        let _ = child.wait();
     }
-    let _ = child.wait();
     true
 }
 
@@ -271,15 +285,19 @@ fn files_in(dir: &Path) -> Option<Vec<std::ffi::OsString>> {
 }
 
 /// Puts back what a `warm` that ended unexpectedly left aside, holding the
-/// lock it held.
+/// lock it held. The journal is read again once the lock is held: a build
+/// may have put the outputs back, and compiled the unit, meanwhile.
 fn recover(path: &Path) {
-    let Some(journal) = Journal::read(path) else {
+    let Some(first) = Journal::read(path) else {
         return;
     };
-    let Ok(build_lock) = fs::OpenOptions::new().write(true).open(&journal.lock) else {
+    let Ok(build_lock) = fs::OpenOptions::new().write(true).open(&first.lock) else {
         return;
     };
-    if build_lock.lock().is_ok() {
+    if build_lock.lock().is_err() {
+        return;
+    }
+    if let Some(journal) = Journal::read(path).filter(|j| j.lock == first.lock) {
         journal.recover(path);
     }
 }

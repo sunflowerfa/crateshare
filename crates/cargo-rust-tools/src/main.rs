@@ -24,6 +24,7 @@
 mod builds;
 mod common;
 mod gc;
+mod report;
 mod warm;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -98,6 +99,11 @@ fn run(args: Vec<String>) -> Result<()> {
             )
         }
         ["warm", build] => warm::warm(Path::new(build)),
+        ["why"] => report::why(opts.build_dir.as_deref()),
+        ["usage"] => match find_store(&opts)? {
+            Found::Store(dir) => report::usage(&dir),
+            Found::Off(why) => Err(format!("no store here ({why})")),
+        },
         _ => {
             println!("{}", HELP);
             Ok(())
@@ -111,6 +117,9 @@ usage: cargo rust <command>
   install [--from <dir>]  put cargo-rust in place of the rustup `cargo` proxy
   uninstall               put the rustup proxy back
   status                  whether cargo-rust is installed, and the store used here
+  why                     what the last build here compiled rather than restored,
+                          and why (the file or dependency that changed)
+  usage                   the size of the store and of each checkout using it
   sources <file>          where the units linked into a program came from
   clear [--yes]           empty the store used here
   gc [--max <size>]       remove the entries the checkouts in use do not need,
@@ -121,7 +130,7 @@ usage: cargo rust <command>
                           a build; `cargo-rust.warm-incremental = false` stops it)
 
   --store <dir>           the store, when not found from the current directory
-  --build-dir <dir>       for `sources`, the build directory of the program
+  --build-dir <dir>       for `sources` and `why`, the build directory
 
 Set CARGO_RUST=0 to build without the store, CARGO_RUST=stock to run the
 toolchain's own Cargo.";
@@ -516,7 +525,7 @@ fn clear(opts: &Opts) -> Result<()> {
 /// The number of entries in a store directory and the bytes of their files.
 /// Restored copies share blocks with the entries on file systems that clone,
 /// so this is more than the disk space the store alone takes.
-fn measure(dir: &Path) -> (u64, u64) {
+pub(crate) fn measure(dir: &Path) -> (u64, u64) {
     let (mut entries, mut bytes) = (0, 0);
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -600,7 +609,7 @@ fn mkdir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir).map_err(|e| format!("cannot create `{}`: {e}", dir.display()))
 }
 
-fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     let gb = bytes as f64 / (1u64 << 30) as f64;
     if gb >= 1.0 {
         format!("{gb:.2} GB")

@@ -133,6 +133,61 @@ struct Report {
     published: u32,
     /// Why units compiled here were not stored.
     not_published: BTreeMap<&'static str, u32>,
+    /// When the build ended, in seconds since the epoch.
+    finished_at: u64,
+    /// The units compiled, and build scripts run, here rather than
+    /// restored, and why; see `cargo rust why`.
+    compiled: Vec<Compiled>,
+}
+
+#[derive(Serialize)]
+struct Compiled {
+    unit: String,
+    why: String,
+}
+
+/// Why a unit is compiled when no stored build of it was found.
+const NOT_STORED: &str = "not stored yet from the same flags, dependencies and toolchain";
+
+/// What the key of a unit was made of, kept in the unit's directory to
+/// tell why a later build of it found nothing stored: the store keys a unit
+/// by the content of its files and dependencies too.
+#[derive(Default, Serialize, Deserialize)]
+struct Sketch {
+    toolchain: String,
+    flags: String,
+    deps: BTreeMap<String, String>,
+    files: BTreeMap<String, String>,
+}
+
+/// The file in a unit's directory holding its [`Sketch`].
+const SKETCH: &str = "cargo-rust-key.json";
+
+/// The crate an artifact file name is of: `libbar-0123abcd.rmeta` is `bar`.
+fn crate_of(file: &str) -> &str {
+    let stem = file.split_once('.').map_or(file, |(s, _)| s);
+    let stem = stem.rsplit_once('-').map_or(stem, |(s, _)| s);
+    stem.strip_prefix("lib").unwrap_or(stem)
+}
+
+/// Lists names as `a`, `a` and `b`, or `a`, `b` and 3 more.
+fn listed(names: &[String]) -> String {
+    let quoted: Vec<String> = names.iter().take(2).map(|n| format!("`{n}`")).collect();
+    match names.len() {
+        0 | 1 => quoted.concat(),
+        2 => quoted.join(" and "),
+        n => format!("{} and {} more", quoted.join(", "), n - 2),
+    }
+}
+
+/// How a unit is named in `cargo rust why`.
+fn label(unit: &Unit) -> String {
+    format!(
+        "{} {} ({})",
+        unit.pkg.name(),
+        unit.pkg.version(),
+        unit.target.description_named()
+    )
 }
 
 /// One session per build directory and build; units of a build share it.
@@ -241,7 +296,8 @@ impl Session {
                 .join(format!("cargo-rust{}", std::env::consts::EXE_SUFFIX)),
         )
         .filter(|p| p.is_file());
-        let warm_dir = (config.warm_incremental != Some(false) && gc_tool.is_some())
+        // Windows 上 warm 被强杀后，它起的 rustc 不再拿着构建锁：先只在 Unix 上预热
+        let warm_dir = (cfg!(unix) && config.warm_incremental != Some(false) && gc_tool.is_some())
             .then(|| private_dir.join("warm"));
         let rustup_env = ["RUSTUP_TOOLCHAIN", "RUSTUP_HOME"]
             .into_iter()
@@ -328,6 +384,22 @@ impl Session {
 
     fn count(&self, f: impl FnOnce(&mut Report)) {
         f(&mut self.report.lock().unwrap());
+    }
+
+    /// Notes that `unit` is compiled, or run, here rather than restored.
+    fn compiled(&self, unit: &str, why: String) {
+        let unit = unit.to_owned();
+        self.count(|r| r.compiled.push(Compiled { unit, why }));
+    }
+
+    /// Why an input listed by a stored build does not match here.
+    fn differs(&self, path: &Path) -> String {
+        let shown = path.strip_prefix(self.roots.checkout()).unwrap_or(path);
+        if path.exists() {
+            format!("`{}` changed", shown.display())
+        } else {
+            format!("`{}` is missing", shown.display())
+        }
     }
 
     /// Records where the unit in `out_dir` came from. A unit about to be
@@ -470,7 +542,11 @@ impl Drop for Session {
             Err(e) => debug!("cargo-rust: cannot save the unit records: {e}"),
         }
         self.start_warm();
-        if let Ok(report) = serde_json::to_vec_pretty(&*self.report.lock().unwrap()) {
+        let report = self.report.get_mut().unwrap();
+        report.finished_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if let Ok(report) = serde_json::to_vec_pretty(&*report) {
             if let Some(dir) = self.report_path.parent() {
                 let _ = fs::create_dir_all(dir);
             }
@@ -483,6 +559,8 @@ impl Drop for Session {
 /// prepared when its rustc invocation is.
 pub struct UnitShare {
     session: Arc<Session>,
+    /// The unit, as `cargo rust why` names it.
+    label: String,
     out_dir: PathBuf,
     /// Output files expected from rustc, relative to `out_dir`.
     /// and whether rustc may leave them out (debug info).
@@ -544,6 +622,8 @@ impl UnitShare {
             .iter()
             .any(|p| p.as_str() == unit.profile.name.as_str())
         {
+            let why = format!("the profile `{}` is not shared", unit.profile.name);
+            session.compiled(&label(unit), why);
             return Ok(None);
         }
         let mut names = Vec::new();
@@ -582,6 +662,7 @@ impl UnitShare {
             .iter()
             .any(|t| matches!(t, CrateType::Dylib | CrateType::Cdylib));
         Ok(Some(UnitShare {
+            label: label(unit),
             names_itself,
             session,
             out_dir: out_dir.to_path_buf(),
@@ -604,24 +685,33 @@ impl UnitShare {
             arg.push(to);
             rustc.arg(arg);
         }
-        let (pre_key, deps) = match self.pre_key(rustc) {
+        let (pre_key, deps, sketch) = match self.pre_key(rustc) {
             Some(k) => k,
             None => {
                 self.session
                     .count(|r| *r.not_published.entry("not keyable").or_default() += 1);
+                self.session
+                    .compiled(&self.label, "its inputs cannot be keyed".to_owned());
                 return None;
             }
         };
-        if let Some(replay) = self.restore(&pre_key, &deps, rustc) {
-            return Some(self.started(pre_key, deps, Some(replay), None, rustc));
-        }
+        let previous = self.swap_sketch(&sketch);
+        let mut why = match self.restore(&pre_key, &deps, rustc) {
+            Ok(replay) => return Some(self.started(pre_key, deps, Some(replay), None, rustc)),
+            Err(why) => why,
+        };
         let lock = self.session.store.lock(&pre_key).ok();
         if lock.as_ref().is_some_and(|l| l.waited) {
             // 另一个构建刚编完同一个单元：多半已经入库
-            if let Some(replay) = self.restore(&pre_key, &deps, rustc) {
-                return Some(self.started(pre_key, deps, Some(replay), None, rustc));
+            match self.restore(&pre_key, &deps, rustc) {
+                Ok(replay) => return Some(self.started(pre_key, deps, Some(replay), None, rustc)),
+                Err(again) => why = again,
             }
         }
+        if why == NOT_STORED {
+            why = self.explain(previous.as_ref(), &sketch);
+        }
+        self.session.compiled(&self.label, why);
         Some(self.started(pre_key, deps, None, lock, rustc))
     }
 
@@ -671,19 +761,25 @@ impl UnitShare {
     /// The key of the unit before its inputs are known: the rustc
     /// invocation with checkout paths normalized and dependencies replaced
     /// by the content of their artifacts.
-    fn pre_key(&self, rustc: &ProcessBuilder) -> Option<(Key, Vec<String>)> {
+    fn pre_key(&self, rustc: &ProcessBuilder) -> Option<(Key, Vec<String>, Sketch)> {
         let session = &self.session;
         let mut deps = Vec::new();
+        let mut sketch = Sketch::default();
         let roots = &session.roots;
         let norm = |s: &OsStr| -> Option<String> { Some(roots.normalize(s.to_str()?)) };
         let mut h = KeyHasher::new("cargo-rust unit");
         h.str(&session.rustc_version);
+        let mut toolchain = KeyHasher::new("toolchain");
+        toolchain.str(&session.rustc_version);
 
         let program = Path::new(rustc.get_program());
         h.str(&norm(program.as_os_str())?);
+        toolchain.str(&norm(program.as_os_str())?);
         if let Some((key, _)) = session.hash(program) {
             h.key(&key);
+            toolchain.key(&key);
         }
+        sketch.toolchain = toolchain.finish().to_hex();
         if let Some(cwd) = rustc.get_cwd() {
             h.str(&norm(cwd.as_os_str())?);
         }
@@ -692,6 +788,18 @@ impl UnitShare {
             .get_args()
             .map(|a| a.to_str())
             .collect::<Option<Vec<&str>>>()?;
+        // 参数和环境变量单独记一份：依赖和源文件的内容另外记
+        let mut flags = KeyHasher::new("flags");
+        for arg in args.iter().filter(|a| !a.starts_with("--diagnostic-width")) {
+            flags.str(&roots.normalize(arg));
+        }
+        for (name, value) in rustc.get_envs() {
+            if !VOLATILE_ENV.contains(&name.as_str()) {
+                flags.str(name);
+                flags.str(&value.as_deref().and_then(norm).unwrap_or_default());
+            }
+        }
+        sketch.flags = flags.finish().to_hex();
         let links = args.windows(2).any(|w| {
             w[0] == "--crate-type"
                 && matches!(
@@ -718,6 +826,7 @@ impl UnitShare {
                             let key = session.hash(Path::new(path))?.0;
                             h.str(name).key(&key);
                             deps.push(key.to_hex());
+                            sketch.deps.insert(name.to_owned(), key.to_hex());
                         }
                         None => {
                             h.str(v);
@@ -732,6 +841,7 @@ impl UnitShare {
                             for (name, key) in self.artifacts(Path::new(dir), links)? {
                                 h.str(&name).key(&key);
                                 deps.push(key.to_hex());
+                                sketch.deps.insert(name, key.to_hex());
                             }
                         }
                         Some(("native" | "all", dir)) => native_dirs.push(PathBuf::from(dir)),
@@ -795,15 +905,90 @@ impl UnitShare {
             for file in files {
                 let rel = file.strip_prefix(root).unwrap_or(file).to_str()?;
                 h.str(&rel.replace('\\', "/"));
-                match session.hash(file) {
-                    Some((key, _)) => h.key(&key),
-                    None => h.str("\u{0}missing"),
+                let state = match session.hash(file) {
+                    Some((key, _)) => {
+                        h.key(&key);
+                        key.to_hex()
+                    }
+                    None => {
+                        h.str("\u{0}missing");
+                        "missing".to_owned()
+                    }
                 };
+                sketch.files.insert(rel.replace('\\', "/"), state);
             }
         }
         deps.sort();
         deps.dedup();
-        Some((h.finish(), deps))
+        Some((h.finish(), deps, sketch))
+    }
+
+    /// Keeps `sketch` in the unit's directory; the one kept by the last
+    /// build of the unit.
+    fn swap_sketch(&self, sketch: &Sketch) -> Option<Sketch> {
+        let path = self.out_dir.parent()?.join(SKETCH);
+        let previous = fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        if let Ok(bytes) = serde_json::to_vec(sketch) {
+            let _ = paths::write(&path, bytes);
+        }
+        previous
+    }
+
+    /// Why nothing stored matched, from what changed since the last build
+    /// of the unit here.
+    fn explain(&self, old: Option<&Sketch>, new: &Sketch) -> String {
+        let Some(old) = old else {
+            return format!("{NOT_STORED}; first build of it here");
+        };
+        let mut why = Vec::new();
+        if old.toolchain != new.toolchain {
+            why.push("the toolchain changed".to_owned());
+        }
+        let root = self.package_files.as_ref().map(|(root, _)| root.as_path());
+        let shown = |rel: &String| match root {
+            Some(root) => {
+                let path = root.join(rel);
+                path.strip_prefix(self.session.roots.checkout())
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string()
+            }
+            None => rel.clone(),
+        };
+        let files: Vec<String> = new
+            .files
+            .iter()
+            .filter(|(rel, state)| old.files.get(*rel) != Some(state))
+            .map(|(rel, _)| rel)
+            .chain(old.files.keys().filter(|rel| !new.files.contains_key(*rel)))
+            .map(shown)
+            .collect();
+        if !files.is_empty() {
+            why.push(format!("{} changed", listed(&files)));
+        }
+        let mut deps: Vec<String> = new
+            .deps
+            .iter()
+            .filter(|(name, key)| old.deps.get(*name) != Some(key))
+            .map(|(name, _)| crate_of(name).to_owned())
+            .collect();
+        deps.sort();
+        deps.dedup();
+        match deps.len() {
+            0 => {}
+            1 => why.push(format!("its dependency {} changed", listed(&deps))),
+            _ => why.push(format!("its dependencies {} changed", listed(&deps))),
+        }
+        if old.flags != new.flags {
+            why.push("its flags or environment changed".to_owned());
+        }
+        if why.is_empty() {
+            NOT_STORED.to_owned()
+        } else {
+            why.join("; ")
+        }
     }
 
     /// The artifacts of a dependency unit in `dir` and their content. A
@@ -880,11 +1065,19 @@ impl UnitShare {
     }
 
     /// Restores the newest entry of `pre_key` whose inputs match this
-    /// checkout.
-    fn restore(&self, pre_key: &Key, deps: &[String], rustc: &ProcessBuilder) -> Option<Replay> {
+    /// checkout; why none did, otherwise.
+    fn restore(
+        &self,
+        pre_key: &Key,
+        deps: &[String],
+        rustc: &ProcessBuilder,
+    ) -> Result<Replay, String> {
         let session = &self.session;
+        // 最新那个条目为什么对不上，最能说明这次为什么要编
+        let mut miss = None;
         for entry in session.store.entries(pre_key) {
-            if !self.verify(&entry, rustc) {
+            if let Err(why) = self.verify(&entry, rustc) {
+                miss.get_or_insert(why);
                 continue;
             }
             let m = &entry.manifest;
@@ -901,7 +1094,7 @@ impl UnitShare {
             };
             // 记不下来源就不恢复：清库后找不到它，会一直用下去
             if !session.record(&self.out_dir, record) {
-                return None;
+                return Err("where it would come from cannot be recorded".to_owned());
             }
             // 标记刚用过：清理共享库时跳过最近用过的条目
             session.store.mark_used(&entry.dir);
@@ -910,15 +1103,16 @@ impl UnitShare {
                     session.count(|r| r.restored += 1);
                     debug!("cargo-rust: restored {}", entry.dir.display());
                     self.list_warm(&entry, rustc);
-                    return Some(replay);
+                    return Ok(replay);
                 }
                 Err(e) => {
                     // 换下一个条目；都不行就照常编译，rustc 会覆盖恢复了一半的文件
                     debug!("cargo-rust: cannot restore {}: {e}", entry.dir.display());
+                    miss.get_or_insert_with(|| "the stored build cannot be restored".to_owned());
                 }
             }
         }
-        None
+        Err(miss.unwrap_or_else(|| NOT_STORED.to_owned()))
     }
 
     /// Lists a unit just restored from `entry` to be compiled again in the
@@ -940,14 +1134,15 @@ impl UnitShare {
         if Path::new(rustc.get_program()) != session.rustc_path {
             return;
         }
-        let writes_elsewhere = |a: &String| {
+        let names_paths = |kinds: &str| kinds.split(',').any(|k| k.contains('='));
+        let writes_elsewhere = |(i, a): (usize, &String)| {
             a == "-o"
                 || a.contains("link-arg")
                 || a.contains("save-temps")
-                || a.strip_prefix("--emit=")
-                    .is_some_and(|kinds| kinds.split(',').any(|k| k.contains('=')))
+                || a.strip_prefix("--emit=").is_some_and(names_paths)
+                || (a == "--emit" && args.get(i + 1).is_some_and(|k| names_paths(k)))
         };
-        if args.iter().any(writes_elsewhere) {
+        if args.iter().enumerate().any(writes_elsewhere) {
             return;
         }
         let mut incremental = false;
@@ -1038,12 +1233,12 @@ impl UnitShare {
 
     /// Whether every input `entry` lists has the same content here, and
     /// every environment variable it read the same value.
-    fn verify(&self, entry: &Entry, rustc: &ProcessBuilder) -> bool {
+    fn verify(&self, entry: &Entry, rustc: &ProcessBuilder) -> Result<(), String> {
         let session = &self.session;
         let m = &entry.manifest;
         if let Some(bound) = &m.bound {
             if Path::new(bound) != session.roots.checkout() {
-                return false;
+                return Err("the stored build names another checkout's path".to_owned());
             }
         }
         for input in &m.inputs {
@@ -1060,22 +1255,22 @@ impl UnitShare {
                     path.display(),
                     entry.dir.display()
                 );
-                return false;
+                return Err(session.differs(&path));
             }
         }
         for (name, value) in &m.env {
             let now = match rustc.get_env(name) {
                 Some(v) => match v.to_str() {
                     Some(s) => Some(session.roots.normalize(s)),
-                    None => return false,
+                    None => return Err(format!("the environment variable `{name}` is not UTF-8")),
                 },
                 None => None,
             };
             if now != *value {
-                return false;
+                return Err(format!("the environment variable `{name}` differs"));
             }
         }
-        true
+        Ok(())
     }
 
     /// Clones the files of `entry` into the output directory, checking each
@@ -1131,16 +1326,24 @@ impl UnitShare {
 /// fresh, holding the locks of those directories, so no `warm` is between
 /// moving outputs aside and putting them back there. Those of another
 /// profile are left to its builds, or to the next `warm`.
-fn recover_warm(build: &Path, dirs: &[String], path: &Path) {
+fn recover_warm(bcx: &BuildContext<'_, '_>, build: &Path, dirs: &[String], path: &Path) {
     let Some(journal) = Journal::read(path) else {
         return;
     };
     let lock = Path::new(&journal.lock);
-    if dirs
+    if !dirs
         .iter()
         .any(|d| build.join(d).join(".cargo-build-lock") == lock)
     {
-        journal.recover(path);
+        return;
+    }
+    // 放不回去就把这个单元的输出全删掉，让它重编，不能拿 rustc 写了一半的去判断新鲜度
+    if !journal.recover(path) && !journal.discard(path) {
+        let _ = bcx.gctx.shell().warn(format!(
+            "cargo-rust: cannot put back or remove the outputs `cargo rust warm` moved aside in \
+             `{}`; run `cargo clean`",
+            journal.out_dir.display()
+        ));
     }
 }
 
@@ -1576,7 +1779,7 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
             dirs.push(format!("{}/{profile}", bcx.target_data.short_name(kind)));
         }
     }
-    recover_warm(&build, &dirs, &private.join("warm-journal"));
+    recover_warm(bcx, &build, &dirs, &private.join("warm-journal"));
     if let Some(store) = store_dir
         .filter(|d| d.exists())
         .and_then(|d| Store::open(d).ok())
@@ -1587,8 +1790,12 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
         return;
     }
     let current = store_dir.and_then(Store::id_of);
-    // 上次核对之后库没换、也没有中断留下的日志：记录里不会有过期的，不必读整份记录
-    let checked = private.join("units.checked");
+    // 这几个档位上次核对之后库没换、也没有中断留下的日志：记录里不会有过期的，
+    // 不必读整份记录。按档位分开记：别的档位换库后还没核对过
+    let checked = private.join(format!(
+        "checked-{}",
+        dirs.join("+").replace(['/', '\\'], "_")
+    ));
     let stamp = current.as_deref().unwrap_or("none");
     if logs.is_empty() && fs::read_to_string(&checked).is_ok_and(|s| s == stamp) {
         return;

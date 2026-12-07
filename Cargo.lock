@@ -540,6 +540,8 @@ dependencies = [
  "filetime",
  "home 0.5.12",
  "libc",
+ "serde",
+ "serde_json",
  "tempfile",
  "toml",
 ]

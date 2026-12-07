@@ -141,8 +141,10 @@ impl Journal {
     /// once everything is back; `false` when something could not be put
     /// back, and the journal is kept to try again.
     pub fn recover(&self, path: &Path) -> bool {
-        if !self.out_dir.is_dir() {
-            // 整个输出目录已经被清掉了（cargo clean）：没什么可放回的
+        let aside = |name: &OsString| self.out_dir.join(aside_name(name));
+        // 输出目录已经被清掉（cargo clean），或者一个都还没挪开（挪之前就被杀了）：
+        // rustc 没跑过，没什么可放回、可删的
+        if !self.out_dir.is_dir() || !self.names.iter().any(|n| aside(n).exists()) {
             let _ = fs::remove_file(path);
             return true;
         }
@@ -167,6 +169,27 @@ impl Journal {
         }
         let _ = fs::remove_file(path);
         true
+    }
+
+    /// When [`Journal::recover`] fails: removes every file of the output
+    /// directory, moved aside or not, so that Cargo compiles the unit again
+    /// instead of using what rustc run by `warm` left. Removes the journal
+    /// once done; `false` when a file cannot be removed.
+    pub fn discard(&self, path: &Path) -> bool {
+        let mut gone = true;
+        if let Ok(entries) = fs::read_dir(&self.out_dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_file())
+                    && fs::remove_file(entry.path()).is_err()
+                {
+                    gone = false;
+                }
+            }
+        }
+        if gone {
+            let _ = fs::remove_file(path);
+        }
+        gone
     }
 }
 

@@ -210,6 +210,8 @@ pub struct ScriptShare {
     /// The files of a path package; `None` for a package from a registry
     /// or git, which never changes.
     package_files: Option<Vec<PathBuf>>,
+    /// The run, as `cargo rust why` names it.
+    label: String,
 }
 
 /// The sharing of a build script run, planned by [`ScriptPlan::plan`] once
@@ -295,6 +297,11 @@ impl ScriptShare {
             script: script.to_path_buf(),
             pkg_root: unit.pkg.root().to_path_buf(),
             package_files,
+            label: format!(
+                "{} {} (build script run)",
+                unit.pkg.name(),
+                unit.pkg.version()
+            ),
         }))
     }
 
@@ -306,21 +313,30 @@ impl ScriptShare {
         let Some(pre_key) = self.pre_key(cmd) else {
             self.session
                 .count(|r| *r.not_published.entry("not keyable").or_default() += 1);
+            self.session
+                .compiled(&self.label, "its inputs cannot be keyed".to_owned());
             return None;
         };
-        match self.restore(&pre_key, cmd) {
+        let mut why = match self.restore(&pre_key, cmd) {
             Restore::Done(output) => return Some(self.started(pre_key, Some(output), None)),
             // 旧 OUT_DIR 留在备份里没挪回去：不再恢复，免得下一次替换清掉备份
-            Restore::Stop => return Some(self.started(pre_key, None, None)),
-            Restore::Missed => {}
-        }
+            Restore::Stop => {
+                let why = "the previous OUT_DIR could not be put back".to_owned();
+                self.session.compiled(&self.label, why);
+                return Some(self.started(pre_key, None, None));
+            }
+            Restore::Missed(why) => why,
+        };
         let lock = self.session.store.lock(&pre_key).ok();
         if lock.as_ref().is_some_and(|l| l.waited) {
             // 另一个构建刚跑完同一个构建脚本：多半已经入库
-            if let Restore::Done(output) = self.restore(&pre_key, cmd) {
-                return Some(self.started(pre_key, Some(output), None));
+            match self.restore(&pre_key, cmd) {
+                Restore::Done(output) => return Some(self.started(pre_key, Some(output), None)),
+                Restore::Missed(again) => why = again,
+                Restore::Stop => {}
             }
         }
+        self.session.compiled(&self.label, why);
         Some(self.started(pre_key, None, lock))
     }
 
@@ -402,8 +418,10 @@ impl ScriptShare {
     /// checkout, returning what the script printed.
     fn restore(&self, pre_key: &Key, cmd: &ProcessBuilder) -> Restore {
         let session = &self.session;
+        let mut miss = None;
         for entry in session.store.entries(pre_key) {
-            if !self.verify(&entry, cmd) {
+            if let Err(why) = self.verify(&entry, cmd) {
+                miss.get_or_insert(why);
                 continue;
             }
             let m = &entry.manifest;
@@ -411,7 +429,7 @@ impl ScriptShare {
             let record = self.record(&m.files, m.provenance.clone(), Some(&entry), origin);
             // 记不下来源就不恢复：清库后找不到它，会一直用下去
             if !session.record(&self.unit_dir, record) {
-                return Restore::Missed;
+                return Restore::Missed("where it would come from cannot be recorded".to_owned());
             }
             session.store.mark_used(&entry.dir);
             match self.restore_entry(&entry) {
@@ -425,7 +443,8 @@ impl ScriptShare {
                 }
                 // 换下一个条目；都不行就照常运行，OUT_DIR 没有动过
                 Err(RestoreFailed::Untouched(e)) => {
-                    debug!("cargo-rust: cannot restore {}: {e}", entry.dir.display())
+                    debug!("cargo-rust: cannot restore {}: {e}", entry.dir.display());
+                    miss.get_or_insert_with(|| "the stored run cannot be restored".to_owned());
                 }
                 // 旧的 OUT_DIR 挪不回去了：留着备份，不再试别的条目（下一次会先清掉备份所在的位置）
                 Err(RestoreFailed::Displaced(e, aside)) => {
@@ -440,16 +459,16 @@ impl ScriptShare {
                 }
             }
         }
-        Restore::Missed
+        Restore::Missed(miss.unwrap_or_else(|| super::NOT_STORED.to_owned()))
     }
 
     /// Whether every input `entry` lists is in the same state here, and
     /// every variable it declared has the same value.
-    fn verify(&self, entry: &Entry, cmd: &ProcessBuilder) -> bool {
+    fn verify(&self, entry: &Entry, cmd: &ProcessBuilder) -> Result<(), String> {
         let session = &self.session;
         let m = &entry.manifest;
         if m.bound.is_some() {
-            return false;
+            return Err("the stored run names another checkout's path".to_owned());
         }
         for input in &m.inputs {
             let path = session.roots.denormalize_path(&input.path);
@@ -466,22 +485,22 @@ impl ScriptShare {
                     path.display(),
                     entry.dir.display()
                 );
-                return false;
+                return Err(session.differs(&path));
             }
         }
         for (name, value) in &m.env {
             let now = match cmd.get_env(name) {
                 Some(v) => match v.to_str() {
                     Some(s) => Some(session.roots.normalize(s)),
-                    None => return false,
+                    None => return Err(format!("the environment variable `{name}` is not UTF-8")),
                 },
                 None => None,
             };
             if now != *value {
-                return false;
+                return Err(format!("the environment variable `{name}` differs"));
             }
         }
-        true
+        Ok(())
     }
 
     /// The state of an input path: the content hash of a file, the names and
@@ -873,7 +892,8 @@ impl ScriptStarted {
 /// What trying to restore a run came to.
 enum Restore {
     Done(Output),
-    Missed,
+    /// Why no stored run was restored.
+    Missed(String),
     /// `OUT_DIR` is kept aside and could not be moved back: not to be tried
     /// again in this build.
     Stop,

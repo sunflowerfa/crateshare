@@ -730,6 +730,7 @@ fn logging_tool() -> std::path::PathBuf {
 }
 
 #[cfg(unix)]
+#[cfg(unix)]
 #[cargo_test]
 fn restored_incremental_units_are_warmed() {
     let (a, b) = checkouts(&[]);
@@ -907,4 +908,44 @@ fn fresh_builds_open_no_session() {
         .with_stderr_does_not_contain("[RUNNING] [..]")
         .run();
     assert_eq!(stamps(), before);
+}
+
+#[cargo_test]
+fn why_units_were_compiled_is_recorded() {
+    let (a, b) = checkouts(&[]);
+    shared(&a, "build").run();
+    shared(&b, "build").run();
+    b.change_file(
+        "bar/src/lib.rs",
+        r#"pub fn greet() -> &'static str { "edited" }"#,
+    );
+    shared(&b, "build").run();
+    let text = fs::read_to_string(b.root().join("target/cargo-rust/last-build.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let why: Vec<(String, String)> = v["compiled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["unit"].as_str().unwrap().to_owned(),
+                c["why"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    // bar 的源文件改了；foo 依赖的 bar 变了，库里没有这个组合
+    assert_eq!(
+        why,
+        [
+            (
+                "bar 0.1.0 (lib)".to_owned(),
+                "`bar/src/lib.rs` changed".to_owned()
+            ),
+            (
+                "foo 0.1.0 (bin \"foo\")".to_owned(),
+                "its dependency `bar` changed".to_owned()
+            ),
+        ]
+    );
+    assert!(v["finished_at"].as_u64().unwrap() > 0);
 }
