@@ -141,8 +141,9 @@ priority. It runs each of their rustc invocations again, unchanged:
 rustc keeps the front end's results when only the output directory
 differs, but generates all the code again. Each runs holding the lock
 Cargo holds while it builds, with the restored outputs moved aside and
-put back after, unchanged. If `warm` is killed meanwhile, the next build
-of that profile, which holds the same lock, first puts every output back
+put back after, unchanged. If `warm` is killed meanwhile, the lock is
+held until the rustc it started ends too (on Unix); then the next build
+of that profile, which takes the same lock, first puts every output back
 from the journal `warm` wrote and removes what rustc wrote, whole or not;
 so does the next `warm`. Crates compiled through a wrapper, or whose
 rustc invocation names other files to write (`-o`, `--emit` paths, linker

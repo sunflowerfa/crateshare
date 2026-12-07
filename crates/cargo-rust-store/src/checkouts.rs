@@ -79,6 +79,13 @@ impl Store {
     /// records nothing else.
     pub fn touch(&self, build_dir: &Path) {
         let file = self.checkout_file(build_dir);
+        // 一小时内标记过就不再标：这期间副本本来就算在用，清理不会动它的条目
+        let recent = fs::metadata(&file)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < 60 * 60));
+        if recent {
+            return;
+        }
         if let Some(used) = CheckoutUse::read(&file) {
             for rel in &used.entries {
                 self.mark_used(&self.root().join(rel));

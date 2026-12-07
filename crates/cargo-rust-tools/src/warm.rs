@@ -162,15 +162,18 @@ fn warm_unit(unit: &WarmUnit, journal_path: &Path, stop: &Stop) -> Done {
             return Done::Skipped;
         }
     }
-    let stopped = run(unit, stop);
+    let stopped = run(unit, stop, &build_lock);
     // 放不回去就留着日志，下一次构建开始前接着放
     journal.recover(journal_path);
     drop(build_lock);
     if stopped { Done::Stopped } else { Done::Warmed }
 }
 
-/// Runs rustc; `true` when it was stopped for a build.
-fn run(unit: &WarmUnit, stop: &Stop) -> bool {
+/// Runs rustc; `true` when it was stopped for a build. rustc inherits the
+/// lock of the build directory (on Unix): if `warm` is killed, the lock is
+/// held until rustc and what it started end too, and only then can a
+/// build put the outputs back.
+fn run(unit: &WarmUnit, stop: &Stop, build_lock: &fs::File) -> bool {
     let mut rustc = Command::new(&unit.program);
     rustc.args(&unit.args);
     for name in JOBSERVER_ENV {
@@ -190,7 +193,10 @@ fn run(unit: &WarmUnit, stop: &Stop) -> bool {
         // 自成一个进程组：叫停时连同它起的链接器一起停下
         use std::os::unix::process::CommandExt;
         rustc.process_group(0);
+        inherit(build_lock);
     }
+    #[cfg(not(unix))]
+    let _ = build_lock;
     let Ok(mut child) = rustc
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -206,6 +212,21 @@ fn run(unit: &WarmUnit, stop: &Stop) -> bool {
         }
         if stop.wait(Duration::from_millis(100)) {
             return stop_all(&mut child);
+        }
+    }
+}
+
+/// Lets the processes started from now on keep `file` open, and so the
+/// lock on it.
+#[cfg(unix)]
+fn inherit(file: &fs::File) {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    // SAFETY: libc calls on a descriptor this process owns.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
         }
     }
 }

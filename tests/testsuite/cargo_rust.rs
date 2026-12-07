@@ -887,3 +887,24 @@ fn outputs_a_killed_warm_left_aside_are_put_back_first() {
     assert_ne!(fs::read(out.join(&rlib)).unwrap(), b"half");
     assert_eq!(run(&b, "debug"), "hello\n");
 }
+
+#[cargo_test]
+fn fresh_builds_open_no_session() {
+    // 什么都不用编、不用跑的构建不读写共享记录：大工作区的无改动构建和关掉共享一样快
+    let (a, _b) = script_checkouts(DECLARING_SCRIPT);
+    shared(&a, "build").run();
+    let private = a.root().join("target/cargo-rust");
+    let stamps = || {
+        ["units.json", "index.json", "last-build.json"].map(|f| {
+            fs::metadata(private.join(f))
+                .and_then(|m| m.modified())
+                .unwrap()
+        })
+    };
+    let before = stamps();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    shared(&a, "build -v")
+        .with_stderr_does_not_contain("[RUNNING] [..]")
+        .run();
+    assert_eq!(stamps(), before);
+}

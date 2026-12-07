@@ -20,7 +20,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cargo_rust_store::{
     Entry, Input, Key, KeyHasher, Manifest, Origin, Provenance, Snapshot, Stat, UnitLock,
@@ -210,6 +210,29 @@ pub struct ScriptShare {
     /// The files of a path package; `None` for a package from a registry
     /// or git, which never changes.
     package_files: Option<Vec<PathBuf>>,
+}
+
+/// The sharing of a build script run, planned by [`ScriptPlan::plan`] once
+/// the run is known to happen: a build whose runs are all fresh opens no
+/// session and lists no package.
+#[derive(Clone, Default)]
+pub struct ScriptPlan(Arc<Mutex<Option<ScriptShare>>>);
+
+impl ScriptPlan {
+    pub fn plan(
+        &self,
+        build_runner: &BuildRunner<'_, '_>,
+        unit: &Unit,
+        script: &Path,
+        out_dir: &Path,
+    ) -> CargoResult<()> {
+        *self.0.lock().unwrap() = ScriptShare::plan(build_runner, unit, script, out_dir)?;
+        Ok(())
+    }
+
+    pub fn take(&self) -> Option<ScriptShare> {
+        self.0.lock().unwrap().take()
+    }
 }
 
 /// A build script run about to happen or be restored.

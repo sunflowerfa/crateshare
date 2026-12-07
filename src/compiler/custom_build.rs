@@ -365,9 +365,11 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     // NOTE: if you add any profile flags, be sure to update
     // `Profiles::get_profile_run_custom_build` so that those flags get
     // carried over.
-    // cargo-rust: lets the checkouts of a project share the run, see `rust_share`.
-    let share =
-        super::rust_share::ScriptShare::plan(build_runner, unit, &to_exec, &script_out_dir)?;
+    // cargo-rust: lets the checkouts of a project share the run, see `rust_share`;
+    // planned below, only when the run is to happen.
+    let share = super::rust_share::ScriptPlan::default();
+    let share_planned = share.clone();
+    let share_script = (to_exec.clone(), script_out_dir.clone());
     let to_exec = to_exec.into_os_string();
     let mut cmd = build_runner.compilation.host_process(to_exec, &unit.pkg)?;
     let debug = unit.profile.debuginfo.is_turned_on();
@@ -599,7 +601,7 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
 
         // And now finally, run the build command itself!
         let timestamp = paths::set_invocation_time(&run_files.root)?;
-        let shared = share.and_then(|s| s.start(&cmd));
+        let shared = share.take().and_then(|s| s.start(&cmd));
         let restored = shared.as_ref().and_then(|s| s.restored().cloned());
         if restored.is_none() {
             state.running(&cmd);
@@ -753,6 +755,7 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
 
     let mut job = fingerprint::prepare_target(build_runner, unit, false)?;
     if job.freshness().is_dirty() {
+        share_planned.plan(build_runner, unit, &share_script.0, &share_script.1)?;
         job.before(dirty);
     } else {
         job.before(fresh);

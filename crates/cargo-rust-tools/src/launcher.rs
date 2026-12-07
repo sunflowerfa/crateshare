@@ -75,8 +75,23 @@ fn main() {
         env::set_var("RUSTUP_TOOLCHAIN", name);
         env::set_var("RUSTUP_HOME", &rustup_home);
     }
-    stop_warm(rest);
+    let command = subcommand(rest);
+    stop_warm(command);
     run(&cargo, rest);
+}
+
+/// The subcommand Cargo is run with.
+fn subcommand(args: &[OsString]) -> Option<&str> {
+    let mut it = args.iter().filter_map(|a| a.to_str());
+    loop {
+        match it.next() {
+            Some(a) if WITH_VALUE.contains(&a) => {
+                it.next();
+            }
+            Some(a) if a.starts_with('-') => {}
+            other => return other,
+        }
+    }
 }
 
 /// Subcommands that build, and wait for the lock of the build directory.
@@ -91,17 +106,7 @@ const WITH_VALUE: &[&str] = &["-Z", "-C", "--config", "--color"];
 /// Asks `cargo rust warm`, when it runs in the build directory of this
 /// checkout, to stop for this build: it would hold the build directory's
 /// lock for as long as rustc takes on one unit.
-fn stop_warm(args: &[OsString]) {
-    let mut it = args.iter().filter_map(|a| a.to_str());
-    let command = loop {
-        match it.next() {
-            Some(a) if WITH_VALUE.contains(&a) => {
-                it.next();
-            }
-            Some(a) if a.starts_with('-') => {}
-            other => break other,
-        }
-    };
+fn stop_warm(command: Option<&str>) {
     if !command.is_some_and(|c| BUILDS.contains(&c)) {
         return;
     }

@@ -33,15 +33,14 @@ use tracing::debug;
 
 use crate::compiler::build_runner::OutputFile;
 use crate::compiler::{
-    BuildContext, BuildRunner, CompileKind, CompileMode, CrateType, Executor, FileFlavor, Unit,
-    fingerprint,
+    BuildContext, BuildRunner, CompileMode, CrateType, Executor, FileFlavor, Unit, fingerprint,
 };
 use crate::context::ConfigRelativePath;
 use crate::util::{CargoResult, GlobalContext};
 use crate::workspace::{PackageId, Target, Workspace};
 
 mod script;
-pub use script::ScriptShare;
+pub use script::ScriptPlan;
 
 /// The `[cargo-rust]` configuration table.
 #[derive(Deserialize, Default)]
@@ -237,8 +236,6 @@ impl Session {
         private_profiles.sort();
         let private_dir = build.join("cargo-rust");
         paths::create_dir_all(&private_dir)?;
-        // 预热进程中途被杀留下的：先把恢复出来的产物放回再编
-        recover_warm(build_runner, &private_dir.join("warm-journal"));
         let gc_tool = Some(
             home.join("bin")
                 .join(format!("cargo-rust{}", std::env::consts::EXE_SUFFIX)),
@@ -1129,25 +1126,20 @@ impl UnitShare {
 /// [`Started`] if it has one: prints what rustc printed for a restored unit
 /// instead of running it, and records what it prints otherwise.
 /// Puts back the outputs a killed `cargo rust warm` left aside in one of
-/// the profiles of this build, see [`cargo_rust_store::warm`]. This build
-/// holds their locks, so no `warm` is between moving outputs aside and
-/// putting them back there.
-fn recover_warm(build_runner: &BuildRunner<'_, '_>, path: &Path) {
+/// the profile directories `dirs` of this build, see
+/// [`cargo_rust_store::warm`]. Called before cargo checks which units are
+/// fresh, holding the locks of those directories, so no `warm` is between
+/// moving outputs aside and putting them back there. Those of another
+/// profile are left to its builds, or to the next `warm`.
+fn recover_warm(build: &Path, dirs: &[String], path: &Path) {
     let Some(journal) = Journal::read(path) else {
         return;
     };
     let lock = Path::new(&journal.lock);
-    let files = build_runner.files();
-    let held = build_runner
-        .bcx
-        .all_kinds
+    if dirs
         .iter()
-        .copied()
-        .chain([CompileKind::Host])
-        .filter_map(|kind| files.layout(kind).build_dir().incremental().parent())
-        .any(|profile| profile.join(".cargo-build-lock") == lock);
-    // 别的档位的输出这次构建不碰：留给那个档位的构建或下一次预热
-    if held {
+        .any(|d| build.join(d).join(".cargo-build-lock") == lock)
+    {
         journal.recover(path);
     }
 }
@@ -1156,7 +1148,8 @@ fn recover_warm(build_runner: &BuildRunner<'_, '_>, path: &Path) {
 /// `cargo rust gc` removes the unit directories of a build directory that
 /// no build used for a while.
 pub fn mark_used(build_runner: &BuildRunner<'_, '_>, unit: &Unit) {
-    if !matches!(Session::get(build_runner), Ok(Some(_))) {
+    // 不经过 Session：没有单元要编的构建里没人一直拿着它，每次取都会新建再落盘
+    if !build_runner.bcx.gctx.cli_unstable().build_dir_new_layout {
         return;
     }
     let lock = build_runner.files().build_unit_lock(unit);
@@ -1575,6 +1568,15 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
                 .collect()
         })
         .unwrap_or_default();
+    // 只动这次构建的档位、目标目录：别的档位可能正在并行构建，由它自己的构建来清
+    let profile = bcx.profiles.get_dir_name();
+    let mut dirs = vec![profile.to_string()];
+    for kind in &bcx.all_kinds {
+        if !kind.is_host() {
+            dirs.push(format!("{}/{profile}", bcx.target_data.short_name(kind)));
+        }
+    }
+    recover_warm(&build, &dirs, &private.join("warm-journal"));
     if let Some(store) = store_dir
         .filter(|d| d.exists())
         .and_then(|d| Store::open(d).ok())
@@ -1584,13 +1586,12 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
     if (!path.exists() && logs.is_empty()) || bcx.gctx.cli_unstable().fine_grain_locking {
         return;
     }
-    // 只动这次构建的档位、目标目录：别的档位可能正在并行构建，由它自己的构建来清
-    let profile = bcx.profiles.get_dir_name();
-    let mut dirs = vec![profile.to_string()];
-    for kind in &bcx.all_kinds {
-        if !kind.is_host() {
-            dirs.push(format!("{}/{profile}", bcx.target_data.short_name(kind)));
-        }
+    let current = store_dir.and_then(Store::id_of);
+    // 上次核对之后库没换、也没有中断留下的日志：记录里不会有过期的，不必读整份记录
+    let checked = private.join("units.checked");
+    let stamp = current.as_deref().unwrap_or("none");
+    if logs.is_empty() && fs::read_to_string(&checked).is_ok_and(|s| s == stamp) {
+        return;
     }
     let ours = |rel: &str| {
         dirs.iter().any(|d| {
@@ -1598,7 +1599,6 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
                 .is_some_and(|r| r.starts_with('/'))
         })
     };
-    let current = store_dir.and_then(Store::id_of);
     let mut unread = Vec::new();
     let kept = UnitsLock::acquire(&path).and_then(|lock| {
         let mut units = lock.load()?;
@@ -1611,6 +1611,7 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
             }
         }
         let mut kept = Vec::new();
+        let before = units.len();
         units.retain(|rel, record| {
             if !ours(rel) {
                 return true;
@@ -1637,7 +1638,13 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
             }
             !removed
         });
-        lock.save(&units)?;
+        // 没并日志、没忘掉什么：不重写记录
+        if !logs.is_empty() || units.len() != before {
+            lock.save(&units)?;
+        }
+        if kept.is_empty() {
+            let _ = fs::write(&checked, stamp);
+        }
         // 记录落盘之后才删日志；只读出一部分的日志改名留着查，不再合并第二次：
         // 否则里面的旧记录每次都会盖掉之后的新记录
         for log in merged {
