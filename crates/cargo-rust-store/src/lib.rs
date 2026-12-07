@@ -1,0 +1,43 @@
+//! A store of compiled build units shared by the checkouts (worktrees,
+//! clones) of a project.
+//!
+//! Each checkout keeps its own build directory. Before running the compiler
+//! for a unit, Cargo computes a *pre-key* from the compiler invocation, with
+//! paths inside the checkout and inside its build directory replaced by
+//! placeholders (see [`Roots`]) and the dependencies' artifacts replaced by
+//! their content hashes. The store keeps, under each pre-key, immutable
+//! entries recording the files the compiler read and their content hashes.
+//! An entry whose inputs all match the current checkout is restored by
+//! cloning its files into the build directory, instead of compiling.
+//!
+//! Correctness rests on three rules:
+//!
+//! * Entries are never changed once published: they are staged in a private
+//!   directory and renamed into place, and their files are read-only. Builds
+//!   never read them in place, they clone them, so an entry can be removed at
+//!   any time without breaking a build that restored it.
+//! * An entry is only published when every input it lists was recorded
+//!   before the compiler ran and is unchanged afterwards ([`Snapshot`]). An
+//!   input modified while compiling may not match what the compiler read.
+//! * Restoring an entry verifies every input it lists against the current
+//!   checkout, by content ([`ContentIndex`]).
+
+mod hash;
+mod index;
+mod manifest;
+mod roots;
+mod snapshot;
+mod stat;
+mod store;
+
+pub use hash::{Key, KeyHasher, hash_file};
+pub use index::{ContentIndex, read as read_file};
+pub use manifest::{Input, Manifest, Provenance};
+pub use roots::Roots;
+pub use snapshot::Snapshot;
+pub use stat::{Kind, Stat, now_nanos};
+pub use store::{Entry, Staging, Store, UnitLock};
+
+/// Version of the on-disk format. Stores of other versions live in sibling
+/// directories and are never read.
+pub const FORMAT: u32 = 1;

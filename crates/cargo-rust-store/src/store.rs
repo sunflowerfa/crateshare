@@ -1,0 +1,364 @@
+//! The store on disk.
+//!
+//! ```text
+//! <root>/v1/
+//!   units/<ab>/<pre-key>/
+//!     entries/<entry-key>/manifest.json
+//!     entries/<entry-key>/files/<output files>
+//!     inputs.json      files seen as inputs under this pre-key
+//!     lock             held while a unit with this pre-key compiles
+//!   tmp/               entries being written
+//! ```
+
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::hash::Key;
+use crate::manifest::Manifest;
+
+/// Entries of a pre-key looked at, newest first. More than this many
+/// versions of one unit are rarely worth verifying one by one.
+const MAX_CANDIDATES: usize = 32;
+
+pub struct Store {
+    root: PathBuf,
+}
+
+/// A stored build unit.
+pub struct Entry {
+    pub dir: PathBuf,
+    pub manifest: Manifest,
+}
+
+/// An entry being written, in `tmp/`.
+pub struct Staging {
+    dir: PathBuf,
+}
+
+/// Held while compiling a unit, so another build of the same unit waits
+/// and restores it instead of compiling it too.
+pub struct UnitLock {
+    _file: Option<File>,
+    /// Whether another build held the lock first.
+    pub waited: bool,
+}
+
+impl Store {
+    /// Opens the store in `dir`, creating it if needed.
+    pub fn open(dir: &Path) -> io::Result<Store> {
+        let root = dir.join(format!("v{}", crate::FORMAT));
+        fs::create_dir_all(root.join("units"))?;
+        fs::create_dir_all(root.join("tmp"))?;
+        Ok(Store { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn unit(&self, pre_key: &Key) -> PathBuf {
+        let hex = pre_key.to_hex();
+        self.root.join("units").join(&hex[..2]).join(hex)
+    }
+
+    /// The entries stored under `pre_key`, newest first.
+    pub fn entries(&self, pre_key: &Key) -> Vec<Entry> {
+        let Ok(dirs) = fs::read_dir(self.unit(pre_key).join("entries")) else {
+            return Vec::new();
+        };
+        let mut entries: Vec<Entry> = dirs
+            .flatten()
+            .filter_map(|d| {
+                let dir = d.path();
+                let manifest = fs::read(dir.join("manifest.json")).ok()?;
+                let manifest: Manifest = serde_json::from_slice(&manifest).ok()?;
+                (manifest.format == crate::FORMAT).then_some(Entry { dir, manifest })
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            b.manifest
+                .provenance
+                .built_at
+                .cmp(&a.manifest.provenance.built_at)
+        });
+        entries.truncate(MAX_CANDIDATES);
+        entries
+    }
+
+    /// Starts writing an entry.
+    pub fn stage(&self) -> io::Result<Staging> {
+        let dir = self.root.join("tmp").join(format!(
+            "{}-{}",
+            std::process::id(),
+            crate::stat::now_nanos()
+        ));
+        fs::create_dir_all(dir.join("files"))?;
+        Ok(Staging { dir })
+    }
+
+    /// Writes `manifest` into `staging` and moves it into place as the entry
+    /// of its pre-key and inputs. `Ok(None)` if that entry already exists.
+    pub fn publish(&self, staging: Staging, manifest: &Manifest) -> io::Result<Option<Entry>> {
+        let pre_key = Key::from_hex(&manifest.pre_key)
+            .ok_or_else(|| io::Error::other("invalid pre-key in manifest"))?;
+        let target = self
+            .unit(&pre_key)
+            .join("entries")
+            .join(manifest.entry_key().to_hex());
+        if target.exists() {
+            staging.discard();
+            return Ok(None);
+        }
+        let manifest_path = staging.dir.join("manifest.json");
+        fs::write(&manifest_path, serde_json::to_vec_pretty(manifest)?)?;
+        make_read_only(&manifest_path)?;
+        fs::create_dir_all(target.parent().expect("entries dir"))?;
+        match fs::rename(&staging.dir, &target) {
+            Ok(()) => Ok(Some(Entry {
+                dir: target,
+                manifest: manifest.clone(),
+            })),
+            // 另一个构建抢先放好了同一个条目
+            Err(_) if target.exists() => {
+                staging.discard();
+                Ok(None)
+            }
+            Err(e) => {
+                staging.discard();
+                Err(e)
+            }
+        }
+    }
+
+    /// The paths (normalized) seen as inputs of units under `pre_key`, so a
+    /// build can record them before compiling.
+    pub fn known_inputs(&self, pre_key: &Key) -> Vec<String> {
+        fs::read(self.unit(pre_key).join("inputs.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// Adds `inputs` to [`Store::known_inputs`].
+    pub fn remember_inputs(&self, pre_key: &Key, inputs: &[String]) -> io::Result<()> {
+        let mut known = self.known_inputs(pre_key);
+        let before = known.len();
+        known.extend(inputs.iter().cloned());
+        known.sort();
+        known.dedup();
+        if known.len() == before {
+            return Ok(());
+        }
+        let dir = self.unit(pre_key);
+        fs::create_dir_all(&dir)?;
+        let tmp = dir.join(format!("inputs.json.{}", std::process::id()));
+        fs::write(&tmp, serde_json::to_vec(&known)?)?;
+        fs::rename(&tmp, dir.join("inputs.json"))
+    }
+
+    /// Locks `pre_key` for compiling, waiting while another build holds it.
+    pub fn lock(&self, pre_key: &Key) -> io::Result<UnitLock> {
+        let dir = self.unit(pre_key);
+        fs::create_dir_all(&dir)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("lock"))?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the store degrades to no locking where locks are unsupported"
+        )]
+        let waited = match file.try_lock() {
+            Ok(()) => false,
+            Err(fs::TryLockError::WouldBlock) => match file.lock() {
+                Ok(()) => true,
+                Err(_) => {
+                    return Ok(UnitLock {
+                        _file: None,
+                        waited: true,
+                    });
+                }
+            },
+            // 文件系统不支持锁时不去重，入库仍是原子改名，结果照样正确
+            Err(fs::TryLockError::Error(_)) => {
+                return Ok(UnitLock {
+                    _file: None,
+                    waited: false,
+                });
+            }
+        };
+        Ok(UnitLock {
+            _file: Some(file),
+            waited,
+        })
+    }
+}
+
+impl Entry {
+    /// The stored copy of output file `name`.
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.dir.join("files").join(name)
+    }
+
+    /// Copies output file `name` to `dst`, replacing it, and makes the copy
+    /// writable. On file systems that support it (APFS, Btrfs, XFS) the copy
+    /// is a clone sharing the stored blocks.
+    pub fn restore_file(&self, name: &str, dst: &Path) -> io::Result<()> {
+        match fs::remove_file(dst) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if let Some(dir) = dst.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::copy(self.file(name), dst)?;
+        make_writable(dst)
+    }
+}
+
+impl Staging {
+    /// Stores a copy of `src` as output file `name`.
+    pub fn add_file(&self, name: &str, src: &Path) -> io::Result<()> {
+        let dst = self.dir.join("files").join(name);
+        if let Some(dir) = dst.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::copy(src, &dst)?;
+        make_read_only(&dst)
+    }
+
+    /// Stores `content` as output file `name`.
+    pub fn add_bytes(&self, name: &str, content: &[u8]) -> io::Result<()> {
+        let dst = self.dir.join("files").join(name);
+        fs::write(&dst, content)?;
+        make_read_only(&dst)
+    }
+
+    pub fn discard(self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn make_read_only(path: &Path) -> io::Result<()> {
+    let mut perm = fs::metadata(path)?.permissions();
+    perm.set_readonly(true);
+    fs::set_permissions(path, perm)
+}
+
+fn make_writable(path: &Path) -> io::Result<()> {
+    let mut perm = fs::metadata(path)?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perm.set_mode(perm.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "only the owner's bit on Windows"
+    )]
+    perm.set_readonly(false);
+    fs::set_permissions(path, perm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::KeyHasher;
+    use crate::manifest::{Input, Provenance};
+
+    fn manifest(pre_key: &Key, input_hash: &str) -> Manifest {
+        Manifest {
+            format: crate::FORMAT,
+            pre_key: pre_key.to_hex(),
+            inputs: vec![Input {
+                path: "src/lib.rs".into(),
+                hash: Some(input_hash.into()),
+            }],
+            env: vec![],
+            bound: None,
+            files: vec![("libx.rlib".into(), "00".into())],
+            dep_info: None,
+            stdout: vec![],
+            stderr: vec!["warning".into()],
+            provenance: Provenance::default(),
+        }
+    }
+
+    #[test]
+    fn publish_restore_and_dedupe() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let pk = KeyHasher::new("t").str("unit").finish();
+        assert!(store.entries(&pk).is_empty());
+
+        let src = dir.path().join("libx.rlib");
+        fs::write(&src, "rlib").unwrap();
+        let staging = store.stage().unwrap();
+        staging.add_file("libx.rlib", &src).unwrap();
+        let m = manifest(&pk, "aa");
+        let entry = store.publish(staging, &m).unwrap().unwrap();
+        assert!(
+            fs::metadata(entry.file("libx.rlib"))
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+
+        // 同一输入再入库一次：已经有了
+        let staging = store.stage().unwrap();
+        staging.add_file("libx.rlib", &src).unwrap();
+        assert!(store.publish(staging, &m).unwrap().is_none());
+        // 不同输入：另一个条目
+        let staging = store.stage().unwrap();
+        staging.add_file("libx.rlib", &src).unwrap();
+        assert!(
+            store
+                .publish(staging, &manifest(&pk, "bb"))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(store.entries(&pk).len(), 2);
+        assert_eq!(fs::read_dir(store.root().join("tmp")).unwrap().count(), 0);
+
+        let out = dir.path().join("out/libx.rlib");
+        entry.restore_file("libx.rlib", &out).unwrap();
+        entry.restore_file("libx.rlib", &out).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"rlib");
+        assert!(!fs::metadata(&out).unwrap().permissions().readonly());
+    }
+
+    #[test]
+    fn known_inputs_accumulate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let pk = KeyHasher::new("t").str("unit").finish();
+        store
+            .remember_inputs(&pk, &["b".into(), "a".into()])
+            .unwrap();
+        store
+            .remember_inputs(&pk, &["a".into(), "c".into()])
+            .unwrap();
+        assert_eq!(store.known_inputs(&pk), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn lock_waits_for_the_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let pk = KeyHasher::new("t").str("unit").finish();
+        let first = store.lock(&pk).unwrap();
+        assert!(!first.waited);
+        let root = dir.path().to_path_buf();
+        let waiter = std::thread::spawn(move || {
+            let store = Store::open(&root).unwrap();
+            store.lock(&pk).unwrap().waited
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(first);
+        assert!(waiter.join().unwrap());
+    }
+}
