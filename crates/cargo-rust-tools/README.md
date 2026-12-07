@@ -56,8 +56,8 @@ warning.
 | `cargo-rust.build-scripts` | packages whose build script runs are shared, by name or `name@version`, see below; none by default |
 | `cargo rust status` | whether cargo-rust is installed, and the store used here |
 | `cargo rust sources <program>` | the units linked into a program, and the checkout and commit each was built in |
-| `cargo-rust.max-size` | the size `cargo rust gc` keeps the store under, when the checkouts in use allow it |
-| `cargo rust gc` | remove what the checkouts in use do not need; `-n` to see what, `--max <size>` for another limit |
+| `cargo-rust.max-size` | the size `cargo rust gc` keeps the store under, when what it keeps allows it |
+| `cargo rust gc` | remove what the checkouts in use do not need; `-n` to see what, without removing anything; `--max <size>` for another limit |
 | `cargo rust clear --yes` | empty the store used here; the units checkouts restored from it are rebuilt by their next build of the same profile and target (see Limits) |
 
 A build script runs in every checkout unless its package is listed in
@@ -67,37 +67,58 @@ compiled unit. It is keyed by the script, the package, the environment
 Cargo gives the script, the inherited variables a C toolchain is found and
 configured by (`PATH`, `CC`, `AR`, `ARFLAGS`, `CFLAGS`, `SDKROOT`, ... with
 their `HOST_`, `TARGET_` and per-target forms), and what the C and C++
-compilers report with `--version` (and on macOS, the SDK's version and
-build). It is restored when the files and variables the script declared
+compilers the `cc` crate would pick report with `--version` (and for macOS
+targets, the version and build of the SDK `SDKROOT` names, or of the
+default one). When those compilers cannot be told, as for the default
+compilers of MSVC and of cross targets other than Windows GNU, or one does
+not answer, the run is not shared.
+
+A run is restored when the files and variables the script declared
 (`rerun-if-changed`, `rerun-if-env-changed`, as Cargo parsed them) are
 unchanged, or, when it declared none, the files of the package and their
 list; a declared directory is compared by the names and contents of its
-files and its empty directories. Restoring replaces `OUT_DIR` with the
-stored files. List a package only after reading its script: what it reads
-without declaring it (other files, the network, other variables, programs
-on the system) is not verified.
+files and its empty directories. Restoring fills a directory beside
+`OUT_DIR`, checks every file, then replaces `OUT_DIR` with it; a restore
+that fails leaves `OUT_DIR` as it was, and the script runs. List a package
+only after reading its script: what it reads without declaring it (other
+files, the network, other variables, programs on the system) is not
+verified.
 
-A run is not stored when its `OUT_DIR` holds links, empty directories or
-executables, when a regular file in `OUT_DIR` holds the bytes of the
-checkout's or build directory's path (as given, resolved, and on Windows
-with either separator), or when a variable it gives rustc names an
-existing path outside `OUT_DIR`, the registry and git sources, and the
-checkout's own files. A path held in another form (relative, in pieces,
-encoded) is not found.
+A run is not stored when its `OUT_DIR` holds links, empty directories or,
+outside Windows, executables (an entry does not keep permissions); when a
+regular file in `OUT_DIR` holds the bytes of the checkout's or the build
+directory's path (as given, resolved, and on Windows with either
+separator); or when a variable it gives rustc names an existing path
+outside `OUT_DIR`, the registry and git sources, and the checkout's own
+files. A path held in another form (relative, in pieces, encoded) is not
+found.
 
-Every build registers its build directory in the store, with the entries
-its units came from or were stored as. `cargo rust gc` keeps the entries of
-the build directories in use: those that exist and built in the last week,
-or are on a volume that is not mounted. It removes the entries only build
-directories that are gone used, and, above the size limit, the least
-recently used of the others; the entries in use are never removed, with a
-warning when they alone are above the limit. Entries a build is storing are
-skipped. Stores of older formats, which newer versions never read, are
-removed. Builds run it in the background once a day when `cargo-rust` is
-installed.
+A build that shares units registers its build directory in the store when
+it ends, with the entries its units came from or were stored as and the
+volume it is on, and marks the entries it restores as used. `cargo rust gc`
+keeps:
+
+- the entries of the build directories in use: those that exist and built
+  in the last week, and, for a month, those whose state cannot be told (a
+  volume that is not mounted, an error reading it);
+- the entries used in the last hour, which builds may be restoring.
+
+A build directory counts as removed only when it is reported missing and
+the nearest directory above it is on the volume it was registered on (on
+Windows, where volumes are not numbered: when its checkout is still there).
+`gc` removes the entries only removed build directories used, and those no
+build directory uses that nothing used for a month; then, above the size
+limit, the least recently used of the others. What it keeps is never
+removed, with a warning when that alone is above the limit. An entry whose
+unit a build holds, or that was used since the plan, is skipped. The
+registration of a removed build directory is dropped once its entries are
+dealt with. Stores of older formats, holding only what a store holds and
+written to by nothing for a week, are removed too. One `gc` runs at a time.
+When `cargo-rust` is installed, a build that shared units starts it in the
+background at its end, once a day.
 
 `cargo clean` removes the checkout's build directory only; the store is
-kept, and a build directory removed whole is no longer registered.
+kept, and `gc` then counts the build directory as removed.
 `<build-dir>/cargo-rust/last-build.json` counts the units the last
 build that compiled anything restored and stored, and why the others were
 not stored.
@@ -127,6 +148,11 @@ not stored.
   as with Cargo, which does not rebuild when they change either.
 - Build scripts of packages not listed in `build-scripts` run in every
   checkout.
+- An entry `gc` removes while a build restores it, which the hour of grace
+  makes unlikely, fails that restore: the build compiles the unit or runs
+  the script instead.
+- A log of restored units that cannot be read is kept, with a warning; the
+  units it lists may not be rebuilt when their store is emptied.
 - With `-Zfine-grain-locking`, nothing is shared and units restored before
   are not removed when their store is emptied: Cargo's own fingerprints
   decide about them.

@@ -88,19 +88,21 @@ pub(super) fn tool_env<'a>(env: impl Iterator<Item = (&'a str, &'a str)>) -> Vec
 }
 
 /// What the C and C++ compilers the `cc` crate picks for the target of
-/// `cmd` say they are, and for macOS the SDK's build: compilers and SDKs
-/// updated in place keep their paths.
-fn toolchain(session: &Session, cmd: &ProcessBuilder) -> String {
+/// `cmd` say they are (`--version`), and for macOS the SDK's version and
+/// build: compilers and SDKs updated in place keep their paths. `None` when
+/// a compiler cannot be found or does not answer, as for the default
+/// compilers of MSVC and of cross targets other than Windows GNU: then the
+/// run is not shared.
+fn toolchain(session: &Session, cmd: &ProcessBuilder) -> Option<String> {
     let get = |name: &str| cmd.get_env(name).and_then(|v| v.into_string().ok());
     let target = get("TARGET").unwrap_or_default();
     let host = get("HOST").unwrap_or_default();
-    if let Some(known) = session.toolchains.lock().unwrap().get(&target) {
-        return known.clone();
-    }
-    let mut out = String::new();
+    let path = get("PATH").unwrap_or_default();
+    let cwd = cmd.get_cwd().map(Path::to_path_buf);
+    let under = target.replace('-', "_");
+    let kind = if target == host { "HOST" } else { "TARGET" };
+    let mut programs = Vec::new();
     for (var, default, gnu) in [("CC", "cc", "gcc"), ("CXX", "c++", "g++")] {
-        let under = target.replace('-', "_");
-        let kind = if target == host { "HOST" } else { "TARGET" };
         let set = [
             format!("{var}_{target}"),
             format!("{var}_{under}"),
@@ -111,50 +113,71 @@ fn toolchain(session: &Session, cmd: &ProcessBuilder) -> String {
         .find_map(|n| get(n));
         let program = match set {
             Some(v) => v,
-            None if target == host => default.to_owned(),
+            None if target == host && !target.contains("-msvc") => default.to_owned(),
             None if target.ends_with("-windows-gnu") => {
                 let arch = target.split('-').next().unwrap_or_default();
                 format!("{arch}-w64-mingw32-{gnu}")
             }
-            None => {
-                out.push_str(&format!("{var}: default\n"));
-                continue;
-            }
+            None => return None,
         };
-        let mut words = program.split_whitespace();
-        let version = words.next().and_then(|p| {
-            std::process::Command::new(p)
-                .args(words)
-                .arg("--version")
-                .output()
-                .ok()
-        });
-        out.push_str(&format!("{var}: {program}\n"));
-        match version {
-            Some(o) => {
-                out.push_str(&String::from_utf8_lossy(&o.stdout));
-                out.push_str(&String::from_utf8_lossy(&o.stderr));
-            }
-            None => out.push_str("unavailable\n"),
-        }
+        programs.push((var, program));
     }
-    if target.ends_with("-apple-darwin") {
-        for what in ["--show-sdk-version", "--show-sdk-build-version"] {
-            let o = std::process::Command::new("xcrun")
-                .args(["--sdk", "macosx", what])
-                .output();
-            match o {
-                Ok(o) => out.push_str(&String::from_utf8_lossy(&o.stdout)),
-                Err(_) => out.push_str("unavailable\n"),
+    let sdk = get("SDKROOT").unwrap_or_else(|| "macosx".to_owned());
+    let developer = get("DEVELOPER_DIR").unwrap_or_default();
+    // 相对路径的编译器要按脚本的工作目录找，工作目录也算进缓存键
+    let relative = programs
+        .iter()
+        .any(|(_, p)| p.contains(['/', '\\']) && !Path::new(p).is_absolute());
+    let cache_key = format!(
+        "{target}\0{programs:?}\0{path}\0{sdk}\0{developer}\0{}",
+        if relative {
+            cwd.as_deref()
+                .map(Path::to_string_lossy)
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        }
+    );
+    if let Some(known) = session.toolchains.lock().unwrap().get(&cache_key) {
+        return known.clone();
+    }
+    let probe = |program: &str, args: &[&str]| -> Option<String> {
+        let mut c = std::process::Command::new(program);
+        c.args(args).env("PATH", &path);
+        if let Some(cwd) = &cwd {
+            c.current_dir(cwd);
+        }
+        let o = c.output().ok().filter(|o| o.status.success())?;
+        let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&o.stderr));
+        Some(text)
+    };
+    let found = (|| {
+        let mut out = String::new();
+        for (var, program) in &programs {
+            // 和 cc 一样：整个值是一个存在的文件时当作程序路径（路径里可以有空格），否则按空白拆
+            let (exe, mut args): (&str, Vec<&str>) = if Path::new(program).is_file() {
+                (program.as_str(), Vec::new())
+            } else {
+                let mut words = program.split_whitespace();
+                (words.next()?, words.collect())
+            };
+            args.push("--version");
+            out.push_str(&format!("{var}: {program}\n{}", probe(exe, &args)?));
+        }
+        if target.ends_with("-apple-darwin") {
+            for what in ["--show-sdk-version", "--show-sdk-build-version"] {
+                out.push_str(&probe("xcrun", &["--sdk", &sdk, what])?);
             }
         }
-    }
+        Some(out)
+    })();
     session
         .toolchains
         .lock()
         .unwrap()
-        .insert(target, out.clone());
-    out
+        .insert(cache_key, found.clone());
+    found
 }
 
 /// The state of an input that is a directory: the names and contents of
@@ -285,6 +308,10 @@ impl ScriptShare {
                     for file in walk_files(&path) {
                         session.snapshot_add(&mut snapshot, &file);
                     }
+                    // 子目录也记下：没有文件的子目录在运行中出现或消失也算改动
+                    for dir in walk_dirs(&path) {
+                        session.snapshot_add(&mut snapshot, &dir);
+                    }
                 }
                 session.snapshot_add(&mut snapshot, &path);
             }
@@ -331,7 +358,7 @@ impl ScriptShare {
             h.str(name);
             h.str(&roots.normalize(value));
         }
-        h.str(&toolchain(session, cmd));
+        h.str(&toolchain(session, cmd)?);
         Some(h.finish())
     }
 
@@ -350,6 +377,7 @@ impl ScriptShare {
             if !session.record(&self.unit_dir, record) {
                 return None;
             }
+            session.store.mark_used(&entry.dir);
             match self.restore_entry(&entry) {
                 Ok(output) => {
                     session.count(|r| r.restored += 1);
@@ -359,7 +387,7 @@ impl ScriptShare {
                     );
                     return Some(output);
                 }
-                // 换下一个条目；都不行就照常运行，构建脚本会覆盖恢复了一半的文件
+                // 换下一个条目；都不行就照常运行，OUT_DIR 没有动过
                 Err(e) => debug!("cargo-rust: cannot restore {}: {e}", entry.dir.display()),
             }
         }
@@ -471,27 +499,45 @@ impl ScriptShare {
     fn restore_entry(&self, entry: &Entry) -> io::Result<Output> {
         let session = &self.session;
         let m = &entry.manifest;
-        // 先清空：本副本以前跑出来的旧文件不能留着，恢复结果要和入库时的 OUT_DIR 一样
-        match fs::remove_dir_all(&self.out_dir) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        fs::create_dir_all(&self.out_dir)?;
-        for (name, hex) in &m.files {
-            let dst = self.out_dir.join(name);
-            entry.restore_file(name, &dst)?;
-            filetime::set_file_mtime(&dst, FileTime::now())?;
-            let stat = Stat::of(&dst)?;
-            let (key, hashed_at) = read_file(&dst, &stat)?;
-            if key.to_hex() != *hex {
-                return Err(io::Error::other(format!("`{name}` differs from its hash")));
+        // 先在旁边的临时目录里恢复并核对，全对了再整个换掉 OUT_DIR：
+        // 本副本以前跑出来的旧文件不留下，恢复失败时 OUT_DIR 也原样不动
+        let staged = self
+            .unit_dir
+            .join(format!("out.restoring-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&staged);
+        let filled = (|| {
+            fs::create_dir_all(&staged)?;
+            let mut keys = Vec::new();
+            for (name, hex) in &m.files {
+                let dst = staged.join(name);
+                entry.restore_file(name, &dst)?;
+                filetime::set_file_mtime(&dst, FileTime::now())?;
+                let (key, hashed_at) = read_file(&dst, &Stat::of(&dst)?)?;
+                if key.to_hex() != *hex {
+                    return Err(io::Error::other(format!("`{name}` differs from its hash")));
+                }
+                keys.push((name, key, hashed_at));
             }
-            session
-                .index
-                .lock()
-                .unwrap()
-                .remember(&dst, stat, key, hashed_at);
+            match fs::remove_dir_all(&self.out_dir) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+            fs::rename(&staged, &self.out_dir)?;
+            Ok(keys)
+        })();
+        let keys = match filled {
+            Ok(keys) => keys,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staged);
+                return Err(e);
+            }
+        };
+        let mut index = session.index.lock().unwrap();
+        for (name, key, hashed_at) in keys {
+            let dst = self.out_dir.join(name);
+            index.remember(&dst, Stat::of(&dst)?, key, hashed_at);
         }
+        drop(index);
         let text = |v: &[String]| {
             let mut s = v
                 .iter()
@@ -747,6 +793,24 @@ impl ScriptStarted {
         session.record(&share.unit_dir, record);
         Ok(Ok(new))
     }
+}
+
+/// Every directory below `dir`.
+fn walk_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                out.push(entry.path());
+                stack.push(entry.path());
+            }
+        }
+    }
+    out
 }
 
 /// Why the files of `out_dir` cannot be stored as they are: links, other

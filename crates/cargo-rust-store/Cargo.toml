@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 blake3.workspace = true
+filetime.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 

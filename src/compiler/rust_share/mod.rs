@@ -92,7 +92,7 @@ pub struct Session {
     /// [`script::tool_env`].
     tool_env: Vec<(String, String)>,
     /// What the C compilers of each target say they are, see `script`.
-    toolchains: Mutex<BTreeMap<String, String>>,
+    toolchains: Mutex<BTreeMap<String, Option<String>>>,
     index: Mutex<ContentIndex>,
     index_path: PathBuf,
     report_path: PathBuf,
@@ -389,28 +389,26 @@ impl Drop for Session {
             lock.save(&units)?;
             // 记录落盘之后、放锁之前删日志：别的构建合并日志时也拿着这把锁
             let _ = fs::remove_file(&self.log_path);
-            Ok(units
-                .values()
-                .filter_map(|r| r.entry.as_deref().map(PathBuf::from))
-                .collect::<Vec<_>>())
+            // 登记这个构建目录在用哪些条目，清理共享库时保留；也在锁里写，
+            // 别的档位同时结束的构建不会拿旧的记录盖掉新的登记
+            let used = CheckoutUse {
+                build_dir: build.to_string_lossy().into_owned(),
+                checkout: self.roots.checkout().to_string_lossy().into_owned(),
+                last_build: self.built_here().built_at,
+                entries: units
+                    .values()
+                    .filter_map(|r| r.entry.as_deref())
+                    .filter_map(|e| self.store.relative(Path::new(e)))
+                    .collect(),
+                volume: volume_of(&build),
+            };
+            if let Err(e) = self.store.register(&used) {
+                debug!("cargo-rust: cannot register the build directory: {e}");
+            }
+            Ok(())
         });
         match saved {
-            Ok(entries) => {
-                // 登记这个构建目录在用哪些条目，清理共享库时保留
-                let used = CheckoutUse {
-                    build_dir: build.to_string_lossy().into_owned(),
-                    checkout: self.roots.checkout().to_string_lossy().into_owned(),
-                    last_build: self.built_here().built_at,
-                    entries: entries
-                        .iter()
-                        .filter_map(|e| self.store.relative(e))
-                        .collect(),
-                };
-                if let Err(e) = self.store.register(&used) {
-                    debug!("cargo-rust: cannot register the build directory: {e}");
-                }
-                self.start_gc();
-            }
+            Ok(()) => self.start_gc(),
             Err(e) => debug!("cargo-rust: cannot save the unit records: {e}"),
         }
         if let Ok(report) = serde_json::to_vec_pretty(&*self.report.lock().unwrap()) {
@@ -846,6 +844,8 @@ impl UnitShare {
             if !session.record(&self.out_dir, record) {
                 return None;
             }
+            // 标记刚用过：清理共享库时跳过最近用过的条目
+            session.store.mark_used(&entry.dir);
             match self.restore_entry(&entry) {
                 Ok(replay) => {
                     session.count(|r| r.restored += 1);
@@ -1314,15 +1314,25 @@ static METADATA_ROOT: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
 
 /// Adds the units of a restore log, see [`Session::record`], to `units`.
 /// Called holding the lock of the records, which writing a log takes too;
-/// the log is removed once the records are saved.
-fn merge_log(log: &Path, units: &mut Units) {
-    if let Ok(text) = fs::read_to_string(log) {
-        for line in text.lines() {
-            if let Ok((rel, record)) = serde_json::from_str::<(String, UnitRecord)>(line) {
+/// the log is removed once the records are saved, if it was read whole.
+/// A last line written in part is skipped: its unit was not restored.
+fn merge_log(log: &Path, units: &mut Units) -> bool {
+    let Ok(text) = fs::read_to_string(log) else {
+        return false;
+    };
+    let mut whole = true;
+    for line in text.split_inclusive('\n') {
+        let Some(line) = line.strip_suffix('\n') else {
+            continue;
+        };
+        match serde_json::from_str::<(String, UnitRecord)>(line) {
+            Ok((rel, record)) => {
                 units.insert(rel, record);
             }
+            Err(_) => whole = false,
         }
     }
+    whole
 }
 
 /// Removes the outputs of the units of this build directory restored from a
@@ -1374,10 +1384,16 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
         })
     };
     let current = store_dir.and_then(Store::id_of);
+    let mut unread = Vec::new();
     let kept = UnitsLock::acquire(&path).and_then(|lock| {
         let mut units = lock.load()?;
+        let mut merged = Vec::new();
         for log in &logs {
-            merge_log(log, &mut units);
+            if merge_log(log, &mut units) {
+                merged.push(log);
+            } else {
+                unread.push(log.display().to_string());
+            }
         }
         let mut kept = Vec::new();
         units.retain(|rel, record| {
@@ -1407,11 +1423,18 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
             !removed
         });
         lock.save(&units)?;
-        for log in &logs {
+        for log in merged {
             let _ = fs::remove_file(log);
         }
         Ok(kept)
     });
+    if !unread.is_empty() {
+        let _ = bcx.gctx.shell().warn(format!(
+            "cargo-rust: cannot read the restore log `{}`; it is kept, and the units it lists \
+             may not be rebuilt when their store is emptied",
+            unread[0]
+        ));
+    }
     let msg = match kept {
         Ok(kept) if kept.is_empty() => return,
         Ok(kept) => format!(
@@ -1444,18 +1467,23 @@ pub fn note_after_clean(ws: &Workspace<'_>, gctx: &GlobalContext) -> CargoResult
     if !dir.exists() {
         return Ok(());
     }
-    // 整个构建目录都清掉了：不再算在用，它独占的条目可以回收
-    let build = ws.build_dir().into_path_unlocked();
-    if !build.exists() {
-        if let Ok(store) = Store::open(&dir) {
-            let _ = store.deregister(&build);
-        }
-    }
     gctx.shell().note(format!(
         "units shared with other checkouts were kept in `{}`; build with `CARGO_RUST=0` \
          to compile every unit here, or empty the store with `cargo rust clear`",
         dir.display()
     ))
+}
+
+/// The device number of the volume holding `dir`, for the store's
+/// registration of build directories; `None` where it is not known.
+#[cfg(unix)]
+fn volume_of(dir: &Path) -> Option<u64> {
+    Stat::of(dir).ok().map(|s| s.dev)
+}
+
+#[cfg(not(unix))]
+fn volume_of(_dir: &Path) -> Option<u64> {
+    None
 }
 
 /// Whether two existing directories are on the same volume.

@@ -1,32 +1,48 @@
 //! `cargo rust gc`: cleans the store.
 //!
-//! The entries the checkouts in use need are kept: those of every build
-//! directory that still exists and built in the last week, or whose volume
-//! is not mounted. The entries only build directories that are gone used
-//! are removed at once. Above the size limit (`cargo-rust.max-size`, or
-//! `--max`), the least recently used of the other entries are removed; when
-//! the entries in use alone are above it, nothing of theirs is removed.
+//! Builds that share units register their build directory, with the entries
+//! it uses, when they end, and mark the entries they restore as used. The
+//! entries of the build directories in use are kept: those that exist and
+//! built in the last week, and those whose state cannot be told (a volume
+//! that is not mounted, an error reading it) for a month. So are the entries
+//! used in the last hour, which builds running now may be restoring. The
+//! entries only build directories that are gone used are removed at once, as
+//! are those no build directory uses and nothing used for a month. Above the
+//! size limit (`cargo-rust.max-size`, or `--max`), the least recently used of
+//! the other entries are removed; when the entries kept alone are above it,
+//! nothing of theirs is removed. Stores of older formats that nothing wrote
+//! to for a week are removed too.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use cargo_rust_store::{CheckoutUse, Entry, Store};
 
 use crate::{Result, remove_tree, size};
 
+const HOUR: u64 = 60 * 60;
+const DAY: u64 = 24 * HOUR;
 /// How long a build directory that does not build stays in use.
-const IN_USE_FOR: u64 = 7 * 24 * 60 * 60;
+const IN_USE_FOR: u64 = 7 * DAY;
+/// How long a build directory whose state cannot be told stays in use.
+const UNKNOWN_KEPT_FOR: u64 = 30 * DAY;
+/// How long an entry no build directory uses is kept.
+const UNUSED_KEPT_FOR: u64 = 30 * DAY;
+/// How long an entry used is never removed: builds may be restoring it.
+const RECENT: u64 = HOUR;
+/// How long a store of an older format nothing wrote to is kept.
+const OLD_FORMAT_KEPT_FOR: u64 = 7 * DAY;
 
 /// An entry of the store.
 pub struct EntryInfo {
     /// Relative to the store's root, as [`CheckoutUse`] lists it.
     pub rel: String,
     pub bytes: u64,
-    /// When it was stored, in seconds since the Unix epoch.
-    pub built_at: u64,
+    /// When it was last stored or restored, in seconds since the Unix epoch.
+    pub used_at: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,10 +51,10 @@ pub enum CheckoutState {
     InUse,
     /// Exists, but has not built for a while.
     Idle,
-    /// Removed, on a volume that is mounted.
+    /// Removed from a volume that is mounted.
     Gone,
-    /// On a volume that is not mounted: may come back.
-    Unmounted,
+    /// Cannot be told: on a volume that is not mounted, or unreadable.
+    Unknown,
 }
 
 pub struct CheckoutInfo {
@@ -49,56 +65,82 @@ pub struct CheckoutInfo {
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Plan {
-    /// Entries to remove, relative to the store's root.
-    pub remove: Vec<String>,
+    /// Entries only build directories that are gone used, relative to the
+    /// store's root.
+    pub remove_gone: Vec<String>,
+    /// Other entries to remove: unused for long, or above the limit.
+    pub remove_other: Vec<String>,
     /// Registrations of build directories that are gone.
     pub forget: Vec<PathBuf>,
     pub removed_bytes: u64,
     pub kept_bytes: u64,
-    /// The bytes of the entries in use, when they alone are above the limit.
+    /// The bytes of the entries kept, when they alone are above the limit.
     pub over_limit: Option<u64>,
 }
 
-/// What to remove, see the module documentation.
-pub fn plan(entries: &[EntryInfo], checkouts: &[CheckoutInfo], max: Option<u64>) -> Plan {
-    let mut kept_by_live = BTreeSet::new();
+/// What to remove at `now`, see the module documentation.
+pub fn plan(entries: &[EntryInfo], checkouts: &[CheckoutInfo], max: Option<u64>, now: u64) -> Plan {
+    let mut used_by_live = BTreeSet::new();
     let mut protected = BTreeSet::new();
     let mut last_used: BTreeMap<&str, u64> = BTreeMap::new();
     let mut used_by_gone = BTreeSet::new();
-    let mut forget = Vec::new();
     for c in checkouts {
         if c.state == CheckoutState::Gone {
             used_by_gone.extend(c.used.entries.iter().map(String::as_str));
-            forget.push(c.file.clone());
             continue;
         }
+        let keep = match c.state {
+            CheckoutState::InUse => true,
+            CheckoutState::Unknown => now.saturating_sub(c.used.last_build) <= UNKNOWN_KEPT_FOR,
+            _ => false,
+        };
         for e in &c.used.entries {
-            kept_by_live.insert(e.as_str());
+            used_by_live.insert(e.as_str());
             let t = last_used.entry(e).or_default();
             *t = (*t).max(c.used.last_build);
-            if matches!(c.state, CheckoutState::InUse | CheckoutState::Unmounted) {
+            if keep {
                 protected.insert(e.as_str());
             }
         }
     }
-    let mut out = Plan {
-        forget,
-        ..Plan::default()
-    };
+    let mut out = Plan::default();
     let mut candidates = Vec::new();
     for e in entries {
         let rel = e.rel.as_str();
-        if used_by_gone.contains(rel) && !kept_by_live.contains(rel) {
-            out.remove.push(e.rel.clone());
-            out.removed_bytes += e.bytes;
-            continue;
+        let when = last_used.get(rel).copied().unwrap_or(0).max(e.used_at);
+        let recent = now.saturating_sub(e.used_at) <= RECENT;
+        if !recent && !used_by_live.contains(rel) {
+            if used_by_gone.contains(rel) {
+                out.remove_gone.push(e.rel.clone());
+                out.removed_bytes += e.bytes;
+                continue;
+            }
+            if now.saturating_sub(when) > UNUSED_KEPT_FOR {
+                out.remove_other.push(e.rel.clone());
+                out.removed_bytes += e.bytes;
+                continue;
+            }
         }
         out.kept_bytes += e.bytes;
-        if !protected.contains(rel) {
-            let when = last_used.get(rel).copied().unwrap_or(e.built_at);
+        if !protected.contains(rel) && !recent {
             candidates.push((when, e));
         }
     }
+    // 已删副本的条目都处理掉了（别的副本在用、这次回收、或者已经不在库里）才注销它，
+    // 否则下次还要按已删副本回收剩下的
+    let existing: BTreeSet<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
+    let removing: BTreeSet<&str> = out.remove_gone.iter().map(String::as_str).collect();
+    out.forget = checkouts
+        .iter()
+        .filter(|c| c.state == CheckoutState::Gone)
+        .filter(|c| {
+            c.used.entries.iter().all(|e| {
+                let e = e.as_str();
+                !existing.contains(e) || used_by_live.contains(e) || removing.contains(e)
+            })
+        })
+        .map(|c| c.file.clone())
+        .collect();
     let Some(max) = max else {
         return out;
     };
@@ -107,7 +149,7 @@ pub fn plan(entries: &[EntryInfo], checkouts: &[CheckoutInfo], max: Option<u64>)
         if out.kept_bytes <= max {
             break;
         }
-        out.remove.push(e.rel.clone());
+        out.remove_other.push(e.rel.clone());
         out.removed_bytes += e.bytes;
         out.kept_bytes -= e.bytes;
     }
@@ -127,16 +169,41 @@ pub fn gc(dir: &Path, max: Option<u64>, dry_run: bool, auto: bool) -> Result<()>
     if auto {
         lower_priority();
     }
-    if !dry_run {
-        remove_old_formats(dir, &say);
+    let now = now();
+    for old in old_formats(dir, now) {
+        if dry_run {
+            say(format!(
+                "would remove the store of an older format, `{}`",
+                old.display()
+            ));
+            continue;
+        }
+        match remove_tree(&old) {
+            Ok(()) => say(format!(
+                "removed the store of an older format, `{}`",
+                old.display()
+            )),
+            Err(e) => say(format!("cannot remove `{}`: {e}", old.display())),
+        }
     }
     let root = dir.join(format!("v{}", cargo_rust_store::FORMAT));
-    if !root.exists() {
+    // 预览不新建任何东西：还没建好的库就当空的
+    if !root.join("id").is_file() {
         say(format!("{} is empty", dir.display()));
         return Ok(());
     }
     let store = Store::open(dir).map_err(|e| format!("cannot open `{}`: {e}", dir.display()))?;
-    let now = now();
+    // 同一时间只跑一个：每天的自动清理可能由几个构建同时触发
+    let gc_lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(store.root().join("gc.lock"))
+        .map_err(|e| e.to_string())?;
+    if gc_lock.try_lock().is_err() {
+        say("another `cargo rust gc` is running".to_owned());
+        return Ok(());
+    }
     let entries = list_entries(&store);
     let checkouts = store
         .checkouts()
@@ -146,55 +213,75 @@ pub fn gc(dir: &Path, max: Option<u64>, dry_run: bool, auto: bool) -> Result<()>
             CheckoutInfo { file, used, state }
         })
         .collect::<Vec<_>>();
-    let plan = plan(&entries, &checkouts, max);
+    let plan = plan(&entries, &checkouts, max, now);
 
-    let in_use = checkouts
-        .iter()
-        .filter(|c| c.state == CheckoutState::InUse)
-        .count();
+    let count = |s| checkouts.iter().filter(|c| c.state == s).count();
     say(format!(
-        "{}: {} entries ({}); {} build directories registered, {in_use} in use, {} gone",
+        "{}: {} entries ({}); {} build directories registered: {} in use, {} idle, {} gone, \
+         {} that cannot be told",
         dir.display(),
         entries.len(),
         size(plan.kept_bytes + plan.removed_bytes),
         checkouts.len(),
-        plan.forget.len()
+        count(CheckoutState::InUse),
+        count(CheckoutState::Idle),
+        count(CheckoutState::Gone),
+        count(CheckoutState::Unknown),
     ));
     if dry_run {
         say(format!(
             "would remove {} entries ({})",
-            plan.remove.len(),
+            plan.remove_gone.len() + plan.remove_other.len(),
             size(plan.removed_bytes)
         ));
         return Ok(());
     }
 
-    let (mut removed, mut busy) = (0, 0);
-    for rel in &plan.remove {
-        match remove_entry(&store, rel) {
-            Ok(true) => removed += 1,
-            Ok(false) => busy += 1,
-            Err(e) => say(format!("cannot remove `{rel}`: {e}")),
+    let (mut removed, mut removed_bytes, mut skipped) = (0, 0, 0);
+    let mut all_gone_removed = true;
+    let gone = plan.remove_gone.iter().map(|r| (r, true));
+    let other = plan.remove_other.iter().map(|r| (r, false));
+    for (rel, of_gone) in gone.chain(other) {
+        match remove_entry(&store, rel, now) {
+            Ok(Some(bytes)) => {
+                removed += 1;
+                removed_bytes += bytes;
+            }
+            Ok(None) => {
+                skipped += 1;
+                all_gone_removed &= !of_gone;
+            }
+            Err(e) => {
+                say(format!("cannot remove `{rel}`: {e}"));
+                all_gone_removed &= !of_gone;
+            }
         }
     }
-    for file in &plan.forget {
-        let _ = fs::remove_file(file);
+    // 已删副本的条目都删掉了才注销它们，没删成的下次还按已删副本回收；
+    // 注销前再看一眼：同一个构建目录可能已经重新建起来、重新登记了
+    if all_gone_removed {
+        for file in &plan.forget {
+            let again = CheckoutUse::read(file);
+            if again.is_some_and(|u| checkout_state(&u, store.root(), now) == CheckoutState::Gone) {
+                let _ = fs::remove_file(file);
+            }
+        }
     }
     clean_tmp(&store, now);
     let _ = fs::write(store.root().join("gc-stamp"), b"");
     say(format!(
         "removed {removed} entries ({}){}",
-        size(plan.removed_bytes),
-        if busy > 0 {
-            format!(", skipped {busy} being built")
+        size(removed_bytes),
+        if skipped > 0 {
+            format!(", skipped {skipped} in use by builds")
         } else {
             String::new()
         }
     ));
     if let Some(bytes) = plan.over_limit {
-        // 在用的条目本身就超了上限：不删，只提醒
+        // 保留的条目本身就超了上限：不删，只提醒
         eprintln_warning(&format!(
-            "the entries in use take {}, more than the limit; nothing of theirs was removed",
+            "the entries kept take {}, more than the limit; nothing of theirs was removed",
             size(bytes)
         ));
     }
@@ -207,12 +294,19 @@ fn eprintln_warning(msg: &str) {
 }
 
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    secs(SystemTime::now())
 }
 
-/// Every entry of the store, with its size and when it was stored.
+fn secs(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// When `path` was last modified, in seconds since the Unix epoch.
+fn modified(path: &Path) -> Option<u64> {
+    fs::metadata(path).and_then(|m| m.modified()).ok().map(secs)
+}
+
+/// Every entry of the store, with its size and when it was last used.
 fn list_entries(store: &Store) -> Vec<EntryInfo> {
     let mut out = Vec::new();
     let Ok(prefixes) = fs::read_dir(store.root().join("units")) else {
@@ -231,12 +325,12 @@ fn list_entries(store: &Store) -> Vec<EntryInfo> {
                 let Some(rel) = store.relative(&dir) else {
                     continue;
                 };
-                // 清单读不出来的条目不会被用到：照样算进来，按最老的处理
+                // 恢复时会刷新条目目录的修改时间；清单读不出来的条目只看目录时间
                 let built_at = Entry::load(&dir).map_or(0, |e| e.manifest.provenance.built_at);
                 out.push(EntryInfo {
                     rel,
                     bytes: tree_bytes(&dir),
-                    built_at,
+                    used_at: modified(&dir).unwrap_or(0).max(built_at),
                 });
             }
         }
@@ -262,66 +356,92 @@ fn tree_bytes(dir: &Path) -> u64 {
     bytes
 }
 
-/// Whether a registered build directory is in use, idle, gone, or on a
-/// volume that is not mounted.
+/// Whether a registered build directory is in use, idle, gone, or cannot
+/// be told. Gone only when it is reported missing, and the nearest directory
+/// above it that exists is on the volume it was registered on (or, for
+/// registrations without one, the store's): a volume not mounted, or an
+/// error reading, is not taken for a removal.
 fn checkout_state(used: &CheckoutUse, store_root: &Path, now: u64) -> CheckoutState {
     let build = Path::new(&used.build_dir);
-    if build.exists() {
-        return if now.saturating_sub(used.last_build) <= IN_USE_FOR {
-            CheckoutState::InUse
-        } else {
-            CheckoutState::Idle
-        };
+    match fs::metadata(build) {
+        Ok(m) if m.is_dir() => {
+            return if now.saturating_sub(used.last_build) <= IN_USE_FOR {
+                CheckoutState::InUse
+            } else {
+                CheckoutState::Idle
+            };
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        _ => return CheckoutState::Unknown,
     }
-    // 只有确定和共享库在同一卷上、卷又挂着时才算删掉了：外置盘掉线时不误删
-    if same_volume(build, store_root) {
-        CheckoutState::Gone
-    } else {
-        CheckoutState::Unmounted
+    for above in build.ancestors().skip(1) {
+        match fs::metadata(above) {
+            Ok(m) if m.is_dir() => {
+                return if on_registered_volume(&m, above, used, store_root) {
+                    CheckoutState::Gone
+                } else {
+                    CheckoutState::Unknown
+                };
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            _ => return CheckoutState::Unknown,
+        }
     }
+    CheckoutState::Unknown
 }
 
-/// Whether the nearest existing directory above `path` is on the same
-/// volume as `other`.
 #[cfg(unix)]
-fn same_volume(path: &Path, other: &Path) -> bool {
+fn on_registered_volume(
+    found: &fs::Metadata,
+    _above: &Path,
+    used: &CheckoutUse,
+    store_root: &Path,
+) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let Some(existing) = path.ancestors().find(|p| p.exists()) else {
-        return false;
+    let registered = match used.volume {
+        Some(v) => v,
+        None => match fs::metadata(store_root) {
+            Ok(m) => m.dev(),
+            Err(_) => return false,
+        },
     };
-    match (fs::metadata(existing), fs::metadata(other)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && existing.parent().is_some(),
-        _ => false,
-    }
+    found.dev() == registered
 }
 
+/// Without volume numbers: gone only when the checkout itself is still there
+/// and only its build directory inside it was removed.
 #[cfg(not(unix))]
-fn same_volume(path: &Path, other: &Path) -> bool {
-    let drive = |p: &Path| {
-        p.components()
-            .next()
-            .map(|c| c.as_os_str().to_ascii_lowercase())
-    };
-    path.ancestors().nth(1).is_some_and(Path::exists) && drive(path) == drive(other)
+fn on_registered_volume(
+    _found: &fs::Metadata,
+    above: &Path,
+    used: &CheckoutUse,
+    _store_root: &Path,
+) -> bool {
+    let checkout = Path::new(&used.checkout);
+    Path::new(&used.build_dir).starts_with(checkout) && above.starts_with(checkout)
 }
 
-/// Removes an entry, unless a build holds its unit. `false` if it is held.
-fn remove_entry(store: &Store, rel: &str) -> io::Result<bool> {
+/// Removes an entry, unless a build holds its unit or used it since the
+/// plan: `None` then. `Some` with the bytes removed.
+fn remove_entry(store: &Store, rel: &str, planned_at: u64) -> io::Result<Option<u64>> {
     let dir = store.root().join(rel);
     let Some(unit) = dir.parent().and_then(Path::parent) else {
-        return Ok(false);
+        return Ok(None);
     };
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(unit.join("lock"))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Ok(false),
-        // 不支持锁的文件系统：条目不原地改，正在恢复它的构建只会退回去编译
-        Err(fs::TryLockError::Error(_)) => {}
+    // 锁不上（被占用或文件系统不支持）就不删
+    if lock.try_lock().is_err() {
+        return Ok(None);
     }
+    // 计划之后又被恢复过：正在用，留着
+    if modified(&dir).is_some_and(|t| t + RECENT >= planned_at) {
+        return Ok(None);
+    }
+    let bytes = tree_bytes(&dir);
     // 先挪进 tmp/ 再删：别的构建要么看到完整的条目，要么看不到
     let doomed = store.root().join("tmp").join(format!(
         "gc-{}-{}",
@@ -334,31 +454,58 @@ fn remove_entry(store: &Store, rel: &str) -> io::Result<bool> {
     if fs::read_dir(&entries).is_ok_and(|mut d| d.next().is_none()) {
         let _ = fs::remove_dir(&entries);
     }
-    Ok(true)
+    Ok(Some(bytes))
 }
 
-/// Removes the stores of older formats, which are never read again.
-fn remove_old_formats(dir: &Path, say: &dyn Fn(String)) {
+/// The stores of older formats in `dir` that nothing wrote to for a week:
+/// directories `v<N>` holding only what a store holds.
+fn old_formats(dir: &Path, now: u64) -> Vec<PathBuf> {
+    const STORE_NAMES: [&str; 6] = ["units", "tmp", "id", "checkouts", "gc-stamp", "gc.lock"];
     let Ok(list) = fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
+    let mut out = Vec::new();
     for e in list.flatten() {
-        let name = e.file_name();
-        let old = name
+        let path = e.path();
+        let older = e
+            .file_name()
             .to_str()
             .and_then(|n| n.strip_prefix('v'))
             .and_then(|v| v.parse::<u32>().ok())
             .is_some_and(|v| v < cargo_rust_store::FORMAT);
-        if old && e.path().is_dir() {
-            match remove_tree(&e.path()) {
-                Ok(()) => say(format!(
-                    "removed the store of an older format, `{}`",
-                    e.path().display()
-                )),
-                Err(err) => say(format!("cannot remove `{}`: {err}", e.path().display())),
+        if !older || !path.join("units").is_dir() {
+            continue;
+        }
+        let only_store = fs::read_dir(&path).is_ok_and(|l| {
+            l.flatten().all(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| STORE_NAMES.contains(&n))
+            })
+        });
+        if only_store && newest(&path).is_some_and(|t| now.saturating_sub(t) > OLD_FORMAT_KEPT_FOR)
+        {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// The newest modification time below `dir`, itself included.
+fn newest(dir: &Path) -> Option<u64> {
+    let mut latest = modified(dir)?;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let list = fs::read_dir(&d).ok()?;
+        for e in list.flatten() {
+            let m = e.metadata().ok()?;
+            latest = latest.max(m.modified().ok().map(secs)?);
+            if m.is_dir() {
+                stack.push(e.path());
             }
         }
     }
+    Some(latest)
 }
 
 /// Removes what interrupted builds left in `tmp/` more than a day ago.
@@ -367,15 +514,7 @@ fn clean_tmp(store: &Store, now: u64) {
         return;
     };
     for e in list.flatten() {
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .is_some_and(|t| {
-                now.saturating_sub(t.as_secs()) > Duration::from_secs(86_400).as_secs()
-            });
-        if old {
+        if modified(&e.path()).is_some_and(|t| now.saturating_sub(t) > DAY) {
             let _ = remove_tree(&e.path());
         }
     }
@@ -415,11 +554,13 @@ pub fn parse_size(s: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
-    fn entry(rel: &str, bytes: u64, built_at: u64) -> EntryInfo {
+    const NOW: u64 = 1_000 * DAY;
+
+    fn entry(rel: &str, bytes: u64, used_at: u64) -> EntryInfo {
         EntryInfo {
             rel: rel.into(),
             bytes,
-            built_at,
+            used_at,
         }
     }
 
@@ -437,37 +578,62 @@ mod tests {
 
     #[test]
     fn gone_checkouts_free_what_only_they_used() {
-        let entries = [entry("a", 10, 1), entry("b", 10, 1), entry("c", 10, 1)];
-        let checkouts = [
-            checkout(CheckoutState::Gone, 5, &["a", "b"]),
-            checkout(CheckoutState::InUse, 5, &["b"]),
+        let old = NOW - DAY;
+        let entries = [
+            entry("a", 10, old),
+            entry("b", 10, old),
+            entry("c", 10, old),
+            entry("fresh", 10, NOW - 60),
         ];
-        let p = plan(&entries, &checkouts, None);
-        assert_eq!(p.remove, ["a"]);
-        assert_eq!(p.forget.len(), 1);
-        assert_eq!((p.removed_bytes, p.kept_bytes), (10, 20));
+        let checkouts = [
+            checkout(CheckoutState::Gone, old, &["a", "b", "fresh"]),
+            checkout(CheckoutState::InUse, NOW, &["b"]),
+        ];
+        let p = plan(&entries, &checkouts, None, NOW);
+        // 刚用过的条目（可能正在被恢复）不删，已删副本的登记也留着，下次再回收
+        assert_eq!(p.remove_gone, ["a"]);
+        assert!(p.remove_other.is_empty());
+        assert!(p.forget.is_empty());
+        assert_eq!((p.removed_bytes, p.kept_bytes), (10, 30));
+        let later = plan(&entries[..3], &checkouts, None, NOW);
+        assert_eq!(later.forget.len(), 1);
     }
 
     #[test]
-    fn the_limit_removes_the_least_recently_used_not_in_use() {
+    fn the_limit_removes_the_least_recently_used_not_kept() {
         let entries = [
-            entry("old", 10, 1),
-            entry("idle", 10, 1),
-            entry("used", 10, 1),
-            entry("new", 10, 50),
+            entry("unknown", 10, NOW - 10 * DAY),
+            entry("idle", 10, NOW - 10 * DAY),
+            entry("used", 10, NOW - 10 * DAY),
+            entry("new", 10, NOW - 2 * DAY),
         ];
         let checkouts = [
-            checkout(CheckoutState::Idle, 20, &["idle"]),
-            checkout(CheckoutState::InUse, 100, &["used"]),
-            checkout(CheckoutState::Unmounted, 1, &["old"]),
+            checkout(CheckoutState::Idle, NOW - 9 * DAY, &["idle"]),
+            checkout(CheckoutState::InUse, NOW, &["used"]),
+            checkout(CheckoutState::Unknown, NOW - 10 * DAY, &["unknown"]),
         ];
-        // old 在没挂载的卷上的副本里：保留；先删 idle（20），再删 new（50）
-        let p = plan(&entries, &checkouts, Some(20));
-        assert_eq!(p.remove, ["idle", "new"]);
+        // 状态看不出的副本一个月内保留；先删 idle（9 天前），再删 new（2 天前）
+        let p = plan(&entries, &checkouts, Some(20), NOW);
+        assert_eq!(p.remove_other, ["idle", "new"]);
         assert_eq!(p.over_limit, None);
-        let p = plan(&entries, &checkouts, Some(10));
-        assert_eq!(p.remove, ["idle", "new"]);
+        let p = plan(&entries, &checkouts, Some(10), NOW);
+        assert_eq!(p.remove_other, ["idle", "new"]);
         assert_eq!(p.over_limit, Some(20));
+    }
+
+    #[test]
+    fn unknown_checkouts_and_unused_entries_expire() {
+        let entries = [
+            entry("lost", 10, NOW - 40 * DAY),
+            entry("orphan", 10, NOW - 40 * DAY),
+            entry("orphan-new", 10, NOW - 2 * DAY),
+        ];
+        let checkouts = [checkout(CheckoutState::Unknown, NOW - 40 * DAY, &["lost"])];
+        let p = plan(&entries, &checkouts, None, NOW);
+        // 没有登记引用、一个月没用的条目不设上限也回收；登记了的只在超上限时回收
+        assert_eq!(p.remove_other, ["orphan"]);
+        let p = plan(&entries, &checkouts, Some(10), NOW);
+        assert_eq!(p.remove_other, ["orphan", "lost"]);
     }
 
     #[test]

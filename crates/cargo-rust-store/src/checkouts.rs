@@ -1,10 +1,12 @@
 //! Which checkouts use which entries, for cleaning the store.
 //!
-//! A build that shares units writes `checkouts/<id>.json` in the store: its
-//! build directory, its checkout, when it last built, and the entries the
-//! units of its build directory came from or were stored as. Cleaning keeps
-//! the entries of the checkouts in use, and removes at once those only
-//! checkouts that are gone used.
+//! A build that shares units writes `checkouts/<id>.json` in the store when
+//! it ends: its build directory, its checkout and volume, when it last
+//! built, and the entries the units of its build directory came from or
+//! were stored as. Entries restored are also marked used (their directory's
+//! modification time). Cleaning keeps the entries of the checkouts in use
+//! and those used recently, and removes at once those only checkouts that
+//! are gone used.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -25,6 +27,17 @@ pub struct CheckoutUse {
     pub last_build: u64,
     /// The entries it uses, relative to the store's root (`units/...`).
     pub entries: BTreeSet<String>,
+    /// The volume of the build directory (its device number), where known:
+    /// a build directory missing from a volume that is mounted is gone.
+    #[serde(default)]
+    pub volume: Option<u64>,
+}
+
+impl CheckoutUse {
+    /// The registration in `file`, if it can be read.
+    pub fn read(file: &Path) -> Option<CheckoutUse> {
+        serde_json::from_slice(&fs::read(file).ok()?).ok()
+    }
 }
 
 impl Store {
@@ -54,6 +67,11 @@ impl Store {
         let tmp = path.with_extension(format!("json.{}", std::process::id()));
         fs::write(&tmp, serde_json::to_vec(used)?)?;
         fs::rename(&tmp, &path)
+    }
+
+    /// Marks the entry in `dir` as used now: restoring it.
+    pub fn mark_used(&self, dir: &Path) {
+        let _ = filetime::set_file_mtime(dir, filetime::FileTime::now());
     }
 
     /// Marks a build directory as built now, without changing what it
@@ -112,6 +130,7 @@ mod tests {
             checkout: "/w/a".into(),
             last_build: 1,
             entries: ["units/aa/x/entries/1".to_owned()].into(),
+            volume: None,
         };
         store.register(&used).unwrap();
         used.last_build = 2;

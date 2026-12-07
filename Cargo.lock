@@ -526,6 +526,7 @@ name = "cargo-rust-store"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "filetime",
  "serde",
  "serde_json",
  "tempfile",
