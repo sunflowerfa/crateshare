@@ -68,6 +68,7 @@ fn run(args: Vec<String>) -> Result<()> {
             }
             "--dry-run" | "-n" => opts.dry_run = true,
             "--auto" => opts.auto = true,
+            "--old-formats" => opts.old_formats = true,
             "-h" | "--help" => words = vec!["help".to_owned()],
             _ => words.push(arg),
         }
@@ -84,7 +85,13 @@ fn run(args: Vec<String>) -> Result<()> {
                 Found::Store(dir) => (dir, configured_max()?),
                 Found::Off(why) => return Err(format!("no store here ({why})")),
             };
-            gc::gc(&dir, opts.max.or(max), opts.dry_run, opts.auto)
+            gc::gc(
+                &dir,
+                opts.max.or(max),
+                opts.dry_run,
+                opts.auto,
+                opts.old_formats,
+            )
         }
         _ => {
             println!("{}", HELP);
@@ -102,7 +109,8 @@ usage: cargo rust <command>
   sources <file>          where the units linked into a program came from
   clear [--yes]           empty the store used here
   gc [--max <size>]       remove the entries the checkouts in use do not need,
-                          down to the limit (`cargo-rust.max-size`); -n to see
+                          down to the limit (`cargo-rust.max-size`); -n to see;
+                          --old-formats removes stores of older formats too
 
   --store <dir>           the store, when not found from the current directory
   --build-dir <dir>       for `sources`, the build directory of the program
@@ -119,6 +127,7 @@ struct Opts {
     max: Option<u64>,
     dry_run: bool,
     auto: bool,
+    old_formats: bool,
 }
 
 /// The programs a release of cargo-rust consists of.

@@ -74,14 +74,18 @@ impl Store {
         let _ = filetime::set_file_mtime(dir, filetime::FileTime::now());
     }
 
-    /// Marks a build directory as built now, without changing what it
-    /// uses: a build that finds every unit fresh records nothing else.
+    /// Marks a build directory as built now, and the entries it uses as
+    /// used, when its build starts: a build that finds every unit fresh
+    /// records nothing else.
     pub fn touch(&self, build_dir: &Path) {
-        if let Ok(file) = fs::File::options()
-            .write(true)
-            .open(self.checkout_file(build_dir))
-        {
-            let _ = file.set_modified(std::time::SystemTime::now());
+        let file = self.checkout_file(build_dir);
+        if let Some(used) = CheckoutUse::read(&file) {
+            for rel in &used.entries {
+                self.mark_used(&self.root().join(rel));
+            }
+        }
+        if let Ok(f) = fs::File::options().write(true).open(&file) {
+            let _ = f.set_modified(std::time::SystemTime::now());
         }
     }
 
@@ -94,17 +98,23 @@ impl Store {
     }
 
     /// Every build directory registered, with the file it is recorded in;
-    /// `last_build` counts [`Store::touch`] too.
-    pub fn checkouts(&self) -> Vec<(PathBuf, CheckoutUse)> {
-        let Ok(files) = fs::read_dir(self.root().join("checkouts")) else {
-            return Vec::new();
+    /// `last_build` counts [`Store::touch`] too. `None` when a registration
+    /// cannot be read: what is in use is not known.
+    pub fn checkouts(&self) -> Option<Vec<(PathBuf, CheckoutUse)>> {
+        let files = match fs::read_dir(self.root().join("checkouts")) {
+            Ok(files) => files,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
+            Err(_) => return None,
         };
         files
-            .flatten()
-            .map(|f| f.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "json"))
-            .filter_map(|p| {
-                let mut used: CheckoutUse = serde_json::from_slice(&fs::read(&p).ok()?).ok()?;
+            .map(|f| f.ok().map(|f| f.path()))
+            .filter(|p| {
+                p.as_ref()
+                    .is_none_or(|p| p.extension().is_some_and(|e| e == "json"))
+            })
+            .map(|p| {
+                let p = p?;
+                let mut used = CheckoutUse::read(&p)?;
                 let touched = fs::metadata(&p)
                     .and_then(|m| m.modified())
                     .ok()
@@ -135,13 +145,16 @@ mod tests {
         store.register(&used).unwrap();
         used.last_build = 2;
         store.register(&used).unwrap();
-        let all = store.checkouts();
+        let all = store.checkouts().unwrap();
         assert_eq!(all.len(), 1);
         // 读出来的时间不早于登记的，也不早于文件的修改时间
         assert!(all[0].1.last_build > 2);
         store.deregister(Path::new("/w/a/target")).unwrap();
         store.deregister(Path::new("/w/a/target")).unwrap();
-        assert!(store.checkouts().is_empty());
+        assert!(store.checkouts().unwrap().is_empty());
+        // 读不出来的登记：不知道哪些在用
+        fs::write(store.root().join("checkouts/bad.json"), "{").unwrap();
+        assert!(store.checkouts().is_none());
         assert_eq!(
             store.relative(&store.root().join("units/aa")).as_deref(),
             Some("units/aa")

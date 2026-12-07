@@ -1313,13 +1313,12 @@ pub fn metadata_root(bcx: &BuildContext<'_, '_>) -> PathBuf {
 static METADATA_ROOT: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
 
 /// Adds the units of a restore log, see [`Session::record`], to `units`.
-/// Called holding the lock of the records, which writing a log takes too;
-/// the log is removed once the records are saved, if it was read whole.
+/// Called holding the lock of the records, which writing a log takes too.
 /// A last line written in part is skipped: its unit was not restored.
-fn merge_log(log: &Path, units: &mut Units) -> bool {
-    let Ok(text) = fs::read_to_string(log) else {
-        return false;
-    };
+/// `Some(true)` when every line was read, `Some(false)` when only some
+/// were, `None` when the log cannot be read: it is kept to be read later.
+fn merge_log(log: &Path, units: &mut Units) -> Option<bool> {
+    let text = fs::read_to_string(log).ok()?;
     let mut whole = true;
     for line in text.split_inclusive('\n') {
         let Some(line) = line.strip_suffix('\n') else {
@@ -1332,7 +1331,7 @@ fn merge_log(log: &Path, units: &mut Units) -> bool {
             Err(_) => whole = false,
         }
     }
-    whole
+    Some(whole)
 }
 
 /// Removes the outputs of the units of this build directory restored from a
@@ -1387,12 +1386,12 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
     let mut unread = Vec::new();
     let kept = UnitsLock::acquire(&path).and_then(|lock| {
         let mut units = lock.load()?;
-        let mut merged = Vec::new();
+        let (mut merged, mut partly) = (Vec::new(), Vec::new());
         for log in &logs {
-            if merge_log(log, &mut units) {
-                merged.push(log);
-            } else {
-                unread.push(log.display().to_string());
+            match merge_log(log, &mut units) {
+                Some(true) => merged.push(log),
+                Some(false) => partly.push(log),
+                None => unread.push(log.display().to_string()),
             }
         }
         let mut kept = Vec::new();
@@ -1423,15 +1422,21 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
             !removed
         });
         lock.save(&units)?;
+        // 记录落盘之后才删日志；只读出一部分的日志改名留着查，不再合并第二次：
+        // 否则里面的旧记录每次都会盖掉之后的新记录
         for log in merged {
             let _ = fs::remove_file(log);
+        }
+        for log in partly {
+            let _ = fs::rename(log, log.with_extension("log.unreadable"));
+            unread.push(log.display().to_string());
         }
         Ok(kept)
     });
     if !unread.is_empty() {
         let _ = bcx.gctx.shell().warn(format!(
-            "cargo-rust: cannot read the restore log `{}`; it is kept, and the units it lists \
-             may not be rebuilt when their store is emptied",
+            "cargo-rust: cannot read all of the restore log `{}`; it is kept, and the units \
+             it lists may not be rebuilt when their store is emptied",
             unread[0]
         ));
     }

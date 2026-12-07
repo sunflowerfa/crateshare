@@ -1,7 +1,11 @@
 //! `cargo rust gc`: cleans the store.
 //!
+//! Removing an entry never touches the outputs of a checkout, which are
+//! copies: it only keeps other checkouts from restoring it.
+//!
 //! Builds that share units register their build directory, with the entries
-//! it uses, when they end, and mark the entries they restore as used. The
+//! it uses, when they end, and mark the entries they restore, and when they
+//! start the entries their build directory uses, as used. The
 //! entries of the build directories in use are kept: those that exist and
 //! built in the last week, and those whose state cannot be told (a volume
 //! that is not mounted, an error reading it) for a month. So are the entries
@@ -10,8 +14,9 @@
 //! are those no build directory uses and nothing used for a month. Above the
 //! size limit (`cargo-rust.max-size`, or `--max`), the least recently used of
 //! the other entries are removed; when the entries kept alone are above it,
-//! nothing of theirs is removed. Stores of older formats that nothing wrote
-//! to for a week are removed too.
+//! nothing of theirs is removed. When a registration cannot be read, nothing
+//! is removed. Stores of older formats are listed, and only removed when
+//! asked (`--old-formats`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -33,8 +38,6 @@ const UNKNOWN_KEPT_FOR: u64 = 30 * DAY;
 const UNUSED_KEPT_FOR: u64 = 30 * DAY;
 /// How long an entry used is never removed: builds may be restoring it.
 const RECENT: u64 = HOUR;
-/// How long a store of an older format nothing wrote to is kept.
-const OLD_FORMAT_KEPT_FOR: u64 = 7 * DAY;
 
 /// An entry of the store.
 pub struct EntryInfo {
@@ -159,8 +162,15 @@ pub fn plan(entries: &[EntryInfo], checkouts: &[CheckoutInfo], max: Option<u64>,
     out
 }
 
-/// Runs `cargo rust gc` on the store in `dir`.
-pub fn gc(dir: &Path, max: Option<u64>, dry_run: bool, auto: bool) -> Result<()> {
+/// Runs `cargo rust gc` on the store in `dir`; `old_formats` removes the
+/// stores of older formats too.
+pub fn gc(
+    dir: &Path,
+    max: Option<u64>,
+    dry_run: bool,
+    auto: bool,
+    old_formats: bool,
+) -> Result<()> {
     let say = |msg: String| {
         if !auto {
             println!("{msg}");
@@ -170,43 +180,63 @@ pub fn gc(dir: &Path, max: Option<u64>, dry_run: bool, auto: bool) -> Result<()>
         lower_priority();
     }
     let now = now();
-    for old in old_formats(dir, now) {
-        if dry_run {
-            say(format!(
-                "would remove the store of an older format, `{}`",
-                old.display()
-            ));
-            continue;
-        }
-        match remove_tree(&old) {
-            Ok(()) => say(format!(
-                "removed the store of an older format, `{}`",
-                old.display()
-            )),
-            Err(e) => say(format!("cannot remove `{}`: {e}", old.display())),
-        }
-    }
     let root = dir.join(format!("v{}", cargo_rust_store::FORMAT));
     // 预览不新建任何东西：还没建好的库就当空的
-    if !root.join("id").is_file() {
+    let built = ["id", "units", "tmp"].iter().all(|n| root.join(n).exists());
+    let store = if built {
+        Some(Store::open(dir).map_err(|e| format!("cannot open `{}`: {e}", dir.display()))?)
+    } else {
+        None
+    };
+    // 同一时间只跑一个：每天的自动清理可能由几个构建同时触发
+    let _gc_lock = match (&store, dry_run) {
+        (Some(store), false) => {
+            let lock = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(store.root().join("gc.lock"))
+                .map_err(|e| e.to_string())?;
+            if lock.try_lock().is_err() {
+                say("another `cargo rust gc` is running".to_owned());
+                return Ok(());
+            }
+            Some(lock)
+        }
+        _ => None,
+    };
+    // 旧格式的库只在明确要求时删：自动清理不删不是这一版写的目录
+    for old in older_formats(dir) {
+        if old_formats && !dry_run {
+            match remove_tree(&old) {
+                Ok(()) => say(format!(
+                    "removed the store of an older format, `{}`",
+                    old.display()
+                )),
+                Err(e) => say(format!("cannot remove `{}`: {e}", old.display())),
+            }
+        } else {
+            say(format!(
+                "`{}` is a store of an older format, never read again; remove it with \
+                 `cargo rust gc --old-formats`",
+                old.display()
+            ));
+        }
+    }
+    let Some(store) = store else {
         say(format!("{} is empty", dir.display()));
         return Ok(());
-    }
-    let store = Store::open(dir).map_err(|e| format!("cannot open `{}`: {e}", dir.display()))?;
-    // 同一时间只跑一个：每天的自动清理可能由几个构建同时触发
-    let gc_lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(store.root().join("gc.lock"))
-        .map_err(|e| e.to_string())?;
-    if gc_lock.try_lock().is_err() {
-        say("another `cargo rust gc` is running".to_owned());
-        return Ok(());
-    }
+    };
     let entries = list_entries(&store);
-    let checkouts = store
-        .checkouts()
+    let Some(registered) = store.checkouts() else {
+        // 有登记读不出来：不知道哪些条目在用，这次什么都不删
+        eprintln_warning(&format!(
+            "cannot read the registrations in `{}`; nothing was removed",
+            store.root().join("checkouts").display()
+        ));
+        return Ok(());
+    };
+    let checkouts = registered
         .into_iter()
         .map(|(file, used)| {
             let state = checkout_state(&used, store.root(), now);
@@ -364,6 +394,10 @@ fn tree_bytes(dir: &Path) -> u64 {
 fn checkout_state(used: &CheckoutUse, store_root: &Path, now: u64) -> CheckoutState {
     let build = Path::new(&used.build_dir);
     match fs::metadata(build) {
+        // 同一路径上出现的是另一块卷上的目录（原来的盘掉了）：看不出来
+        Ok(m) if m.is_dir() && !same_registered_volume(&m, used) => {
+            return CheckoutState::Unknown;
+        }
         Ok(m) if m.is_dir() => {
             return if now.saturating_sub(used.last_build) <= IN_USE_FOR {
                 CheckoutState::InUse
@@ -388,6 +422,19 @@ fn checkout_state(used: &CheckoutUse, store_root: &Path, now: u64) -> CheckoutSt
         }
     }
     CheckoutState::Unknown
+}
+
+/// Whether an existing build directory is on the volume it was registered
+/// on, where volumes are numbered.
+#[cfg(unix)]
+fn same_registered_volume(found: &fs::Metadata, used: &CheckoutUse) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    used.volume.is_none_or(|v| v == found.dev())
+}
+
+#[cfg(not(unix))]
+fn same_registered_volume(_found: &fs::Metadata, _used: &CheckoutUse) -> bool {
+    true
 }
 
 #[cfg(unix)]
@@ -457,9 +504,9 @@ fn remove_entry(store: &Store, rel: &str, planned_at: u64) -> io::Result<Option<
     Ok(Some(bytes))
 }
 
-/// The stores of older formats in `dir` that nothing wrote to for a week:
-/// directories `v<N>` holding only what a store holds.
-fn old_formats(dir: &Path, now: u64) -> Vec<PathBuf> {
+/// The stores of older formats in `dir`: directories `v<N>` holding only
+/// what a store holds.
+fn older_formats(dir: &Path) -> Vec<PathBuf> {
     const STORE_NAMES: [&str; 6] = ["units", "tmp", "id", "checkouts", "gc-stamp", "gc.lock"];
     let Ok(list) = fs::read_dir(dir) else {
         return Vec::new();
@@ -483,29 +530,11 @@ fn old_formats(dir: &Path, now: u64) -> Vec<PathBuf> {
                     .is_some_and(|n| STORE_NAMES.contains(&n))
             })
         });
-        if only_store && newest(&path).is_some_and(|t| now.saturating_sub(t) > OLD_FORMAT_KEPT_FOR)
-        {
+        if only_store {
             out.push(path);
         }
     }
     out
-}
-
-/// The newest modification time below `dir`, itself included.
-fn newest(dir: &Path) -> Option<u64> {
-    let mut latest = modified(dir)?;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let list = fs::read_dir(&d).ok()?;
-        for e in list.flatten() {
-            let m = e.metadata().ok()?;
-            latest = latest.max(m.modified().ok().map(secs)?);
-            if m.is_dir() {
-                stack.push(e.path());
-            }
-        }
-    }
-    Some(latest)
 }
 
 /// Removes what interrupted builds left in `tmp/` more than a day ago.

@@ -650,6 +650,29 @@ fn build_script_runs_naming_the_checkout_are_not_shared() {
 }
 
 #[cargo_test]
+fn restore_logs_read_in_part_are_merged_once() {
+    let (a, _b) = checkouts(&[]);
+    shared(&a, "build").run();
+    let log = a.root().join("target/cargo-rust/units-999.log");
+    fs::write(&log, "{bad}\n").unwrap();
+    shared(&a, "build")
+        .with_stderr_contains(
+            "[WARNING] cargo-rust: cannot read all of the restore log `[..]units-999.log`[..]",
+        )
+        .run();
+    assert!(!log.exists());
+    assert!(
+        a.root()
+            .join("target/cargo-rust/units-999.log.unreadable")
+            .exists()
+    );
+    // 改名留存的日志不再合并，也不再提示
+    shared(&a, "build")
+        .with_stderr_does_not_contain("[..]restore log[..]")
+        .run();
+}
+
+#[cargo_test]
 fn private_profiles_are_not_shared() {
     let (a, b) = checkouts(&[]);
     shared(&a, "build --profile dist").run();

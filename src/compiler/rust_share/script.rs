@@ -111,10 +111,12 @@ fn toolchain(session: &Session, cmd: &ProcessBuilder) -> Option<String> {
         ]
         .iter()
         .find_map(|n| get(n));
+        // 交叉编译时 cc 还会按 CROSS_COMPILE、RUSTC_LINKER 推前缀：认不准就不共享
+        let prefixed = get("CROSS_COMPILE").is_some() || get("RUSTC_LINKER").is_some();
         let program = match set {
             Some(v) => v,
             None if target == host && !target.contains("-msvc") => default.to_owned(),
-            None if target.ends_with("-windows-gnu") => {
+            None if target.ends_with("-windows-gnu") && !prefixed => {
                 let arch = target.split('-').next().unwrap_or_default();
                 format!("{arch}-w64-mingw32-{gnu}")
             }
@@ -141,9 +143,16 @@ fn toolchain(session: &Session, cmd: &ProcessBuilder) -> Option<String> {
     if let Some(known) = session.toolchains.lock().unwrap().get(&cache_key) {
         return known.clone();
     }
+    // 探测用脚本自己的环境和工作目录：Cargo 给脚本单独设的变量（如 DEVELOPER_DIR）也带上
     let probe = |program: &str, args: &[&str]| -> Option<String> {
         let mut c = std::process::Command::new(program);
-        c.args(args).env("PATH", &path);
+        c.args(args);
+        for (name, value) in cmd.get_envs() {
+            match value {
+                Some(v) => c.env(name, v),
+                None => c.env_remove(name),
+            };
+        }
         if let Some(cwd) = &cwd {
             c.current_dir(cwd);
         }
@@ -518,11 +527,25 @@ impl ScriptShare {
                 }
                 keys.push((name, key, hashed_at));
             }
-            match fs::remove_dir_all(&self.out_dir) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
+            // 替换可以回滚：旧目录先挪到一边，新目录改名失败就挪回去
+            let aside = self
+                .unit_dir
+                .join(format!("out.replaced-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&aside);
+            let moved = match fs::rename(&self.out_dir, &aside) {
+                Ok(()) => true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e),
+            };
+            if let Err(e) = fs::rename(&staged, &self.out_dir) {
+                if moved {
+                    fs::rename(&aside, &self.out_dir)?;
+                }
+                return Err(e);
             }
-            fs::rename(&staged, &self.out_dir)?;
+            if moved {
+                let _ = fs::remove_dir_all(&aside);
+            }
             Ok(keys)
         })();
         let keys = match filled {
@@ -532,10 +555,13 @@ impl ScriptShare {
                 return Err(e);
             }
         };
+        // 已经换好了：记不进内容索引只是下次要重新算哈希，不算恢复失败
         let mut index = session.index.lock().unwrap();
         for (name, key, hashed_at) in keys {
             let dst = self.out_dir.join(name);
-            index.remember(&dst, Stat::of(&dst)?, key, hashed_at);
+            if let Ok(stat) = Stat::of(&dst) {
+                index.remember(&dst, stat, key, hashed_at);
+            }
         }
         drop(index);
         let text = |v: &[String]| {
