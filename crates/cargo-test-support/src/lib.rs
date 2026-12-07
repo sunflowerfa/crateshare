@@ -1424,8 +1424,6 @@ pub trait TestEnvCommandExt: Sized {
             .env("__CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS", "stable")
             // Keeps cargo within its sandbox.
             .env("__CARGO_TEST_DISABLE_GLOBAL_KNOWN_HOST", "1")
-            // Builds do not share units between checkouts unless a test asks.
-            .env("CARGO_RUST", "0")
             // Set retry sleep to 1 millisecond.
             .env("__CARGO_TEST_FIXED_RETRY_SLEEP_MS", "1")
             // Setting this to a large number helps avoid problems with long

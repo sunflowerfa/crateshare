@@ -151,6 +151,8 @@ pub fn clean(ws: &Workspace<'_>, opts: &CleanOptions<'_>) -> CargoResult<()> {
     }
 
     clean_ctx.display_summary()?;
+    // cargo-rust: the store shared with other checkouts is not cleaned here.
+    crate::compiler::rust_share::note_after_clean(ws, gctx)?;
     Ok(())
 }
 

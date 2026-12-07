@@ -532,6 +532,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cargo-rust-tools"
+version = "0.1.0"
+dependencies = [
+ "cargo-rust-store",
+ "home 0.5.12",
+ "libc",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "cargo-test-macro"
 version = "0.4.15"
 

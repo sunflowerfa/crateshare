@@ -57,7 +57,7 @@ fn checkouts(files: &[(&str, &str)]) -> (Project, Project) {
 
 fn shared(p: &Project, args: &str) -> Execs {
     let mut e = p.cargo(args);
-    e.env_remove("CARGO_RUST");
+    e.env("CARGO_RUST", "1");
     e
 }
 
@@ -221,6 +221,28 @@ fn private_profiles_are_not_shared() {
     shared(&b, "build --profile dist").run();
     assert_eq!(report(&b), (0, 0));
     assert_eq!(run(&b, "dist"), "hello\n");
+}
+
+#[cargo_test]
+fn clean_keeps_the_store() {
+    let (a, b) = checkouts(&[]);
+    shared(&a, "build").run();
+    shared(&a, "clean")
+        .with_stderr_contains(
+            "[NOTE] units shared with other checkouts were kept in `[..]store`[..]",
+        )
+        .run();
+    shared(&b, "build").run();
+    assert_eq!(report(&b), (2, 0));
+}
+
+#[cargo_test]
+fn off_in_cargo_tests() {
+    let (a, b) = checkouts(&[]);
+    a.cargo("build").run();
+    b.cargo("build").run();
+    assert!(!b.root().join("target/cargo-rust").exists());
+    assert!(!paths::root().join("store").exists());
 }
 
 #[cargo_test]

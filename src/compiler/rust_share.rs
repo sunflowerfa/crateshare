@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use cargo_rust_store::{
     ContentIndex, Entry, Input, Key, KeyHasher, Kind, Manifest, Provenance, Roots, Snapshot, Stat,
-    Store, UnitLock, now_nanos, read_file,
+    Store, UnitLock, UnitRecord, Units, load_units, now_nanos, read_file, save_units,
 };
 use cargo_util::{ProcessBuilder, paths};
 use filetime::FileTime;
@@ -33,8 +33,8 @@ use tracing::debug;
 use crate::compiler::build_runner::OutputFile;
 use crate::compiler::{BuildRunner, CompileMode, Executor, FileFlavor, Unit, fingerprint};
 use crate::context::ConfigRelativePath;
-use crate::util::CargoResult;
-use crate::workspace::{PackageId, Target};
+use crate::util::{CargoResult, GlobalContext};
+use crate::workspace::{PackageId, Target, Workspace};
 
 /// The `[cargo-rust]` configuration table.
 #[derive(Deserialize, Default)]
@@ -84,6 +84,10 @@ pub struct Session {
     report_path: PathBuf,
     provenance: Provenance,
     report: Mutex<Report>,
+    /// Where each unit of the build directory came from, see
+    /// [`cargo_rust_store::UnitRecord`].
+    units: Mutex<Units>,
+    units_path: PathBuf,
 }
 
 /// What happened to the units of a build, written to
@@ -136,22 +140,12 @@ impl Session {
         let bcx = build_runner.bcx;
         let gctx = bcx.gctx;
         let ws = bcx.ws;
-        if gctx.get_env_os("CARGO_RUST").is_some_and(|v| v == "0") {
-            return Ok(None);
-        }
-        let config = gctx
-            .get::<Option<Config>>(["cargo-rust"])?
-            .unwrap_or_default();
         // 旧布局里所有依赖共用一个 deps 目录，不能按单元取依赖的产物
-        if config.enabled == Some(false) || !gctx.cli_unstable().build_dir_new_layout {
+        if !gctx.cli_unstable().build_dir_new_layout {
             return Ok(None);
         }
-        let store_dir = match &config.store {
-            Some(dir) => dir.resolve_path(gctx),
-            None => match git_common_dir(ws.root()) {
-                Some(git) => git.join("cargo-rust"),
-                None => return Ok(None),
-            },
+        let Some((store_dir, config)) = configured_store(gctx, ws.root())? else {
+            return Ok(None);
         };
 
         // 根目录：工作区根与全部路径依赖的最近共同上级，按字面比较，不解软链
@@ -237,6 +231,8 @@ impl Session {
                 tool: format!("cargo {}", crate::version()),
             },
             report: Mutex::new(Report::default()),
+            units: Mutex::new(load_units(&private_dir.join("units.json"))),
+            units_path: private_dir.join("units.json"),
             roots,
         }))
     }
@@ -284,6 +280,28 @@ impl Session {
     fn count(&self, f: impl FnOnce(&mut Report)) {
         f(&mut self.report.lock().unwrap());
     }
+
+    fn record(&self, out_dir: &Path, record: UnitRecord) {
+        let Some(rel) = out_dir
+            .strip_prefix(self.roots.build())
+            .ok()
+            .and_then(Path::to_str)
+        else {
+            return;
+        };
+        let rel = rel.replace('\\', "/");
+        self.units.lock().unwrap().insert(rel, record);
+    }
+
+    /// Provenance of a unit built now by this build.
+    fn built_here(&self) -> Provenance {
+        Provenance {
+            built_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            ..self.provenance.clone()
+        }
+    }
 }
 
 impl Drop for Session {
@@ -291,6 +309,12 @@ impl Drop for Session {
         let index = self.index.get_mut().unwrap();
         if let Err(e) = index.save(&self.index_path, &|_| false) {
             debug!("cargo-rust: cannot save the content index: {e}");
+        }
+        let units = self.units.get_mut().unwrap();
+        let build = self.roots.build().to_path_buf();
+        units.retain(|rel, _| build.join(rel).is_dir());
+        if let Err(e) = save_units(&self.units_path, units) {
+            debug!("cargo-rust: cannot save the unit records: {e}");
         }
         if let Ok(report) = serde_json::to_vec_pretty(&*self.report.lock().unwrap()) {
             if let Some(dir) = self.report_path.parent() {
@@ -325,6 +349,8 @@ pub struct Replay {
 pub struct Started {
     share: UnitShare,
     pre_key: Key,
+    /// Content hashes of the dependency artifacts in the key.
+    deps: Vec<String>,
     replay: Option<Replay>,
     /// What rustc printed, when it runs.
     stdout: RefCell<Vec<String>>,
@@ -415,7 +441,7 @@ impl UnitShare {
             arg.push(to);
             rustc.arg(arg);
         }
-        let pre_key = match self.pre_key(rustc) {
+        let (pre_key, deps) = match self.pre_key(rustc) {
             Some(k) => k,
             None => {
                 self.session
@@ -423,22 +449,23 @@ impl UnitShare {
                 return None;
             }
         };
-        if let Some(replay) = self.restore(&pre_key, rustc) {
-            return Some(self.started(pre_key, Some(replay), None, rustc));
+        if let Some(replay) = self.restore(&pre_key, &deps, rustc) {
+            return Some(self.started(pre_key, deps, Some(replay), None, rustc));
         }
         let lock = self.session.store.lock(&pre_key).ok();
         if lock.as_ref().is_some_and(|l| l.waited) {
             // 另一个构建刚编完同一个单元：多半已经入库
-            if let Some(replay) = self.restore(&pre_key, rustc) {
-                return Some(self.started(pre_key, Some(replay), None, rustc));
+            if let Some(replay) = self.restore(&pre_key, &deps, rustc) {
+                return Some(self.started(pre_key, deps, Some(replay), None, rustc));
             }
         }
-        Some(self.started(pre_key, None, lock, rustc))
+        Some(self.started(pre_key, deps, None, lock, rustc))
     }
 
     fn started(
         self,
         pre_key: Key,
+        deps: Vec<String>,
         replay: Option<Replay>,
         lock: Option<UnitLock>,
         rustc: &ProcessBuilder,
@@ -469,6 +496,7 @@ impl UnitShare {
         Started {
             share: self,
             pre_key,
+            deps,
             replay,
             stdout: RefCell::default(),
             stderr: RefCell::default(),
@@ -480,8 +508,9 @@ impl UnitShare {
     /// The key of the unit before its inputs are known: the rustc
     /// invocation with checkout paths normalized and dependencies replaced
     /// by the content of their artifacts.
-    fn pre_key(&self, rustc: &ProcessBuilder) -> Option<Key> {
+    fn pre_key(&self, rustc: &ProcessBuilder) -> Option<(Key, Vec<String>)> {
         let session = &self.session;
+        let mut deps = Vec::new();
         let roots = &session.roots;
         let norm = |s: &OsStr| -> Option<String> { Some(roots.normalize(s.to_str()?)) };
         let mut h = KeyHasher::new("cargo-rust unit");
@@ -523,8 +552,9 @@ impl UnitShare {
                     // `[opts:]name=path`；只有名字没有路径时照原样计入
                     match v.split_once('=') {
                         Some((name, path)) => {
-                            h.str(name);
-                            h.key(&session.hash(Path::new(path))?.0);
+                            let key = session.hash(Path::new(path))?.0;
+                            h.str(name).key(&key);
+                            deps.push(key.to_hex());
                         }
                         None => {
                             h.str(v);
@@ -538,6 +568,7 @@ impl UnitShare {
                         Some(("dependency", dir)) => {
                             for (name, key) in self.artifacts(Path::new(dir), links)? {
                                 h.str(&name).key(&key);
+                                deps.push(key.to_hex());
                             }
                         }
                         Some(("native" | "all", dir)) => native_dirs.push(PathBuf::from(dir)),
@@ -607,7 +638,9 @@ impl UnitShare {
                 };
             }
         }
-        Some(h.finish())
+        deps.sort();
+        deps.dedup();
+        Some((h.finish(), deps))
     }
 
     /// The artifacts of a dependency unit in `dir` and their content. A
@@ -685,7 +718,7 @@ impl UnitShare {
 
     /// Restores the newest entry of `pre_key` whose inputs match this
     /// checkout.
-    fn restore(&self, pre_key: &Key, rustc: &ProcessBuilder) -> Option<Replay> {
+    fn restore(&self, pre_key: &Key, deps: &[String], rustc: &ProcessBuilder) -> Option<Replay> {
         let session = &self.session;
         for entry in session.store.entries(pre_key) {
             if !self.verify(&entry, rustc) {
@@ -694,6 +727,20 @@ impl UnitShare {
             match self.restore_entry(&entry) {
                 Ok(replay) => {
                     session.count(|r| r.restored += 1);
+                    let m = &entry.manifest;
+                    let outputs = m
+                        .files
+                        .iter()
+                        .filter(|(name, _)| m.dep_info.as_ref() != Some(name));
+                    session.record(
+                        &self.out_dir,
+                        UnitRecord {
+                            outputs: outputs.cloned().collect(),
+                            deps: deps.to_vec(),
+                            entry: Some(entry.dir.to_string_lossy().into_owned()),
+                            provenance: m.provenance.clone(),
+                        },
+                    );
                     debug!("cargo-rust: restored {}", entry.dir.display());
                     return Some(replay);
                 }
@@ -841,35 +888,55 @@ impl Started {
             return;
         }
         let session = Arc::clone(&self.share.session);
+        let out_dir = self.share.out_dir.clone();
+        let outputs = self.share.outputs.clone();
+        let deps = self.deps.clone();
         let stdout = self.stdout.take();
         let stderr = self.stderr.take();
         let reason = match self.publish(cwd, stdout, stderr) {
-            Ok(None) => {
+            Ok(Ok(record)) => {
                 session.count(|r| r.published += 1);
+                session.record(&out_dir, record);
                 return;
             }
-            Ok(Some(reason)) => reason,
+            Ok(Err(reason)) => reason,
             Err(e) => {
                 debug!("cargo-rust: cannot store a unit: {e}");
                 "error"
             }
         };
         session.count(|r| *r.not_published.entry(reason).or_default() += 1);
+        let outputs = outputs
+            .iter()
+            .filter_map(|(name, _)| {
+                Some((name.clone(), session.hash(&out_dir.join(name))?.0.to_hex()))
+            })
+            .collect();
+        let provenance = session.built_here();
+        session.record(
+            &out_dir,
+            UnitRecord {
+                outputs,
+                deps,
+                entry: None,
+                provenance,
+            },
+        );
     }
 
-    /// `Ok(Some(reason))` when the unit is not stored.
+    /// The unit's record once stored, or why it is not stored.
     fn publish(
         self,
         cwd: &Path,
         stdout: Vec<String>,
         stderr: Vec<String>,
-    ) -> CargoResult<Option<&'static str>> {
+    ) -> CargoResult<Result<UnitRecord, &'static str>> {
         let share = &self.share;
         let session = &share.session;
         let roots = &session.roots;
         let dep_info_path = share.out_dir.join(&share.dep_info);
         if !dep_info_path.exists() {
-            return Ok(Some("no dep-info"));
+            return Ok(Err("no dep-info"));
         }
         let info = fingerprint::parse_rustc_dep_info(&dep_info_path)?;
 
@@ -882,7 +949,7 @@ impl Started {
         for file in files {
             let path = paths::normalize_path(&cwd.join(file));
             let Some(spelled) = path.to_str() else {
-                return Ok(Some("non-UTF-8 path"));
+                return Ok(Err("non-UTF-8 path"));
             };
             let normalized = roots.normalize(spelled);
             if session.is_immutable(&path) {
@@ -910,14 +977,14 @@ impl Started {
         // 下次编译前就能把这些输入记下来，那时编出的产物才能入库
         session.store.remember_inputs(&self.pre_key, &seen)?;
         if first_seen {
-            return Ok(Some("inputs seen for the first time"));
+            return Ok(Err("inputs seen for the first time"));
         }
         if changed {
-            return Ok(Some("inputs changed while compiling"));
+            return Ok(Err("inputs changed while compiling"));
         }
         if let Some(path) = self.snapshot.changed() {
             debug!("cargo-rust: {} changed while compiling", path.display());
-            return Ok(Some("inputs changed while compiling"));
+            return Ok(Err("inputs changed while compiling"));
         }
 
         let mut bound = None;
@@ -941,7 +1008,7 @@ impl Started {
             if path.is_dir() {
                 // 目录形式的调试信息（.dSYM）这一版不入库
                 staging.discard();
-                return Ok(Some("debug info is a directory"));
+                return Ok(Err("debug info is a directory"));
             }
             match session.hash(&path) {
                 Some((key, _)) => {
@@ -952,10 +1019,11 @@ impl Started {
                 None if *optional => {}
                 None => {
                     staging.discard();
-                    return Ok(Some("an output is missing"));
+                    return Ok(Err("an output is missing"));
                 }
             }
         }
+        let outputs = stored.clone();
         let text = paths::read(&dep_info_path)?;
         staging.add_bytes(&share.dep_info, roots.normalize(&text).as_bytes())?;
         stored.push((share.dep_info.clone(), String::new()));
@@ -971,18 +1039,16 @@ impl Started {
             dep_info: Some(share.dep_info.clone()),
             stdout: lines(stdout),
             stderr: lines(stderr),
-            provenance: Provenance {
-                built_at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs()),
-                ..session.provenance.clone()
-            },
+            provenance: session.built_here(),
         };
-        match session.store.publish(staging, &manifest)? {
-            Some(entry) => debug!("cargo-rust: stored {}", entry.dir.display()),
-            None => debug!("cargo-rust: already stored"),
-        }
-        Ok(None)
+        let (dir, new) = session.store.publish(staging, &manifest)?;
+        debug!("cargo-rust: stored {} (new: {new})", dir.display());
+        Ok(Ok(UnitRecord {
+            outputs,
+            deps: self.deps.clone(),
+            entry: Some(dir.to_string_lossy().into_owned()),
+            provenance: manifest.provenance,
+        }))
     }
 }
 
@@ -1012,6 +1078,52 @@ fn belongs_to(file: &Path, target: &Target, targets: &[Target]) -> bool {
         }
     }
     true
+}
+
+/// The store the workspace at `ws_root` shares units through, and the
+/// configuration; `None` when sharing is turned off.
+fn configured_store(
+    gctx: &GlobalContext,
+    ws_root: &Path,
+) -> CargoResult<Option<(PathBuf, Config)>> {
+    let switch = gctx.get_env_os("CARGO_RUST");
+    if switch.as_ref().is_some_and(|v| *v == "0") {
+        return Ok(None);
+    }
+    // Cargo 自己的测试沙箱里默认不共享，测试要共享时设 `CARGO_RUST=1`
+    if gctx.get_env_os("__CARGO_TEST_ROOT").is_some() && switch.is_none_or(|v| v != "1") {
+        return Ok(None);
+    }
+    let config = gctx
+        .get::<Option<Config>>(["cargo-rust"])?
+        .unwrap_or_default();
+    if config.enabled == Some(false) {
+        return Ok(None);
+    }
+    let dir = match &config.store {
+        Some(dir) => dir.resolve_path(gctx),
+        None => match git_common_dir(ws_root) {
+            Some(git) => git.join("cargo-rust"),
+            None => return Ok(None),
+        },
+    };
+    Ok(Some((dir, config)))
+}
+
+/// Run at the end of `cargo clean`, which only removes this checkout's
+/// build directory: says the store was kept, and how to build from scratch.
+pub fn note_after_clean(ws: &Workspace<'_>, gctx: &GlobalContext) -> CargoResult<()> {
+    let Ok(Some((dir, _))) = configured_store(gctx, ws.root()) else {
+        return Ok(());
+    };
+    if !dir.exists() {
+        return Ok(());
+    }
+    gctx.shell().note(format!(
+        "units shared with other checkouts were kept in `{}`; build with `CARGO_RUST=0` \
+         to compile every unit here, or empty the store with `cargo rust clear`",
+        dir.display()
+    ))
 }
 
 /// Every regular file below `dir`.

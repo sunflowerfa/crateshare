@@ -29,6 +29,7 @@ mod roots;
 mod snapshot;
 mod stat;
 mod store;
+mod units;
 
 pub use hash::{Key, KeyHasher, hash_file};
 pub use index::{ContentIndex, read as read_file};
@@ -37,6 +38,7 @@ pub use roots::Roots;
 pub use snapshot::Snapshot;
 pub use stat::{Kind, Stat, now_nanos};
 pub use store::{Entry, Staging, Store, UnitLock};
+pub use units::{UnitRecord, Units, load_units, save_units};
 
 /// Version of the on-disk format. Stores of other versions live in sibling
 /// directories and are never read.

@@ -45,7 +45,7 @@ mod locking;
 mod lto;
 mod output_depinfo;
 mod output_sbom;
-mod rust_share;
+pub(crate) mod rust_share;
 pub mod rustdoc;
 pub mod standard_lib;
 pub mod timings;

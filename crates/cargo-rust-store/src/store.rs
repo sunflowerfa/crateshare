@@ -98,8 +98,9 @@ impl Store {
     }
 
     /// Writes `manifest` into `staging` and moves it into place as the entry
-    /// of its pre-key and inputs. `Ok(None)` if that entry already exists.
-    pub fn publish(&self, staging: Staging, manifest: &Manifest) -> io::Result<Option<Entry>> {
+    /// of its pre-key and inputs. Returns the entry's directory, and whether
+    /// it is new: `false` if the same entry was already stored.
+    pub fn publish(&self, staging: Staging, manifest: &Manifest) -> io::Result<(PathBuf, bool)> {
         let pre_key = Key::from_hex(&manifest.pre_key)
             .ok_or_else(|| io::Error::other("invalid pre-key in manifest"))?;
         let target = self
@@ -108,21 +109,18 @@ impl Store {
             .join(manifest.entry_key().to_hex());
         if target.exists() {
             staging.discard();
-            return Ok(None);
+            return Ok((target, false));
         }
         let manifest_path = staging.dir.join("manifest.json");
         fs::write(&manifest_path, serde_json::to_vec_pretty(manifest)?)?;
         make_read_only(&manifest_path)?;
         fs::create_dir_all(target.parent().expect("entries dir"))?;
         match fs::rename(&staging.dir, &target) {
-            Ok(()) => Ok(Some(Entry {
-                dir: target,
-                manifest: manifest.clone(),
-            })),
+            Ok(()) => Ok((target, true)),
             // 另一个构建抢先放好了同一个条目
             Err(_) if target.exists() => {
                 staging.discard();
-                Ok(None)
+                Ok((target, false))
             }
             Err(e) => {
                 staging.discard();
@@ -300,7 +298,12 @@ mod tests {
         let staging = store.stage().unwrap();
         staging.add_file("libx.rlib", &src).unwrap();
         let m = manifest(&pk, "aa");
-        let entry = store.publish(staging, &m).unwrap().unwrap();
+        let (entry_dir, new) = store.publish(staging, &m).unwrap();
+        assert!(new);
+        let entry = Entry {
+            dir: entry_dir,
+            manifest: m.clone(),
+        };
         assert!(
             fs::metadata(entry.file("libx.rlib"))
                 .unwrap()
@@ -311,16 +314,11 @@ mod tests {
         // 同一输入再入库一次：已经有了
         let staging = store.stage().unwrap();
         staging.add_file("libx.rlib", &src).unwrap();
-        assert!(store.publish(staging, &m).unwrap().is_none());
+        assert!(!store.publish(staging, &m).unwrap().1);
         // 不同输入：另一个条目
         let staging = store.stage().unwrap();
         staging.add_file("libx.rlib", &src).unwrap();
-        assert!(
-            store
-                .publish(staging, &manifest(&pk, "bb"))
-                .unwrap()
-                .is_some()
-        );
+        assert!(store.publish(staging, &manifest(&pk, "bb")).unwrap().1);
         assert_eq!(store.entries(&pk).len(), 2);
         assert_eq!(fs::read_dir(store.root().join("tmp")).unwrap().count(), 0);
 
