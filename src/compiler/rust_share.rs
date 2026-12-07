@@ -1,0 +1,1083 @@
+//! Sharing compiled units between the checkouts of a project.
+//!
+//! Every checkout keeps its own build directory. Before rustc runs for a
+//! unit, [`UnitShare::start`] looks the unit up in a [`Store`] shared by the
+//! checkouts and, on a hit, clones the stored outputs into the build
+//! directory and replays what rustc printed, instead of running it. On a
+//! miss rustc runs as usual and [`Started::finish`] stores the outputs. See
+//! the `cargo-rust-store` crate for the rules that keep this correct.
+//!
+//! The store is found from the `[cargo-rust]` table of the configuration
+//! (`store = "<dir>"`, relative to the directory holding `.cargo/`), else in
+//! the repository's common git directory, `.git/cargo-rust`, so every
+//! worktree of a repository shares one. `CARGO_RUST=0` or
+//! `cargo-rust.enabled = false` turns it off.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+
+use cargo_rust_store::{
+    ContentIndex, Entry, Input, Key, KeyHasher, Kind, Manifest, Provenance, Roots, Snapshot, Stat,
+    Store, UnitLock, now_nanos, read_file,
+};
+use cargo_util::{ProcessBuilder, paths};
+use filetime::FileTime;
+use serde::{Deserialize, Serialize};
+use tracing::debug;
+
+use crate::compiler::build_runner::OutputFile;
+use crate::compiler::{BuildRunner, CompileMode, Executor, FileFlavor, Unit, fingerprint};
+use crate::context::ConfigRelativePath;
+use crate::util::CargoResult;
+use crate::workspace::{PackageId, Target};
+
+/// The `[cargo-rust]` configuration table.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+struct Config {
+    enabled: Option<bool>,
+    store: Option<ConfigRelativePath>,
+    /// Profiles never stored nor restored. Release builds that ship
+    /// should not depend on the store being right.
+    private_profiles: Option<Vec<String>>,
+}
+
+const DEFAULT_PRIVATE_PROFILES: &[&str] = &["dist"];
+
+/// Environment variables that change what rustc produces without being
+/// passed by Cargo; their values go into every key.
+const RUSTC_ENV: &[&str] = &[
+    "MACOSX_DEPLOYMENT_TARGET",
+    "IPHONEOS_DEPLOYMENT_TARGET",
+    "TVOS_DEPLOYMENT_TARGET",
+    "WATCHOS_DEPLOYMENT_TARGET",
+    "XROS_DEPLOYMENT_TARGET",
+    "SDKROOT",
+    "RUSTC_BOOTSTRAP",
+    "LIB",
+    "LIBPATH",
+    "INCLUDE",
+];
+
+/// Set by Cargo for rustc but different on every run (jobserver handles).
+const VOLATILE_ENV: &[&str] = &["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
+
+/// What the store needs for one build.
+pub struct Session {
+    store: Store,
+    roots: Roots,
+    /// rustc's spelling, relative to the workspace root, of the checkout root
+    /// and of the build directory, for `--remap-path-prefix`.
+    remap: Vec<(PathBuf, String)>,
+    rustc_version: String,
+    /// Directories whose files never change once written (registry and git
+    /// sources): they are checked to exist, not hashed.
+    immutable: Vec<PathBuf>,
+    private_profiles: Vec<String>,
+    index: Mutex<ContentIndex>,
+    index_path: PathBuf,
+    report_path: PathBuf,
+    provenance: Provenance,
+    report: Mutex<Report>,
+}
+
+/// What happened to the units of a build, written to
+/// `<build-dir>/cargo-rust/last-build.json`.
+#[derive(Default, Serialize)]
+struct Report {
+    restored: u32,
+    published: u32,
+    /// Why units compiled here were not stored.
+    not_published: BTreeMap<&'static str, u32>,
+}
+
+/// One session per build directory and build; units of a build share it.
+static SESSIONS: Mutex<Vec<(PathBuf, Option<Weak<Session>>)>> = Mutex::new(Vec::new());
+
+impl Session {
+    fn get(build_runner: &BuildRunner<'_, '_>) -> CargoResult<Option<Arc<Session>>> {
+        let config = &build_runner.bcx.build_config;
+        // `cargo fix` 与强制重编：只关这一次构建，不记进下面的缓存
+        if config.force_rebuild || config.primary_unit_rustc.is_some() {
+            return Ok(None);
+        }
+        let build = build_runner.bcx.ws.build_dir().into_path_unlocked();
+        let mut sessions = SESSIONS.lock().unwrap();
+        if let Some((_, slot)) = sessions.iter().find(|(b, _)| *b == build) {
+            match slot {
+                None => return Ok(None),
+                Some(weak) => {
+                    if let Some(session) = weak.upgrade() {
+                        return Ok(Some(session));
+                    }
+                }
+            }
+        }
+        sessions.retain(|(b, _)| *b != build);
+        // 共享出了问题只关共享，构建照常进行
+        let session = match Session::new(build_runner, &build) {
+            Ok(session) => session.map(Arc::new),
+            Err(e) => {
+                let msg = format!("cargo-rust: not sharing build units: {e:#}");
+                build_runner.bcx.gctx.shell().warn(msg)?;
+                None
+            }
+        };
+        sessions.push((build, session.as_ref().map(Arc::downgrade)));
+        Ok(session)
+    }
+
+    fn new(build_runner: &BuildRunner<'_, '_>, build: &Path) -> CargoResult<Option<Session>> {
+        let bcx = build_runner.bcx;
+        let gctx = bcx.gctx;
+        let ws = bcx.ws;
+        if gctx.get_env_os("CARGO_RUST").is_some_and(|v| v == "0") {
+            return Ok(None);
+        }
+        let config = gctx
+            .get::<Option<Config>>(["cargo-rust"])?
+            .unwrap_or_default();
+        // 旧布局里所有依赖共用一个 deps 目录，不能按单元取依赖的产物
+        if config.enabled == Some(false) || !gctx.cli_unstable().build_dir_new_layout {
+            return Ok(None);
+        }
+        let store_dir = match &config.store {
+            Some(dir) => dir.resolve_path(gctx),
+            None => match git_common_dir(ws.root()) {
+                Some(git) => git.join("cargo-rust"),
+                None => return Ok(None),
+            },
+        };
+
+        // 根目录：工作区根与全部路径依赖的最近共同上级，按字面比较，不解软链
+        let mut checkout = ws.root().to_path_buf();
+        for unit in bcx.unit_graph.keys() {
+            if !unit.pkg.package_id().source_id().is_path() {
+                continue;
+            }
+            while !unit.pkg.root().starts_with(&checkout) {
+                match checkout.parent() {
+                    Some(p) => checkout = p.to_path_buf(),
+                    None => return Ok(None),
+                }
+            }
+        }
+        let Some(roots) = Roots::new(&checkout, build) else {
+            return Ok(None);
+        };
+
+        paths::create_dir_all(build)?;
+        paths::create_dir_all(&store_dir)?;
+        // 只在同一卷上共享：克隆才零拷贝，也不把产物写到别的盘上
+        let same_volume = match (Stat::of(&store_dir), Stat::of(build)) {
+            (Ok(a), Ok(b)) => a.dev == b.dev,
+            _ => false,
+        };
+        if !same_volume {
+            gctx.shell().warn(format!(
+                "cargo-rust: not sharing build units: the store `{}` is on another volume than \
+                 the build directory `{}`",
+                store_dir.display(),
+                build.display()
+            ))?;
+            return Ok(None);
+        }
+        let store = match Store::open(&store_dir) {
+            Ok(s) => s,
+            Err(e) => {
+                debug!("cargo-rust: cannot open store {}: {e}", store_dir.display());
+                return Ok(None);
+            }
+        };
+
+        let mut remap = Vec::new();
+        if let Ok(up) = ws.root().strip_prefix(&checkout) {
+            let rel = up.components().map(|_| "..").collect::<Vec<_>>().join("/");
+            remap.push((
+                checkout.clone(),
+                if rel.is_empty() { ".".into() } else { rel },
+            ));
+        }
+        if let Ok(rel) = build.strip_prefix(ws.root()) {
+            if let Some(rel) = rel.to_str() {
+                remap.push((build.to_path_buf(), rel.replace('\\', "/")));
+            }
+        }
+
+        let home = gctx.home().as_path_unlocked();
+        let mut private_profiles = config.private_profiles.unwrap_or_else(|| {
+            DEFAULT_PRIVATE_PROFILES
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        });
+        private_profiles.sort();
+        let private_dir = build.join("cargo-rust");
+        Ok(Some(Session {
+            store,
+            remap,
+            rustc_version: bcx.rustc().verbose_version.clone(),
+            immutable: vec![
+                home.join("registry").join("src"),
+                home.join("git").join("checkouts"),
+            ],
+            private_profiles,
+            index: Mutex::new(ContentIndex::load(&private_dir.join("index.json"))),
+            index_path: private_dir.join("index.json"),
+            report_path: private_dir.join("last-build.json"),
+            provenance: Provenance {
+                checkout: checkout.to_string_lossy().into_owned(),
+                commit: git_head(ws.root()),
+                built_at: 0,
+                tool: format!("cargo {}", crate::version()),
+            },
+            report: Mutex::new(Report::default()),
+            roots,
+        }))
+    }
+
+    /// The content hash and stat of a regular file, from the index when it
+    /// did not change.
+    fn hash(&self, path: &Path) -> Option<(Key, Stat)> {
+        let stat = Stat::of(path).ok()?;
+        if stat.kind != Kind::File {
+            return None;
+        }
+        if let Some(key) = self.index.lock().unwrap().cached(path, &stat) {
+            return Some((key, stat));
+        }
+        // 读文件时不占着索引的锁：别的单元同时也在算哈希
+        let (key, hashed_at) = read_file(path, &stat).ok()?;
+        self.index
+            .lock()
+            .unwrap()
+            .remember(path, stat, key, hashed_at);
+        Some((key, stat))
+    }
+
+    fn is_immutable(&self, path: &Path) -> bool {
+        self.immutable.iter().any(|d| path.starts_with(d))
+    }
+
+    /// Records the stat of `path` before compiling, comparing in full the
+    /// path components that only this build should touch.
+    fn snapshot_add(&self, snapshot: &mut Snapshot, path: &Path) {
+        if self.is_immutable(path) {
+            return;
+        }
+        let full_from = if path.starts_with(self.roots.build()) {
+            // 构建期间 cargo 会在构建目录各级里不断新建单元目录：只全比文件所在的那一级
+            path.parent().unwrap_or(path)
+        } else if path.starts_with(self.roots.checkout()) {
+            self.roots.checkout()
+        } else {
+            path
+        };
+        snapshot.add(path, full_from);
+    }
+
+    fn count(&self, f: impl FnOnce(&mut Report)) {
+        f(&mut self.report.lock().unwrap());
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let index = self.index.get_mut().unwrap();
+        if let Err(e) = index.save(&self.index_path, &|_| false) {
+            debug!("cargo-rust: cannot save the content index: {e}");
+        }
+        if let Ok(report) = serde_json::to_vec_pretty(&*self.report.lock().unwrap()) {
+            if let Some(dir) = self.report_path.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            let _ = paths::write(&self.report_path, report);
+        }
+    }
+}
+
+/// A unit that may be restored from the store or stored after compiling,
+/// prepared when its rustc invocation is.
+pub struct UnitShare {
+    session: Arc<Session>,
+    out_dir: PathBuf,
+    /// Output files expected from rustc, relative to `out_dir`.
+    /// and whether rustc may leave them out (debug info).
+    outputs: Vec<(String, bool)>,
+    /// The name of rustc's dep-info file in `out_dir`.
+    dep_info: String,
+    /// For a path package, the files of the package this target may read.
+    package_files: Option<(PathBuf, Vec<PathBuf>)>,
+}
+
+/// What rustc printed when it built a restored unit, to print again.
+pub struct Replay {
+    pub stdout: Vec<String>,
+    pub stderr: Vec<String>,
+}
+
+/// A unit about to be compiled or restored.
+pub struct Started {
+    share: UnitShare,
+    pre_key: Key,
+    replay: Option<Replay>,
+    /// What rustc printed, when it runs.
+    stdout: RefCell<Vec<String>>,
+    stderr: RefCell<Vec<String>>,
+    /// Held until the unit is stored, see [`Store::lock`].
+    _lock: Option<UnitLock>,
+    snapshot: Snapshot,
+}
+
+impl UnitShare {
+    /// Prepares sharing `unit`, if it can be shared, when its rustc
+    /// invocation is prepared.
+    pub fn plan(
+        build_runner: &BuildRunner<'_, '_>,
+        unit: &Unit,
+        force: bool,
+        outputs: &[OutputFile],
+        out_dir: &Path,
+        rustc_dep_info: &Path,
+    ) -> CargoResult<Option<UnitShare>> {
+        if force
+            || !matches!(
+                unit.mode,
+                CompileMode::Build | CompileMode::Check { .. } | CompileMode::Test
+            )
+        {
+            return Ok(None);
+        }
+        let Some(session) = Session::get(build_runner)? else {
+            return Ok(None);
+        };
+        if session
+            .private_profiles
+            .iter()
+            .any(|p| p.as_str() == unit.profile.name.as_str())
+        {
+            return Ok(None);
+        }
+        let mut names = Vec::new();
+        for output in outputs {
+            match output
+                .path
+                .strip_prefix(out_dir)
+                .ok()
+                .and_then(Path::to_str)
+            {
+                Some(name) => names.push((name.to_owned(), output.flavor == FileFlavor::DebugInfo)),
+                None => return Ok(None),
+            }
+        }
+        let Some(dep_info) = rustc_dep_info.file_name().and_then(OsStr::to_str) else {
+            return Ok(None);
+        };
+        let package_files = if unit.pkg.package_id().source_id().is_path() {
+            let Ok(files) = crate::sources::path::list_files(&unit.pkg, build_runner.bcx.gctx)
+            else {
+                return Ok(None);
+            };
+            let files = files
+                .into_iter()
+                .filter(|e| e.is_file())
+                .map(|e| e.into_path_buf())
+                .filter(|f| belongs_to(f, &unit.target, unit.pkg.targets()))
+                .collect();
+            Some((unit.pkg.root().to_path_buf(), files))
+        } else {
+            None
+        };
+        Ok(Some(UnitShare {
+            session,
+            out_dir: out_dir.to_path_buf(),
+            outputs: names,
+            dep_info: dep_info.to_owned(),
+            package_files,
+        }))
+    }
+
+    /// Run just before rustc would: makes `rustc` emit paths that are the
+    /// same in every checkout, then restores the unit from the store if it
+    /// holds a build of it from the same inputs. Otherwise, holds the unit's
+    /// lock and records its known inputs for [`Started::finish`]. `None` if
+    /// the unit cannot be keyed.
+    pub fn start(self, rustc: &mut ProcessBuilder) -> Option<Started> {
+        for (from, to) in &self.session.remap {
+            let mut arg = std::ffi::OsString::from("--remap-path-prefix=");
+            arg.push(from);
+            arg.push("=");
+            arg.push(to);
+            rustc.arg(arg);
+        }
+        let pre_key = match self.pre_key(rustc) {
+            Some(k) => k,
+            None => {
+                self.session
+                    .count(|r| *r.not_published.entry("not keyable").or_default() += 1);
+                return None;
+            }
+        };
+        if let Some(replay) = self.restore(&pre_key, rustc) {
+            return Some(self.started(pre_key, Some(replay), None, rustc));
+        }
+        let lock = self.session.store.lock(&pre_key).ok();
+        if lock.as_ref().is_some_and(|l| l.waited) {
+            // 另一个构建刚编完同一个单元：多半已经入库
+            if let Some(replay) = self.restore(&pre_key, rustc) {
+                return Some(self.started(pre_key, Some(replay), None, rustc));
+            }
+        }
+        Some(self.started(pre_key, None, lock, rustc))
+    }
+
+    fn started(
+        self,
+        pre_key: Key,
+        replay: Option<Replay>,
+        lock: Option<UnitLock>,
+        rustc: &ProcessBuilder,
+    ) -> Started {
+        let mut snapshot = Snapshot::new();
+        if replay.is_none() {
+            let session = &self.session;
+            let known = session.store.known_inputs(&pre_key);
+            let listed = session.store.entries(&pre_key);
+            let listed = listed
+                .iter()
+                .flat_map(|e| e.manifest.inputs.iter().map(|i| &i.path));
+            for path in known.iter().chain(listed) {
+                session.snapshot_add(&mut snapshot, &session.roots.denormalize_path(path));
+            }
+            if let Some((_, files)) = &self.package_files {
+                for file in files {
+                    session.snapshot_add(&mut snapshot, file);
+                }
+            }
+            // 构建脚本已经跑完，它的 OUT_DIR 在编译期间不该再变
+            if let Some(out_dir) = rustc.get_env("OUT_DIR") {
+                for file in walk_files(Path::new(&out_dir)) {
+                    session.snapshot_add(&mut snapshot, &file);
+                }
+            }
+        }
+        Started {
+            share: self,
+            pre_key,
+            replay,
+            stdout: RefCell::default(),
+            stderr: RefCell::default(),
+            _lock: lock,
+            snapshot,
+        }
+    }
+
+    /// The key of the unit before its inputs are known: the rustc
+    /// invocation with checkout paths normalized and dependencies replaced
+    /// by the content of their artifacts.
+    fn pre_key(&self, rustc: &ProcessBuilder) -> Option<Key> {
+        let session = &self.session;
+        let roots = &session.roots;
+        let norm = |s: &OsStr| -> Option<String> { Some(roots.normalize(s.to_str()?)) };
+        let mut h = KeyHasher::new("cargo-rust unit");
+        h.str(&session.rustc_version);
+
+        let program = Path::new(rustc.get_program());
+        h.str(&norm(program.as_os_str())?);
+        if let Some((key, _)) = session.hash(program) {
+            h.key(&key);
+        }
+        if let Some(cwd) = rustc.get_cwd() {
+            h.str(&norm(cwd.as_os_str())?);
+        }
+
+        let args = rustc
+            .get_args()
+            .map(|a| a.to_str())
+            .collect::<Option<Vec<&str>>>()?;
+        let links = args.windows(2).any(|w| {
+            w[0] == "--crate-type"
+                && matches!(
+                    w[1],
+                    "bin" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+                )
+        }) || args.contains(&"--test");
+        let mut native_dirs = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i];
+            let value = args.get(i + 1).copied();
+            i += 1;
+            if arg.starts_with("--diagnostic-width") {
+                continue;
+            }
+            h.str(&roots.normalize(arg));
+            match (arg, value) {
+                ("--extern", Some(v)) => {
+                    i += 1;
+                    // `[opts:]name=path`；只有名字没有路径时照原样计入
+                    match v.split_once('=') {
+                        Some((name, path)) => {
+                            h.str(name);
+                            h.key(&session.hash(Path::new(path))?.0);
+                        }
+                        None => {
+                            h.str(v);
+                        }
+                    }
+                }
+                ("-L", Some(v)) => {
+                    i += 1;
+                    h.str(&roots.normalize(v));
+                    match v.split_once('=') {
+                        Some(("dependency", dir)) => {
+                            for (name, key) in self.artifacts(Path::new(dir), links)? {
+                                h.str(&name).key(&key);
+                            }
+                        }
+                        Some(("native" | "all", dir)) => native_dirs.push(PathBuf::from(dir)),
+                        Some(_) => {}
+                        None => native_dirs.push(PathBuf::from(v)),
+                    }
+                }
+                ("-l", Some(v)) => {
+                    i += 1;
+                    h.str(v);
+                    // 构建脚本编出来的静态库会被打进 rlib：按内容计入
+                    let name = v.rsplit_once('=').map_or(v, |(_, n)| n);
+                    let name = name.split_once(':').map_or(name, |(n, _)| n);
+                    if let Some(key) = self.native_lib(&native_dirs, name) {
+                        h.key(&key);
+                    }
+                }
+                ("-C", Some(v)) => {
+                    i += 1;
+                    h.str(&roots.normalize(v));
+                    self.hash_link_arg(&mut h, v);
+                }
+                ("--target", Some(v)) => {
+                    i += 1;
+                    h.str(&roots.normalize(v));
+                    if let Some((key, _)) = session.hash(Path::new(v)) {
+                        h.key(&key);
+                    }
+                }
+                _ => {
+                    if let Some(c) = arg.strip_prefix("-C") {
+                        self.hash_link_arg(&mut h, c);
+                    }
+                }
+            }
+        }
+
+        for (name, value) in rustc.get_envs() {
+            if VOLATILE_ENV.contains(&name.as_str()) {
+                continue;
+            }
+            h.str(name);
+            match value {
+                Some(v) => h.str(&norm(v)?),
+                None => h.str("\u{0}unset"),
+            };
+        }
+        let env_names = RUSTC_ENV.iter().chain(links.then_some(&"PATH"));
+        for name in env_names {
+            if rustc.get_envs().contains_key(*name) {
+                continue;
+            }
+            h.str(name);
+            match rustc.get_env(name) {
+                Some(v) => h.str(&norm(&v)?),
+                None => h.str("\u{0}unset"),
+            };
+        }
+
+        if let Some((root, files)) = &self.package_files {
+            for file in files {
+                let rel = file.strip_prefix(root).unwrap_or(file).to_str()?;
+                h.str(&rel.replace('\\', "/"));
+                match session.hash(file) {
+                    Some((key, _)) => h.key(&key),
+                    None => h.str("\u{0}missing"),
+                };
+            }
+        }
+        Some(h.finish())
+    }
+
+    /// The artifacts of a dependency unit in `dir` and their content. A
+    /// unit that does not link reads the metadata of its dependencies, so
+    /// their `.rlib`, possibly still being written, is left out.
+    fn artifacts(&self, dir: &Path, links: bool) -> Option<Vec<(String, Key)>> {
+        let mut out = Vec::new();
+        let entries = fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let ext = path.extension().and_then(OsStr::to_str).unwrap_or("");
+            let wanted = match ext {
+                "rmeta" => true,
+                "rlib" | "so" | "dylib" | "dll" | "a" | "lib" => links,
+                _ => false,
+            };
+            if !wanted {
+                continue;
+            }
+            let name = path.file_name()?.to_str()?.to_owned();
+            out.push((name, self.session.hash(&path)?.0));
+        }
+        out.sort();
+        Some(out)
+    }
+
+    /// The content of native library `name` when it is found in one of
+    /// `dirs` inside the checkout or build directory; system libraries are
+    /// left to the toolchain's identity.
+    fn native_lib(&self, dirs: &[PathBuf], name: &str) -> Option<Key> {
+        let roots = &self.session.roots;
+        let candidates = [
+            format!("lib{name}.a"),
+            format!("{name}.lib"),
+            format!("lib{name}.dylib"),
+            format!("lib{name}.so"),
+            format!("{name}.dll"),
+        ];
+        for dir in dirs {
+            if !dir.starts_with(roots.checkout()) && !dir.starts_with(roots.build()) {
+                continue;
+            }
+            for file in &candidates {
+                if let Some((key, _)) = self.session.hash(&dir.join(file)) {
+                    return Some(key);
+                }
+            }
+        }
+        None
+    }
+
+    /// Hashes the content of files named by `-C link-arg(s)=`.
+    fn hash_link_arg(&self, h: &mut KeyHasher, codegen: &str) {
+        let Some((opt, value)) = codegen.split_once('=') else {
+            return;
+        };
+        if opt == "linker" {
+            if let Some((key, _)) = self.session.hash(Path::new(value)) {
+                h.key(&key);
+            }
+            return;
+        }
+        if !matches!(opt, "link-arg" | "link-args") {
+            return;
+        }
+        for token in value.split_whitespace() {
+            let path = Path::new(token);
+            if path.is_absolute() {
+                if let Some((key, _)) = self.session.hash(path) {
+                    h.key(&key);
+                }
+            }
+        }
+    }
+
+    /// Restores the newest entry of `pre_key` whose inputs match this
+    /// checkout.
+    fn restore(&self, pre_key: &Key, rustc: &ProcessBuilder) -> Option<Replay> {
+        let session = &self.session;
+        for entry in session.store.entries(pre_key) {
+            if !self.verify(&entry, rustc) {
+                continue;
+            }
+            match self.restore_entry(&entry) {
+                Ok(replay) => {
+                    session.count(|r| r.restored += 1);
+                    debug!("cargo-rust: restored {}", entry.dir.display());
+                    return Some(replay);
+                }
+                Err(e) => {
+                    // 恢复一半失败就照常编译，rustc 会覆盖这些文件
+                    debug!("cargo-rust: cannot restore {}: {e}", entry.dir.display());
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether every input `entry` lists has the same content here, and
+    /// every environment variable it read the same value.
+    fn verify(&self, entry: &Entry, rustc: &ProcessBuilder) -> bool {
+        let session = &self.session;
+        let m = &entry.manifest;
+        if let Some(bound) = &m.bound {
+            if Path::new(bound) != session.roots.checkout() {
+                return false;
+            }
+        }
+        for input in &m.inputs {
+            let path = session.roots.denormalize_path(&input.path);
+            let same = match &input.hash {
+                None => path.exists(),
+                Some(hex) => session
+                    .hash(&path)
+                    .is_some_and(|(key, _)| key.to_hex() == *hex),
+            };
+            if !same {
+                debug!(
+                    "cargo-rust: {} differs from {}",
+                    path.display(),
+                    entry.dir.display()
+                );
+                return false;
+            }
+        }
+        for (name, value) in &m.env {
+            let now = match rustc.get_env(name) {
+                Some(v) => match v.to_str() {
+                    Some(s) => Some(session.roots.normalize(s)),
+                    None => return false,
+                },
+                None => None,
+            };
+            if now != *value {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn restore_entry(&self, entry: &Entry) -> io::Result<Replay> {
+        let session = &self.session;
+        let m = &entry.manifest;
+        for (name, hex) in &m.files {
+            if m.dep_info.as_deref() == Some(name.as_str()) {
+                continue;
+            }
+            let dst = self.out_dir.join(name);
+            entry.restore_file(name, &dst)?;
+            // 恢复出来的产物要比它依赖的产物新，否则下次构建会判过期
+            filetime::set_file_mtime(&dst, FileTime::now())?;
+            if let (Ok(stat), Some(key)) = (Stat::of(&dst), Key::from_hex(hex)) {
+                session
+                    .index
+                    .lock()
+                    .unwrap()
+                    .remember(&dst, stat, key, now_nanos());
+            }
+        }
+        if let Some(name) = &m.dep_info {
+            let text = fs::read_to_string(entry.file(name))?;
+            fs::write(self.out_dir.join(name), session.roots.denormalize(&text))?;
+        }
+        let lines = |v: &[String]| v.iter().map(|l| session.roots.denormalize(l)).collect();
+        Ok(Replay {
+            stdout: lines(&m.stdout),
+            stderr: lines(&m.stderr),
+        })
+    }
+}
+
+/// Runs rustc for a unit like [`Executor::exec`], through the unit's
+/// [`Started`] if it has one: prints what rustc printed for a restored unit
+/// instead of running it, and records what it prints otherwise.
+pub fn runner<'a>(started: Option<&'a Started>, inner: &'a dyn Executor) -> Runner<'a> {
+    Runner { started, inner }
+}
+
+pub struct Runner<'a> {
+    started: Option<&'a Started>,
+    inner: &'a dyn Executor,
+}
+
+impl Runner<'_> {
+    pub fn exec(
+        &self,
+        cmd: &ProcessBuilder,
+        id: PackageId,
+        target: &Target,
+        mode: CompileMode,
+        on_stdout_line: &mut dyn FnMut(&str) -> CargoResult<()>,
+        on_stderr_line: &mut dyn FnMut(&str) -> CargoResult<()>,
+    ) -> CargoResult<()> {
+        let Some(started) = self.started else {
+            return self
+                .inner
+                .exec(cmd, id, target, mode, on_stdout_line, on_stderr_line);
+        };
+        if let Some(replay) = &started.replay {
+            replay.stdout.iter().try_for_each(|l| on_stdout_line(l))?;
+            return replay.stderr.iter().try_for_each(|l| on_stderr_line(l));
+        }
+        self.inner.exec(
+            cmd,
+            id,
+            target,
+            mode,
+            &mut |line| {
+                started.stdout.borrow_mut().push(line.to_owned());
+                on_stdout_line(line)
+            },
+            &mut |line| {
+                started.stderr.borrow_mut().push(line.to_owned());
+                on_stderr_line(line)
+            },
+        )
+    }
+}
+
+impl Started {
+    /// Whether the unit was restored from the store, so rustc does not run.
+    pub fn restored(&self) -> bool {
+        self.replay.is_some()
+    }
+
+    /// Stores the unit after rustc built it successfully. Never fails the
+    /// build: a unit that cannot be stored is only compiled again elsewhere.
+    pub fn finish(self, cwd: &Path) {
+        if self.restored() {
+            return;
+        }
+        let session = Arc::clone(&self.share.session);
+        let stdout = self.stdout.take();
+        let stderr = self.stderr.take();
+        let reason = match self.publish(cwd, stdout, stderr) {
+            Ok(None) => {
+                session.count(|r| r.published += 1);
+                return;
+            }
+            Ok(Some(reason)) => reason,
+            Err(e) => {
+                debug!("cargo-rust: cannot store a unit: {e}");
+                "error"
+            }
+        };
+        session.count(|r| *r.not_published.entry(reason).or_default() += 1);
+    }
+
+    /// `Ok(Some(reason))` when the unit is not stored.
+    fn publish(
+        self,
+        cwd: &Path,
+        stdout: Vec<String>,
+        stderr: Vec<String>,
+    ) -> CargoResult<Option<&'static str>> {
+        let share = &self.share;
+        let session = &share.session;
+        let roots = &session.roots;
+        let dep_info_path = share.out_dir.join(&share.dep_info);
+        if !dep_info_path.exists() {
+            return Ok(Some("no dep-info"));
+        }
+        let info = fingerprint::parse_rustc_dep_info(&dep_info_path)?;
+
+        let mut inputs = Vec::new();
+        let mut seen = Vec::new();
+        let mut first_seen = false;
+        let mut changed = false;
+        let mut files = info.files.keys().collect::<Vec<_>>();
+        files.sort();
+        for file in files {
+            let path = paths::normalize_path(&cwd.join(file));
+            let Some(spelled) = path.to_str() else {
+                return Ok(Some("non-UTF-8 path"));
+            };
+            let normalized = roots.normalize(spelled);
+            if session.is_immutable(&path) {
+                inputs.push(Input {
+                    path: normalized,
+                    hash: None,
+                });
+                continue;
+            }
+            seen.push(normalized.clone());
+            if !self.snapshot.covers(&path) {
+                first_seen = true;
+                continue;
+            }
+            match session.hash(&path) {
+                Some((key, stat)) if Some(stat) == self.snapshot.stat(&path) => {
+                    inputs.push(Input {
+                        path: normalized,
+                        hash: Some(key.to_hex()),
+                    })
+                }
+                _ => changed = true,
+            }
+        }
+        // 下次编译前就能把这些输入记下来，那时编出的产物才能入库
+        session.store.remember_inputs(&self.pre_key, &seen)?;
+        if first_seen {
+            return Ok(Some("inputs seen for the first time"));
+        }
+        if changed {
+            return Ok(Some("inputs changed while compiling"));
+        }
+        if let Some(path) = self.snapshot.changed() {
+            debug!("cargo-rust: {} changed while compiling", path.display());
+            return Ok(Some("inputs changed while compiling"));
+        }
+
+        let mut bound = None;
+        let mut env = Vec::new();
+        for (name, value) in &info.env {
+            // 嵌进产物的路径只对这个副本有效，例如 `CARGO_TARGET_TMPDIR`；`OUT_DIR`
+            // 几乎只在编译期给 `include!` 用，读到的文件已按内容核对
+            let binds = value.as_deref().is_some_and(|v| {
+                roots.names_checkout(v) || (name != "OUT_DIR" && roots.normalize(v) != v)
+            });
+            if binds {
+                bound = Some(roots.checkout().to_string_lossy().into_owned());
+            }
+            env.push((name.clone(), value.as_deref().map(|v| roots.normalize(v))));
+        }
+
+        let staging = session.store.stage()?;
+        let mut stored = Vec::new();
+        for (name, optional) in &share.outputs {
+            let path = share.out_dir.join(name);
+            if path.is_dir() {
+                // 目录形式的调试信息（.dSYM）这一版不入库
+                staging.discard();
+                return Ok(Some("debug info is a directory"));
+            }
+            match session.hash(&path) {
+                Some((key, _)) => {
+                    staging.add_file(name, &path)?;
+                    stored.push((name.clone(), key.to_hex()));
+                }
+                // 调试信息只在开了 debuginfo 时才有
+                None if *optional => {}
+                None => {
+                    staging.discard();
+                    return Ok(Some("an output is missing"));
+                }
+            }
+        }
+        let text = paths::read(&dep_info_path)?;
+        staging.add_bytes(&share.dep_info, roots.normalize(&text).as_bytes())?;
+        stored.push((share.dep_info.clone(), String::new()));
+
+        let lines = |v: Vec<String>| v.into_iter().map(|l| roots.normalize(&l)).collect();
+        let manifest = Manifest {
+            format: cargo_rust_store::FORMAT,
+            pre_key: self.pre_key.to_hex(),
+            inputs,
+            env,
+            bound,
+            files: stored,
+            dep_info: Some(share.dep_info.clone()),
+            stdout: lines(stdout),
+            stderr: lines(stderr),
+            provenance: Provenance {
+                built_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+                ..session.provenance.clone()
+            },
+        };
+        match session.store.publish(staging, &manifest)? {
+            Some(entry) => debug!("cargo-rust: stored {}", entry.dir.display()),
+            None => debug!("cargo-rust: already stored"),
+        }
+        Ok(None)
+    }
+}
+
+/// Whether `file` of a package may be read when compiling `target`: not
+/// another target's root file, nor in the directory of another target's
+/// root unless `target`'s root is in it too (`src/` holds both
+/// `src/main.rs` and `src/lib.rs`). Only narrows what an edit invalidates:
+/// files left out are still verified when rustc reports reading them.
+fn belongs_to(file: &Path, target: &Target, targets: &[Target]) -> bool {
+    let Some(own) = target.src_path().path() else {
+        return true;
+    };
+    let own_dir = own.parent().unwrap_or(own);
+    for other in targets {
+        let Some(root) = other.src_path().path() else {
+            continue;
+        };
+        if root == own {
+            continue;
+        }
+        if file == root {
+            return false;
+        }
+        let dir = root.parent().unwrap_or(root);
+        if !own_dir.starts_with(dir) && file.starts_with(dir) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Every regular file below `dir`.
+fn walk_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => stack.push(entry.path()),
+                Ok(t) if t.is_file() => out.push(entry.path()),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// The common `.git` directory of the repository holding `dir`, through the
+/// `commondir` of a linked worktree.
+fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+    let (git_dir, _) = git_dirs(dir)?;
+    Some(git_dir)
+}
+
+/// The common git directory and the worktree's own git directory.
+fn git_dirs(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    for ancestor in dir.ancestors() {
+        let dot_git = ancestor.join(".git");
+        let Ok(meta) = fs::metadata(&dot_git) else {
+            continue;
+        };
+        if meta.is_dir() {
+            return Some((dot_git.clone(), dot_git));
+        }
+        let text = fs::read_to_string(&dot_git).ok()?;
+        let own = ancestor.join(text.strip_prefix("gitdir:")?.trim());
+        let common = fs::read_to_string(own.join("commondir"))
+            .map(|c| own.join(c.trim()))
+            .unwrap_or_else(|_| own.join("../.."));
+        return Some((paths::normalize_path(&common), own));
+    }
+    None
+}
+
+/// The commit checked out in the worktree holding `dir`, read from its
+/// `HEAD`, loose refs and packed refs.
+fn git_head(dir: &Path) -> Option<String> {
+    let (common, own) = git_dirs(dir)?;
+    let head = fs::read_to_string(own.join("HEAD")).ok()?;
+    let head = head.trim();
+    let Some(reference) = head.strip_prefix("ref:") else {
+        return Some(head.to_owned());
+    };
+    let reference = reference.trim();
+    for git in [&own, &common] {
+        if let Ok(id) = fs::read_to_string(git.join(reference)) {
+            return Some(id.trim().to_owned());
+        }
+    }
+    let packed = fs::read_to_string(common.join("packed-refs")).ok()?;
+    packed.lines().find_map(|line| {
+        let (id, name) = line.split_once(' ')?;
+        (name == reference).then(|| id.to_owned())
+    })
+}

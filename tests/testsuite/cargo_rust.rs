@@ -1,0 +1,234 @@
+//! Tests for sharing build units between the checkouts of a project.
+//!
+//! Every test makes two identical checkouts, `a/foo` and `b/foo`, sharing a
+//! store configured in `.cargo/config.toml` above both.
+
+use std::fs;
+
+use crate::prelude::*;
+use cargo_test_support::{Execs, Project, ProjectBuilder, paths, project_in};
+
+const MANIFEST: &str = r#"
+    [package]
+    name = "foo"
+    version = "0.1.0"
+    edition = "2021"
+
+    [dependencies]
+    bar = { path = "bar" }
+
+    [profile.dist]
+    inherits = "release"
+"#;
+
+const BAR_MANIFEST: &str = r#"
+    [package]
+    name = "bar"
+    version = "0.1.0"
+    edition = "2021"
+"#;
+
+const MAIN: &str = r#"fn main() { println!("{}", bar::greet()); }"#;
+const BAR: &str = r#"pub fn greet() -> &'static str { "hello" }"#;
+
+fn checkout(dir: &str, files: &[(&str, &str)]) -> Project {
+    let mut p: ProjectBuilder = project_in(dir)
+        .file("Cargo.toml", MANIFEST)
+        .file("src/main.rs", MAIN)
+        .file("bar/Cargo.toml", BAR_MANIFEST)
+        .file("bar/src/lib.rs", BAR);
+    for (path, body) in files {
+        p = p.file(path, body);
+    }
+    p.build()
+}
+
+/// Two checkouts of the same project and a store shared by them.
+fn checkouts(files: &[(&str, &str)]) -> (Project, Project) {
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\n",
+    )
+    .unwrap();
+    (checkout("a", files), checkout("b", files))
+}
+
+fn shared(p: &Project, args: &str) -> Execs {
+    let mut e = p.cargo(args);
+    e.env_remove("CARGO_RUST");
+    e
+}
+
+/// The units the last build of `p` restored and stored.
+fn report(p: &Project) -> (u64, u64) {
+    let text = fs::read_to_string(p.root().join("target/cargo-rust/last-build.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    (
+        v["restored"].as_u64().unwrap(),
+        v["published"].as_u64().unwrap(),
+    )
+}
+
+fn run(p: &Project, profile: &str) -> String {
+    let bin = p.root().join("target").join(profile).join("foo");
+    let out = std::process::Command::new(bin).output().unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[cargo_test]
+fn restores_units_built_in_another_checkout() {
+    let (a, b) = checkouts(&[]);
+    shared(&a, "build").run();
+    assert_eq!(report(&a), (0, 2));
+    shared(&b, "build").run();
+    assert_eq!(report(&b), (2, 0));
+    assert_eq!(run(&b, "debug"), "hello\n");
+
+    // 恢复出来的单元在本副本里是新鲜的
+    shared(&b, "build")
+        .with_stderr_does_not_contain("[COMPILING] [..]")
+        .run();
+}
+
+#[cargo_test]
+fn edits_rebuild_and_reverts_restore() {
+    let (a, b) = checkouts(&[]);
+    shared(&a, "build").run();
+    b.change_file(
+        "bar/src/lib.rs",
+        r#"pub fn greet() -> &'static str { "edited" }"#,
+    );
+    shared(&b, "build").run();
+    assert_eq!(report(&b), (0, 2));
+    assert_eq!(run(&b, "debug"), "edited\n");
+
+    b.change_file("bar/src/lib.rs", BAR);
+    shared(&b, "build").run();
+    assert_eq!(report(&b), (2, 0));
+    assert_eq!(run(&b, "debug"), "hello\n");
+
+    // 另一个副本做同样的改动，直接用 b 编好的
+    a.change_file(
+        "bar/src/lib.rs",
+        r#"pub fn greet() -> &'static str { "edited" }"#,
+    );
+    shared(&a, "build").run();
+    assert_eq!(report(&a), (2, 0));
+    assert_eq!(run(&a, "debug"), "edited\n");
+}
+
+#[cargo_test]
+fn warnings_are_replayed() {
+    let (a, b) = checkouts(&[(
+        "bar/src/lib.rs",
+        r#"pub fn greet() -> &'static str { let unused = 1; "hello" }"#,
+    )]);
+    shared(&a, "build")
+        .with_stderr_contains("[WARNING] unused variable: `unused`")
+        .run();
+    shared(&b, "build")
+        .with_stderr_contains("[WARNING] unused variable: `unused`")
+        .run();
+    assert_eq!(report(&b), (2, 0));
+}
+
+#[cargo_test]
+fn checkout_paths_bind_units() {
+    let (a, b) = checkouts(&[(
+        "src/main.rs",
+        r#"fn main() { println!("{} {}", bar::greet(), env!("CARGO_MANIFEST_DIR")); }"#,
+    )]);
+    shared(&a, "build").run();
+    shared(&b, "build").run();
+    // 只有库被恢复：程序里嵌着副本自己的路径
+    assert_eq!(report(&b), (1, 1));
+    let out = run(&b, "debug");
+    assert!(out.ends_with("b/foo\n"), "{out}");
+}
+
+#[cargo_test]
+fn build_paths_bind_units() {
+    // 测试程序运行时用构建目录里的路径：只能在编它的副本里用
+    let (a, b) = checkouts(&[(
+        "tests/t.rs",
+        r#"#[test] fn t() { println!("tmp={}", env!("CARGO_TARGET_TMPDIR")); }"#,
+    )]);
+    shared(&a, "test --no-run").run();
+    shared(&b, "test --no-run").run();
+    // 库、程序和程序的单元测试从 a 恢复，集成测试在 b 自己编
+    assert_eq!(report(&b), (3, 1));
+    shared(&b, "test --test t -- --nocapture")
+        .with_stdout_contains("tmp=[ROOT]/b/foo/target/tmp")
+        .run();
+}
+
+#[cargo_test]
+fn inputs_outside_the_package_are_verified() {
+    let (a, b) = checkouts(&[
+        (
+            "bar/src/lib.rs",
+            r#"pub fn greet() -> &'static str { include_str!("../../shared.txt") }"#,
+        ),
+        ("shared.txt", "one"),
+    ]);
+    shared(&a, "build").run();
+    // 第一次见到 shared.txt：先记下，不入库
+    assert_eq!(report(&a), (0, 1));
+    // 这次编库前就记下了 shared.txt，可以入库；程序用 a 编好的
+    shared(&b, "build").run();
+    assert_eq!(report(&b), (1, 1));
+    assert_eq!(run(&b, "debug"), "one\n");
+
+    a.change_file("shared.txt", "two");
+    shared(&a, "build").run();
+    assert_eq!(run(&a, "debug"), "two\n");
+    a.change_file("shared.txt", "one");
+    shared(&a, "build").run();
+    assert_eq!(report(&a), (2, 0));
+    assert_eq!(run(&a, "debug"), "one\n");
+}
+
+#[cargo_test]
+fn build_script_outputs() {
+    let (a, b) = checkouts(&[
+        (
+            "bar/build.rs",
+            r##"
+            fn main() {
+                let out = std::env::var("OUT_DIR").unwrap();
+                std::fs::write(format!("{out}/greet.rs"), r#"pub fn greet() -> &'static str { "generated" }"#).unwrap();
+            }
+            "##,
+        ),
+        (
+            "bar/src/lib.rs",
+            r#"include!(concat!(env!("OUT_DIR"), "/greet.rs"));"#,
+        ),
+    ]);
+    shared(&a, "build").run();
+    shared(&b, "build").run();
+    // 构建脚本程序、库和主程序；构建脚本在每个副本里照常运行
+    assert_eq!(report(&b), (3, 0));
+    assert_eq!(run(&b, "debug"), "generated\n");
+}
+
+#[cargo_test]
+fn private_profiles_are_not_shared() {
+    let (a, b) = checkouts(&[]);
+    shared(&a, "build --profile dist").run();
+    shared(&b, "build --profile dist").run();
+    assert_eq!(report(&b), (0, 0));
+    assert_eq!(run(&b, "dist"), "hello\n");
+}
+
+#[cargo_test]
+fn opt_out() {
+    let (a, b) = checkouts(&[]);
+    shared(&a, "build").run();
+    let mut e = b.cargo("build");
+    e.env("CARGO_RUST", "0").run();
+    assert!(!b.root().join("target/cargo-rust").exists());
+    assert_eq!(run(&b, "debug"), "hello\n");
+}

@@ -45,6 +45,7 @@ mod locking;
 mod lto;
 mod output_depinfo;
 mod output_sbom;
+mod rust_share;
 pub mod rustdoc;
 pub mod standard_lib;
 pub mod timings;
@@ -339,6 +340,16 @@ fn rustc(
         };
     let rustc_dep_info_loc = root.join(dep_info_name);
     let dep_info_loc = fingerprint::dep_info_loc(build_runner, unit);
+    // cargo-rust: lets the checkouts of a project share the unit, see `rust_share`.
+    let force = exec.force_rebuild(unit);
+    let share = rust_share::UnitShare::plan(
+        build_runner,
+        unit,
+        force,
+        &outputs,
+        &root,
+        &rustc_dep_info_loc,
+    )?;
 
     let mut output_options = OutputOptions::for_dirty(build_runner, unit);
     let package_id = unit.pkg.package_id();
@@ -455,7 +466,10 @@ fn rustc(
             }
         }
 
-        state.running(&rustc);
+        let shared = share.and_then(|s| s.start(&mut rustc));
+        if shared.as_ref().is_none_or(|s| !s.restored()) {
+            state.running(&rustc);
+        }
         let timestamp = paths::set_invocation_time(&fingerprint_dir)?;
         if let Some(sbom) = sbom {
             for file in sbom_files {
@@ -472,7 +486,7 @@ fn rustc(
             }
         }
 
-        let result = exec
+        let result = rust_share::runner(shared.as_ref(), &*exec)
             .exec(
                 &rustc,
                 package_id,
@@ -568,6 +582,9 @@ fn rustc(
             for output in outputs.iter() {
                 paths::set_file_time_no_err(&output.path, timestamp);
             }
+        }
+        if let Some(shared) = shared {
+            shared.finish(&cwd);
         }
 
         Ok(())

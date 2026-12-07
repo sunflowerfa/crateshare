@@ -59,6 +59,7 @@ mod cargo_report_rebuilds;
 mod cargo_report_sessions;
 mod cargo_report_timings;
 mod cargo_run;
+mod cargo_rust;
 mod cargo_rustc;
 mod cargo_rustdoc;
 mod cargo_search;
