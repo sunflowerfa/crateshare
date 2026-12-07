@@ -154,7 +154,7 @@ fn install(layout: &Layout, from: Option<PathBuf>) -> Result<()> {
     if cargo.exists() && !is_launcher(layout, &cargo) && !same_content(&cargo, &launcher) {
         // ~/.cargo/bin/cargo 是 rustup 本体的硬链接：只能改名挪走，原地写会把 rustup 一起改掉
         mkdir(proxy.parent().unwrap())?;
-        fs::rename(&cargo, &proxy).map_err(|e| format!("cannot move the rustup proxy: {e}"))?;
+        keep_proxy(&cargo, &proxy)?;
         println!("kept the rustup proxy as {}", proxy.display());
     } else if !proxy.exists() {
         return Err(format!(
@@ -188,6 +188,36 @@ fn install(layout: &Layout, from: Option<PathBuf>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Moves the rustup proxy `cargo` to `proxy`. A symbolic link (as some
+/// rustup installs make, relative to `bin/`) is made again pointing to the
+/// same file by its absolute path, since moving it would break it.
+fn keep_proxy(cargo: &Path, proxy: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(cargo).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(cargo).map_err(|e| e.to_string())?;
+        let target = match cargo.parent() {
+            Some(dir) if target.is_relative() => dir.join(target),
+            _ => target,
+        };
+        let _ = fs::remove_file(proxy);
+        symlink(&target, proxy)
+            .and_then(|()| fs::remove_file(cargo))
+            .map_err(|e| format!("cannot move the rustup proxy: {e}"))
+    } else {
+        fs::rename(cargo, proxy).map_err(|e| format!("cannot move the rustup proxy: {e}"))
+    }
+}
+
+#[cfg(unix)]
+fn symlink(target: &Path, link: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn symlink(target: &Path, link: &Path) -> io::Result<()> {
+    std::os::windows::fs::symlink_file(target, link)
 }
 
 fn uninstall(layout: &Layout) -> Result<()> {
