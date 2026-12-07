@@ -46,7 +46,8 @@ const TOOL_ENV: &[&str] = &[
     "IPHONEOS_DEPLOYMENT_TARGET",
 ];
 
-/// The state of an input that is a directory: the names of the files in it.
+/// The state of an input that is a directory: the names and contents of
+/// the files below it.
 const DIR_PREFIX: &str = "dir:";
 /// The state of an input that does not exist.
 const ABSENT: &str = "absent";
@@ -287,19 +288,20 @@ impl ScriptShare {
         true
     }
 
-    /// The state of an input path: the content hash of a file, the names of
-    /// the files below a directory, or that it does not exist.
+    /// The state of an input path: the content hash of a file, the names and
+    /// contents of the files below a directory, or that it does not exist.
     fn state(&self, path: &Path) -> Option<String> {
         if path.is_dir() {
-            let mut names = walk_files(path)
+            let mut files = walk_files(path)
                 .iter()
-                .map(|f| Some(f.strip_prefix(path).ok()?.to_str()?.replace('\\', "/")))
+                .map(|f| {
+                    let name = f.strip_prefix(path).ok()?.to_str()?.replace('\\', "/");
+                    Some(format!("{name}\t{}", self.session.hash(f)?.0.to_hex()))
+                })
                 .collect::<Option<Vec<_>>>()?;
-            names.sort();
-            return Some(format!(
-                "{DIR_PREFIX}{}",
-                hash_bytes(names.join("\n").as_bytes()).to_hex()
-            ));
+            files.sort();
+            let listing = hash_bytes(files.join("\n").as_bytes());
+            return Some(format!("{DIR_PREFIX}{}", listing.to_hex()));
         }
         if !path.exists() {
             return Some(ABSENT.to_owned());

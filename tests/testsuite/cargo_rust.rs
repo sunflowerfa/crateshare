@@ -445,6 +445,44 @@ fn build_script_runs_are_shared() {
 }
 
 #[cargo_test]
+fn build_script_runs_verify_declared_directories() {
+    let (a, b) = script_checkouts(
+        r##"
+        fn main() {
+            println!("cargo::rerun-if-changed=data");
+            let text = std::fs::read_to_string("data/greeting.txt").unwrap();
+            let out = std::env::var("OUT_DIR").unwrap();
+            std::fs::write(
+                format!("{out}/greet.rs"),
+                format!("pub fn greet() -> &'static str {{ {:?} }}", text.trim()),
+            )
+            .unwrap();
+        }
+        "##,
+    );
+    for p in [&a, &b] {
+        fs::create_dir_all(p.root().join("bar/data")).unwrap();
+        fs::write(p.root().join("bar/data/greeting.txt"), "generated").unwrap();
+    }
+    // 第一次运行时目录还没记录过，不入库；碰一下文件让它再跑一次，这次入库
+    shared(&a, "build").run();
+    a.change_file("bar/data/greeting.txt", "generated");
+    shared(&a, "build -v")
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+    shared(&b, "build -v")
+        .with_stderr_does_not_contain("[RUNNING] `[..]/build_script_build`")
+        .run();
+    assert_eq!(run(&b, "debug"), "generated\n");
+    // 目录里的文件改了内容、名字没变：也要重跑
+    b.change_file("bar/data/greeting.txt", "edited");
+    shared(&b, "build -v")
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+    assert_eq!(run(&b, "debug"), "edited\n");
+}
+
+#[cargo_test]
 fn build_script_runs_need_review() {
     // 没列进 `build-scripts` 的包，构建脚本在每个副本里照常运行
     let (a, b) = checkouts(&[
