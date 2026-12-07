@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -55,35 +55,64 @@ pub fn load_units(path: &Path) -> Units {
         .unwrap_or_default()
 }
 
-/// Changes the records at `path` with `change`, holding a lock: builds of
-/// other profiles or targets in the same build directory run alongside and
-/// change them too. The records are written atomically. Records that cannot
-/// be read, or a lock that cannot be taken, are an error: writing anyway
-/// could lose the records of units restored from a store.
-pub fn update_units<T>(path: &Path, change: impl FnOnce(&mut Units) -> T) -> io::Result<T> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+/// The lock of the records at a path, held while they are read and
+/// written: builds of other profiles or targets in the same build directory
+/// run alongside and change them too. Released when dropped.
+pub struct UnitsLock {
+    _file: fs::File,
+    path: PathBuf,
+}
+
+impl UnitsLock {
+    /// Waits for the lock. One that cannot be taken is an error: writing
+    /// anyway could lose the records of units restored from a store.
+    pub fn acquire(path: &Path) -> io::Result<UnitsLock> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("lock"))?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a lock that cannot be taken is reported, not worked around"
+        )]
+        file.lock()?;
+        Ok(UnitsLock {
+            _file: file,
+            path: path.to_path_buf(),
+        })
     }
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("lock"))?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a lock that cannot be taken is reported, not worked around"
-    )]
-    lock.lock()?;
-    let mut units: Units = match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|e| io::Error::other(format!("cannot read `{}`: {e}", path.display())))?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Units::new(),
-        Err(e) => return Err(e),
-    };
+
+    /// The records; those that cannot be read are an error.
+    pub fn load(&self) -> io::Result<Units> {
+        match fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                io::Error::other(format!("cannot read `{}`: {e}", self.path.display()))
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Units::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Writes the records atomically.
+    pub fn save(&self, units: &Units) -> io::Result<()> {
+        let tmp = self
+            .path
+            .with_extension(format!("json.{}", std::process::id()));
+        fs::write(&tmp, serde_json::to_vec(units)?)?;
+        fs::rename(&tmp, &self.path)
+    }
+}
+
+/// Changes the records at `path` with `change`, holding their lock.
+pub fn update_units<T>(path: &Path, change: impl FnOnce(&mut Units) -> T) -> io::Result<T> {
+    let lock = UnitsLock::acquire(path)?;
+    let mut units = lock.load()?;
     let result = change(&mut units);
-    let tmp = path.with_extension(format!("json.{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_vec(&units)?)?;
-    fs::rename(&tmp, path)?;
+    lock.save(&units)?;
     Ok(result)
 }
 

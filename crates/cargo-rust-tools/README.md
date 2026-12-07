@@ -39,7 +39,7 @@ clones, name a store in a `.cargo/config.toml` above them:
 [cargo-rust]
 store = "build-store"     # relative to the directory holding .cargo/
 private-profiles = ["dist"]
-build-scripts = ["ring", "zstd-sys"]
+build-scripts = ["ring@0.17.14", "zstd-sys"]
 max-size = "40GB"
 ```
 
@@ -53,7 +53,7 @@ warning.
 | `CARGO_RUST=stock` | run the toolchain's own Cargo |
 | `cargo-rust.enabled = false` | turn sharing off in a configuration; units restored from the store are rebuilt (see Limits) |
 | `cargo-rust.private-profiles` | profiles never shared, `["dist"]` by default: builds that ship do not depend on the store |
-| `cargo-rust.build-scripts` | packages whose build script runs are shared, see below; none by default |
+| `cargo-rust.build-scripts` | packages whose build script runs are shared, by name or `name@version`, see below; none by default |
 | `cargo rust status` | whether cargo-rust is installed, and the store used here |
 | `cargo rust sources <program>` | the units linked into a program, and the checkout and commit each was built in |
 | `cargo-rust.max-size` | the size `cargo rust gc` keeps the store under, when the checkouts in use allow it |
@@ -61,16 +61,29 @@ warning.
 | `cargo rust clear --yes` | empty the store used here; the units checkouts restored from it are rebuilt by their next build of the same profile and target (see Limits) |
 
 A build script runs in every checkout unless its package is listed in
-`build-scripts`. A listed package's run is stored and restored like a
-compiled unit: it is keyed by the script, the package, the environment
-Cargo gives the script and the variables a C toolchain is found by
-(`PATH`, `CC`, `CFLAGS`, `SDKROOT`, ...), and restored when the files and
-variables the script declared (`rerun-if-changed`, `rerun-if-env-changed`),
-or else all the files of the package, are unchanged. List a package only
-after reading its script: what it reads without declaring it (other files,
-the network, other variables, programs on the system) is not verified. A
-run whose `OUT_DIR` names the checkout or the build directory is not
-stored.
+`build-scripts`, by name or, to stop sharing when it is upgraded, with the
+version read. A listed package's run is stored and restored like a
+compiled unit. It is keyed by the script, the package, the environment
+Cargo gives the script, the inherited variables a C toolchain is found and
+configured by (`PATH`, `CC`, `AR`, `ARFLAGS`, `CFLAGS`, `SDKROOT`, ... with
+their `HOST_`, `TARGET_` and per-target forms), and what the C and C++
+compilers report with `--version` (and on macOS, the SDK's version and
+build). It is restored when the files and variables the script declared
+(`rerun-if-changed`, `rerun-if-env-changed`, as Cargo parsed them) are
+unchanged, or, when it declared none, the files of the package and their
+list; a declared directory is compared by the names and contents of its
+files and its empty directories. Restoring replaces `OUT_DIR` with the
+stored files. List a package only after reading its script: what it reads
+without declaring it (other files, the network, other variables, programs
+on the system) is not verified.
+
+A run is not stored when its `OUT_DIR` holds links, empty directories or
+executables, when a regular file in `OUT_DIR` holds the bytes of the
+checkout's or build directory's path (as given, resolved, and on Windows
+with either separator), or when a variable it gives rustc names an
+existing path outside `OUT_DIR`, the registry and git sources, and the
+checkout's own files. A path held in another form (relative, in pieces,
+encoded) is not found.
 
 Every build registers its build directory in the store, with the entries
 its units came from or were stored as. `cargo rust gc` keeps the entries of
@@ -79,7 +92,8 @@ or are on a volume that is not mounted. It removes the entries only build
 directories that are gone used, and, above the size limit, the least
 recently used of the others; the entries in use are never removed, with a
 warning when they alone are above the limit. Entries a build is storing are
-skipped. Builds run it in the background once a day when `cargo-rust` is
+skipped. Stores of older formats, which newer versions never read, are
+removed. Builds run it in the background once a day when `cargo-rust` is
 installed.
 
 `cargo clean` removes the checkout's build directory only; the store is
@@ -113,6 +127,9 @@ not stored.
   as with Cargo, which does not rebuild when they change either.
 - Build scripts of packages not listed in `build-scripts` run in every
   checkout.
+- With `-Zfine-grain-locking`, nothing is shared and units restored before
+  are not removed when their store is emptied: Cargo's own fingerprints
+  decide about them.
 - Units restored from a store that was emptied or turned off are rebuilt
   by removing their outputs before the build; outputs that cannot be
   removed are used as they are, with a warning, and removing them is

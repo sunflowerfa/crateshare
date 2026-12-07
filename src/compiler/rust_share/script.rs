@@ -2,14 +2,18 @@
 //! named in `cargo-rust.build-scripts`.
 //!
 //! A build script may read anything, so its runs are only shared for
-//! packages whose scripts were reviewed. A run is keyed by the script's
-//! content, the package, the environment Cargo gives the script, and the
-//! variables its C toolchain is found by. What the run read is only known
-//! after it: the files and variables it declared with `rerun-if-changed`
-//! and `rerun-if-env-changed`, or else every file of the package, as Cargo
-//! checks itself. A stored run is restored when those still match, by
-//! cloning its `OUT_DIR` and replaying what the script printed; units built
-//! from the restored `OUT_DIR` are then restored too.
+//! packages whose scripts were reviewed, named alone or with the version
+//! reviewed (`name@1.2.3`). A run is keyed by the script's content, the
+//! package, the environment Cargo gives the script, the inherited variables
+//! its C toolchain is found and configured by, and what the C compilers say
+//! they are. What the run read is only known after it: the files and
+//! variables it declared with `rerun-if-changed` and `rerun-if-env-changed`,
+//! as Cargo parsed them, or else the files of the package and their list, as
+//! Cargo checks itself. A stored run is restored when those still match, by
+//! replacing `OUT_DIR` with its files and replaying what the script printed;
+//! units built from the restored `OUT_DIR` are then restored too. Runs whose
+//! `OUT_DIR` holds links, empty directories or executables, or whose output
+//! names this checkout or a path outside `OUT_DIR`, are not stored.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -27,28 +31,137 @@ use filetime::FileTime;
 use tracing::debug;
 
 use super::{Session, VOLATILE_ENV, walk_files};
+use crate::compiler::BuildOutput;
 use crate::compiler::{BuildRunner, Unit};
 use crate::util::CargoResult;
 
 /// Variables a C toolchain is found and configured by, which build scripts
-/// do not always declare; their values go into every key.
+/// do not always declare (the `cc` crate does not when told not to). Also
+/// read with a `HOST_` or `TARGET_` prefix, or a target after `_` or `-`;
+/// with `PATH` and `*_DEPLOYMENT_TARGET`, their inherited values go into
+/// every key.
 const TOOL_ENV: &[&str] = &[
-    "PATH",
     "CC",
     "CXX",
     "AR",
+    "ARFLAGS",
     "CFLAGS",
     "CXXFLAGS",
     "CPPFLAGS",
     "LDFLAGS",
+    "RANLIB",
+    "RANLIBFLAGS",
+    "NM",
+    "CRATE_CC_NO_DEFAULTS",
     "SDKROOT",
-    "MACOSX_DEPLOYMENT_TARGET",
-    "IPHONEOS_DEPLOYMENT_TARGET",
+    "DEVELOPER_DIR",
+    "PKG_CONFIG",
+    "CMAKE",
+    "CLANG_PATH",
+    "LIBCLANG_PATH",
+    "BINDGEN_EXTRA_CLANG_ARGS",
 ];
 
+/// Whether `name` is one of [`TOOL_ENV`].
+fn is_tool_env(name: &str) -> bool {
+    if name == "PATH" || name.ends_with("_DEPLOYMENT_TARGET") {
+        return true;
+    }
+    let base = name
+        .strip_prefix("HOST_")
+        .or_else(|| name.strip_prefix("TARGET_"))
+        .unwrap_or(name);
+    TOOL_ENV.iter().any(|t| {
+        base.strip_prefix(t)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['_', '-']))
+    })
+}
+
+/// The inherited variables of [`TOOL_ENV`], sorted.
+pub(super) fn tool_env<'a>(env: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<(String, String)> {
+    let mut out: Vec<_> = env
+        .filter(|(name, _)| is_tool_env(name))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// What the C and C++ compilers the `cc` crate picks for the target of
+/// `cmd` say they are, and for macOS the SDK's build: compilers and SDKs
+/// updated in place keep their paths.
+fn toolchain(session: &Session, cmd: &ProcessBuilder) -> String {
+    let get = |name: &str| cmd.get_env(name).and_then(|v| v.into_string().ok());
+    let target = get("TARGET").unwrap_or_default();
+    let host = get("HOST").unwrap_or_default();
+    if let Some(known) = session.toolchains.lock().unwrap().get(&target) {
+        return known.clone();
+    }
+    let mut out = String::new();
+    for (var, default, gnu) in [("CC", "cc", "gcc"), ("CXX", "c++", "g++")] {
+        let under = target.replace('-', "_");
+        let kind = if target == host { "HOST" } else { "TARGET" };
+        let set = [
+            format!("{var}_{target}"),
+            format!("{var}_{under}"),
+            format!("{kind}_{var}"),
+            var.to_owned(),
+        ]
+        .iter()
+        .find_map(|n| get(n));
+        let program = match set {
+            Some(v) => v,
+            None if target == host => default.to_owned(),
+            None if target.ends_with("-windows-gnu") => {
+                let arch = target.split('-').next().unwrap_or_default();
+                format!("{arch}-w64-mingw32-{gnu}")
+            }
+            None => {
+                out.push_str(&format!("{var}: default\n"));
+                continue;
+            }
+        };
+        let mut words = program.split_whitespace();
+        let version = words.next().and_then(|p| {
+            std::process::Command::new(p)
+                .args(words)
+                .arg("--version")
+                .output()
+                .ok()
+        });
+        out.push_str(&format!("{var}: {program}\n"));
+        match version {
+            Some(o) => {
+                out.push_str(&String::from_utf8_lossy(&o.stdout));
+                out.push_str(&String::from_utf8_lossy(&o.stderr));
+            }
+            None => out.push_str("unavailable\n"),
+        }
+    }
+    if target.ends_with("-apple-darwin") {
+        for what in ["--show-sdk-version", "--show-sdk-build-version"] {
+            let o = std::process::Command::new("xcrun")
+                .args(["--sdk", "macosx", what])
+                .output();
+            match o {
+                Ok(o) => out.push_str(&String::from_utf8_lossy(&o.stdout)),
+                Err(_) => out.push_str("unavailable\n"),
+            }
+        }
+    }
+    session
+        .toolchains
+        .lock()
+        .unwrap()
+        .insert(target, out.clone());
+    out
+}
+
 /// The state of an input that is a directory: the names and contents of
-/// the files below it.
+/// the files below it, and its empty directories.
 const DIR_PREFIX: &str = "dir:";
+/// The state of the files of a package Cargo checks whole: their names.
+const PACKAGE_PREFIX: &str = "package:";
 /// The state of an input that does not exist.
 const ABSENT: &str = "absent";
 
@@ -89,7 +202,11 @@ impl ScriptShare {
             return Ok(None);
         };
         let name = unit.pkg.name();
-        if !session.build_scripts.iter().any(|n| *n == name.as_str())
+        let versioned = format!("{name}@{}", unit.pkg.version());
+        if !session
+            .build_scripts
+            .iter()
+            .any(|n| *n == name.as_str() || *n == versioned)
             || session
                 .private_profiles
                 .iter()
@@ -206,16 +323,15 @@ impl ScriptShare {
                 None => h.str("\u{0}unset"),
             };
         }
-        for name in TOOL_ENV {
-            if cmd.get_envs().contains_key(*name) {
+        h.str("\u{0}inherited");
+        for (name, value) in &session.tool_env {
+            if cmd.get_envs().contains_key(name) {
                 continue;
             }
             h.str(name);
-            match cmd.get_env(name) {
-                Some(v) => h.str(&norm(&v)?),
-                None => h.str("\u{0}unset"),
-            };
+            h.str(&roots.normalize(value));
         }
+        h.str(&toolchain(session, cmd));
         Some(h.finish())
     }
 
@@ -262,6 +378,9 @@ impl ScriptShare {
             let path = session.roots.denormalize_path(&input.path);
             let same = match &input.hash {
                 None => path.exists(),
+                Some(state) if state.starts_with(PACKAGE_PREFIX) => {
+                    self.package_state().as_ref() == Some(state)
+                }
                 Some(state) => self.state(&path).as_ref() == Some(state),
             };
             if !same {
@@ -290,17 +409,35 @@ impl ScriptShare {
 
     /// The state of an input path: the content hash of a file, the names and
     /// contents of the files below a directory, or that it does not exist.
+    /// Links and other special files below a directory are not supported:
+    /// `None`.
     fn state(&self, path: &Path) -> Option<String> {
         if path.is_dir() {
-            let mut files = walk_files(path)
-                .iter()
-                .map(|f| {
-                    let name = f.strip_prefix(path).ok()?.to_str()?.replace('\\', "/");
-                    Some(format!("{name}\t{}", self.session.hash(f)?.0.to_hex()))
-                })
-                .collect::<Option<Vec<_>>>()?;
-            files.sort();
-            let listing = hash_bytes(files.join("\n").as_bytes());
+            let mut lines = Vec::new();
+            let mut stack = vec![path.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let name = |p: &Path| Some(p.strip_prefix(path).ok()?.to_str()?.replace('\\', "/"));
+                let mut empty = true;
+                for entry in fs::read_dir(&dir).ok()? {
+                    let entry = entry.ok()?;
+                    empty = false;
+                    let kind = entry.file_type().ok()?;
+                    let p = entry.path();
+                    if kind.is_dir() {
+                        stack.push(p);
+                    } else if kind.is_file() {
+                        let hash = self.session.hash(&p)?.0.to_hex();
+                        lines.push(format!("{}\t{hash}", name(&p)?));
+                    } else {
+                        return None;
+                    }
+                }
+                if empty && dir != path {
+                    lines.push(format!("{}/", name(&dir)?));
+                }
+            }
+            lines.sort();
+            let listing = hash_bytes(lines.join("\n").as_bytes());
             return Some(format!("{DIR_PREFIX}{}", listing.to_hex()));
         }
         if !path.exists() {
@@ -309,11 +446,37 @@ impl ScriptShare {
         Some(self.session.hash(path)?.0.to_hex())
     }
 
-    /// Clones the files of `entry` into `OUT_DIR`, checking each against
-    /// the content hash the entry lists.
+    /// The names of the files of a path package, relative to its root.
+    fn package_state(&self) -> Option<String> {
+        let mut names = self
+            .package_files
+            .as_ref()?
+            .iter()
+            .map(|f| {
+                Some(
+                    f.strip_prefix(&self.pkg_root)
+                        .ok()?
+                        .to_str()?
+                        .replace('\\', "/"),
+                )
+            })
+            .collect::<Option<Vec<_>>>()?;
+        names.sort();
+        let listing = hash_bytes(names.join("\n").as_bytes());
+        Some(format!("{PACKAGE_PREFIX}{}", listing.to_hex()))
+    }
+
+    /// Replaces `OUT_DIR` with clones of the files of `entry`, checking each
+    /// against the content hash the entry lists.
     fn restore_entry(&self, entry: &Entry) -> io::Result<Output> {
         let session = &self.session;
         let m = &entry.manifest;
+        // 先清空：本副本以前跑出来的旧文件不能留着，恢复结果要和入库时的 OUT_DIR 一样
+        match fs::remove_dir_all(&self.out_dir) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        fs::create_dir_all(&self.out_dir)?;
         for (name, hex) in &m.files {
             let dst = self.out_dir.join(name);
             entry.restore_file(name, &dst)?;
@@ -380,12 +543,12 @@ impl ScriptStarted {
 
     /// Stores the run after the script succeeded. Never fails the build: a
     /// run that cannot be stored only runs again elsewhere.
-    pub fn finish(self, cmd: &ProcessBuilder, output: &Output) {
+    pub fn finish(self, cmd: &ProcessBuilder, output: &Output, parsed: &BuildOutput) {
         if self.restored.is_some() {
             return;
         }
         let session = Arc::clone(&self.share.session);
-        let reason = match self.publish(cmd, output) {
+        let reason = match self.publish(cmd, output, parsed) {
             Ok(Ok(new)) => {
                 if new {
                     session.count(|r| r.published += 1);
@@ -412,6 +575,7 @@ impl ScriptStarted {
         &self,
         cmd: &ProcessBuilder,
         output: &Output,
+        parsed: &BuildOutput,
     ) -> CargoResult<Result<bool, &'static str>> {
         let share = &self.share;
         let session = &share.session;
@@ -423,36 +587,28 @@ impl ScriptStarted {
             return Ok(Err("non-UTF-8 output"));
         };
 
-        // 声明了读哪些文件、哪些变量，就只核这些；什么都没声明时和 Cargo 一样看整个包
-        let mut paths = Vec::new();
-        let mut vars = Vec::new();
-        let mut declared = false;
-        for line in stdout.lines() {
-            let Some(directive) = line
-                .strip_prefix("cargo::")
-                .or_else(|| line.strip_prefix("cargo:"))
-            else {
-                continue;
+        // 声明了读哪些文件、哪些变量，就只核这些；什么都没声明时和 Cargo 一样看整个包，
+        // 连同包里有哪些文件。声明用 Cargo 自己解析的，两边认的输入才一致
+        let mut paths: Vec<PathBuf> = parsed
+            .rerun_if_changed
+            .iter()
+            .map(|p| cargo_util::paths::normalize_path(&share.pkg_root.join(p)))
+            .collect();
+        let vars = parsed.rerun_if_env_changed.clone();
+        let mut inputs = Vec::new();
+        if paths.is_empty() && vars.is_empty() {
+            let (Some(files), Some(state)) = (&share.package_files, share.package_state()) else {
+                return Ok(Err("an input cannot be read"));
             };
-            match directive.split_once('=') {
-                Some(("rerun-if-changed", p)) => {
-                    declared = true;
-                    paths.push(cargo_util::paths::normalize_path(&share.pkg_root.join(p)));
-                }
-                Some(("rerun-if-env-changed", v)) => {
-                    declared = true;
-                    vars.push(v.to_owned());
-                }
-                _ => {}
-            }
-        }
-        if !declared {
-            paths.extend(share.package_files.iter().flatten().cloned());
+            paths.extend(files.iter().cloned());
+            inputs.push(Input {
+                path: roots.normalize(&share.pkg_root.to_string_lossy()),
+                hash: Some(state),
+            });
         }
         paths.sort();
         paths.dedup();
 
-        let mut inputs = Vec::new();
         let mut seen = Vec::new();
         let mut first_seen = false;
         let mut changed = false;
@@ -469,6 +625,10 @@ impl ScriptStarted {
                 continue;
             }
             seen.push(normalized.clone());
+            // 没见过的路径（包括现在不存在的）都要等下次带着运行前快照再入库
+            if !self.snapshot.covers(path) {
+                first_seen = true;
+            }
             let files = if path.is_dir() {
                 walk_files(path)
             } else if path.exists() {
@@ -482,9 +642,6 @@ impl ScriptStarted {
                 } else if session.hash(file).map(|(_, stat)| stat) != self.snapshot.stat(file) {
                     changed = true;
                 }
-            }
-            if path.is_dir() && !self.snapshot.covers(path) {
-                first_seen = true;
             }
             let Some(state) = share.state(path) else {
                 return Ok(Err("an input cannot be read"));
@@ -515,9 +672,24 @@ impl ScriptStarted {
         env.sort();
         env.dedup();
 
+        // 交给 rustc 的变量指向的文件不在条目里：只有 OUT_DIR、不可变来源，
+        // 以及回放时会换成对方路径的本副本源码（构建目录除外）可以
+        for (_, value) in &parsed.env {
+            let path = Path::new(value);
+            let elsewhere = path.is_absolute()
+                && path.exists()
+                && !path.starts_with(&share.out_dir)
+                && !session.is_immutable(path)
+                && (path.starts_with(roots.build()) || !path.starts_with(roots.checkout()));
+            if elsewhere {
+                return Ok(Err("an output names a path outside OUT_DIR"));
+            }
+        }
+        if let Some(reason) = unsupported_outputs(&share.out_dir) {
+            return Ok(Err(reason));
+        }
         // OUT_DIR 里的文件写着本副本或构建目录的绝对路径时，别的副本用不了
-        let checkout = roots.checkout().to_string_lossy().into_owned();
-        let build = roots.build().to_string_lossy().into_owned();
+        let names = roots_spelled(roots.checkout(), roots.build());
         let staging = session.store.stage()?;
         let mut files = Vec::new();
         for file in walk_files(&share.out_dir) {
@@ -531,7 +703,7 @@ impl ScriptStarted {
                 return Ok(Err("non-UTF-8 path"));
             };
             let bytes = fs::read(&file)?;
-            if contains(&bytes, checkout.as_bytes()) || contains(&bytes, build.as_bytes()) {
+            if names.iter().any(|n| contains(&bytes, n.as_bytes())) {
                 staging.discard();
                 return Ok(Err("an output names the checkout"));
             }
@@ -575,6 +747,68 @@ impl ScriptStarted {
         session.record(&share.unit_dir, record);
         Ok(Ok(new))
     }
+}
+
+/// Why the files of `out_dir` cannot be stored as they are: links, other
+/// special files, empty directories, or executables, which an entry does not
+/// hold.
+fn unsupported_outputs(out_dir: &Path) -> Option<&'static str> {
+    let mut stack = vec![out_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(list) = fs::read_dir(&dir) else {
+            return Some("an output cannot be read");
+        };
+        let mut empty = true;
+        for entry in list {
+            let Ok(entry) = entry else {
+                return Some("an output cannot be read");
+            };
+            empty = false;
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => stack.push(entry.path()),
+                Ok(t) if t.is_file() => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if entry
+                            .metadata()
+                            .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+                        {
+                            return Some("an output is executable");
+                        }
+                    }
+                }
+                _ => return Some("an output is a link or special file"),
+            }
+        }
+        if empty && dir != out_dir {
+            return Some("an output is an empty directory");
+        }
+    }
+    None
+}
+
+/// The spellings of the checkout and build roots an output may hold: as
+/// given and resolved, and on Windows with either separator.
+fn roots_spelled(checkout: &Path, build: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for root in [checkout, build] {
+        let resolved = fs::canonicalize(root).ok();
+        for p in std::iter::once(root).chain(resolved.as_deref()) {
+            let s = p.to_string_lossy().into_owned();
+            if cfg!(windows) {
+                let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned();
+                out.push(s.replace('\\', "/"));
+                out.push(s.replace('\\', "\\\\"));
+                out.push(s);
+            } else {
+                out.push(s);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Whether `needle` occurs in `haystack`.

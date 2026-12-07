@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use cargo_rust_store::{
     CheckoutUse, ContentIndex, Entry, Input, Key, KeyHasher, Kind, Manifest, Origin, Provenance,
-    Roots, Snapshot, Stat, Store, UnitLock, UnitRecord, Units, hash_bytes, read_file, update_units,
+    Roots, Snapshot, Stat, Store, UnitLock, UnitRecord, Units, UnitsLock, hash_bytes, read_file,
 };
 use cargo_util::{ProcessBuilder, paths};
 use filetime::FileTime;
@@ -88,6 +88,11 @@ pub struct Session {
     immutable: Vec<PathBuf>,
     private_profiles: Vec<String>,
     build_scripts: Vec<String>,
+    /// The inherited variables build script runs are keyed by, see
+    /// [`script::tool_env`].
+    tool_env: Vec<(String, String)>,
+    /// What the C compilers of each target say they are, see `script`.
+    toolchains: Mutex<BTreeMap<String, String>>,
     index: Mutex<ContentIndex>,
     index_path: PathBuf,
     report_path: PathBuf,
@@ -224,6 +229,8 @@ impl Session {
             ],
             private_profiles,
             build_scripts: config.build_scripts.unwrap_or_default(),
+            tool_env: script::tool_env(gctx.env()),
+            toolchains: Mutex::new(BTreeMap::new()),
             index: Mutex::new(ContentIndex::load(&private_dir.join("index.json"))),
             index_path: private_dir.join("index.json"),
             report_path: private_dir.join("last-build.json"),
@@ -293,7 +300,8 @@ impl Session {
     /// Records where the unit in `out_dir` came from. A unit about to be
     /// restored is first written to this build's log, so it is found when
     /// its store is gone even if the build is interrupted; `false` if that
-    /// fails, and the unit must not be restored.
+    /// fails, and the unit must not be restored. The log is written holding
+    /// the lock of the records, which is held while logs are merged.
     fn record(&self, out_dir: &Path, record: UnitRecord) -> bool {
         let Some(rel) = out_dir
             .strip_prefix(self.roots.build())
@@ -308,6 +316,7 @@ impl Session {
                 .map_err(io::Error::other)
                 .and_then(|mut line| {
                     line.push(b'\n');
+                    let _lock = UnitsLock::acquire(&self.units_path)?;
                     let mut log = fs::OpenOptions::new()
                         .create(true)
                         .append(true)
@@ -373,17 +382,20 @@ impl Drop for Session {
         // 只写这次构建的记录，在锁里并进别的档位、目标同时写的
         let mine = std::mem::take(self.units.get_mut().unwrap());
         let build = self.roots.build().to_path_buf();
-        let saved = update_units(&self.units_path, |units| {
+        let saved = UnitsLock::acquire(&self.units_path).and_then(|lock| {
+            let mut units = lock.load()?;
             units.extend(mine);
             units.retain(|rel, _| build.join(rel).is_dir());
-            units
+            lock.save(&units)?;
+            // 记录落盘之后、放锁之前删日志：别的构建合并日志时也拿着这把锁
+            let _ = fs::remove_file(&self.log_path);
+            Ok(units
                 .values()
                 .filter_map(|r| r.entry.as_deref().map(PathBuf::from))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>())
         });
         match saved {
             Ok(entries) => {
-                let _ = fs::remove_file(&self.log_path);
                 // 登记这个构建目录在用哪些条目，清理共享库时保留
                 let used = CheckoutUse {
                     build_dir: build.to_string_lossy().into_owned(),
@@ -1300,22 +1312,17 @@ pub fn metadata_root(bcx: &BuildContext<'_, '_>) -> PathBuf {
 
 static METADATA_ROOT: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
 
-/// Adds the units of a restore log, see [`Session::record`], to `units` and
-/// removes the log. The log is renamed first, so a build still writing it
-/// starts a new one instead of losing what it writes meanwhile.
+/// Adds the units of a restore log, see [`Session::record`], to `units`.
+/// Called holding the lock of the records, which writing a log takes too;
+/// the log is removed once the records are saved.
 fn merge_log(log: &Path, units: &mut Units) {
-    let taken = log.with_extension(format!("merging-{}", std::process::id()));
-    if fs::rename(log, &taken).is_err() {
-        return;
-    }
-    if let Ok(text) = fs::read_to_string(&taken) {
+    if let Ok(text) = fs::read_to_string(log) {
         for line in text.lines() {
             if let Ok((rel, record)) = serde_json::from_str::<(String, UnitRecord)>(line) {
                 units.insert(rel, record);
             }
         }
     }
-    let _ = fs::remove_file(&taken);
 }
 
 /// Removes the outputs of the units of this build directory restored from a
@@ -1367,9 +1374,10 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
         })
     };
     let current = store_dir.and_then(Store::id_of);
-    let kept = update_units(&path, |units| {
+    let kept = UnitsLock::acquire(&path).and_then(|lock| {
+        let mut units = lock.load()?;
         for log in &logs {
-            merge_log(log, units);
+            merge_log(log, &mut units);
         }
         let mut kept = Vec::new();
         units.retain(|rel, record| {
@@ -1398,7 +1406,11 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
             }
             !removed
         });
-        kept
+        lock.save(&units)?;
+        for log in &logs {
+            let _ = fs::remove_file(log);
+        }
+        Ok(kept)
     });
     let msg = match kept {
         Ok(kept) if kept.is_empty() => return,

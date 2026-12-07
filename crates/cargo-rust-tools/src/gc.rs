@@ -127,6 +127,9 @@ pub fn gc(dir: &Path, max: Option<u64>, dry_run: bool, auto: bool) -> Result<()>
     if auto {
         lower_priority();
     }
+    if !dry_run {
+        remove_old_formats(dir, &say);
+    }
     let root = dir.join(format!("v{}", cargo_rust_store::FORMAT));
     if !root.exists() {
         say(format!("{} is empty", dir.display()));
@@ -332,6 +335,30 @@ fn remove_entry(store: &Store, rel: &str) -> io::Result<bool> {
         let _ = fs::remove_dir(&entries);
     }
     Ok(true)
+}
+
+/// Removes the stores of older formats, which are never read again.
+fn remove_old_formats(dir: &Path, say: &dyn Fn(String)) {
+    let Ok(list) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in list.flatten() {
+        let name = e.file_name();
+        let old = name
+            .to_str()
+            .and_then(|n| n.strip_prefix('v'))
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|v| v < cargo_rust_store::FORMAT);
+        if old && e.path().is_dir() {
+            match remove_tree(&e.path()) {
+                Ok(()) => say(format!(
+                    "removed the store of an older format, `{}`",
+                    e.path().display()
+                )),
+                Err(err) => say(format!("cannot remove `{}`: {err}", e.path().display())),
+            }
+        }
+    }
 }
 
 /// Removes what interrupted builds left in `tmp/` more than a day ago.

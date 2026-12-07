@@ -483,6 +483,132 @@ fn build_script_runs_verify_declared_directories() {
 }
 
 #[cargo_test]
+fn build_script_runs_check_the_files_of_the_package() {
+    // 什么都没声明：和 Cargo 一样看整个包，包括包里有哪些文件
+    let (a, b) = script_checkouts(
+        r##"
+        fn main() {
+            let text = if std::path::Path::new("extra.txt").exists() { "extra" } else { "plain" };
+            let out = std::env::var("OUT_DIR").unwrap();
+            std::fs::write(
+                format!("{out}/greet.rs"),
+                format!("pub fn greet() -> &'static str {{ {text:?} }}"),
+            )
+            .unwrap();
+        }
+        "##,
+    );
+    shared(&a, "build").run();
+    shared(&b, "build -v")
+        .with_stderr_does_not_contain("[RUNNING] `[..]/build_script_build`")
+        .run();
+    assert_eq!(run(&b, "debug"), "plain\n");
+    // 多了一个文件，别的文件都没变：不能恢复 a 的运行
+    b.change_file("bar/extra.txt", "");
+    shared(&b, "build -v")
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+    assert_eq!(run(&b, "debug"), "extra\n");
+}
+
+#[cargo_test]
+fn build_script_runs_restore_the_whole_out_dir() {
+    let (a, b) = script_checkouts(
+        r##"
+        fn main() {
+            println!("cargo::rerun-if-changed=input.txt");
+            let text = std::fs::read_to_string("input.txt").unwrap();
+            let out = std::env::var("OUT_DIR").unwrap();
+            std::fs::write(format!("{out}/{}.marker", text.trim()), "").unwrap();
+            std::fs::write(
+                format!("{out}/greet.rs"),
+                format!("pub fn greet() -> &'static str {{ {:?} }}", text.trim()),
+            )
+            .unwrap();
+        }
+        "##,
+    );
+    shared(&a, "build").run();
+    // b 先跑出自己的文件，再改回和 a 一样：恢复后 OUT_DIR 里不能留着 b 的旧文件
+    b.change_file("bar/input.txt", "edited");
+    shared(&b, "build").run();
+    b.change_file("bar/input.txt", "generated");
+    shared(&b, "build -v")
+        .with_stderr_does_not_contain("[RUNNING] `[..]/build_script_build`")
+        .run();
+    assert_eq!(run(&b, "debug"), "generated\n");
+    let mut markers = Vec::new();
+    let mut stack = vec![b.root().join("target")];
+    while let Some(dir) = stack.pop() {
+        for e in fs::read_dir(&dir).unwrap().flatten() {
+            if e.file_type().unwrap().is_dir() {
+                stack.push(e.path());
+            } else if e.path().extension().is_some_and(|x| x == "marker") {
+                markers.push(e.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    assert_eq!(markers, ["generated.marker"]);
+}
+
+#[cargo_test]
+fn build_script_runs_can_name_the_version_reviewed() {
+    let (a, b) = script_checkouts(DECLARING_SCRIPT);
+    let config = paths::root().join(".cargo/config.toml");
+    fs::write(
+        &config,
+        "[cargo-rust]\nstore = \"store\"\nbuild-scripts = [\"bar@0.2.0\"]\n",
+    )
+    .unwrap();
+    shared(&a, "build").run();
+    shared(&b, "build -v")
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+    fs::write(
+        &config,
+        "[cargo-rust]\nstore = \"store\"\nbuild-scripts = [\"bar@0.1.0\"]\n",
+    )
+    .unwrap();
+    a.change_file("bar/input.txt", "generated");
+    shared(&a, "build").run();
+    b.change_file("bar/input.txt", "generated");
+    shared(&b, "build -v")
+        .with_stderr_does_not_contain("[RUNNING] `[..]/build_script_build`")
+        .run();
+}
+
+#[cargo_test]
+fn build_script_runs_naming_paths_outside_out_dir_are_not_shared() {
+    let external = paths::root().join("external");
+    fs::create_dir_all(&external).unwrap();
+    fs::write(external.join("greeting.txt"), "generated").unwrap();
+    let (a, b) = script_checkouts(&format!(
+        r##"
+        fn main() {{
+            let out = std::env::var("OUT_DIR").unwrap();
+            println!("cargo::rustc-env=EXTERNAL={}");
+            std::fs::write(
+                format!("{{out}}/greet.rs"),
+                "pub fn greet() -> &'static str {{ include_str!(concat!(env!(\"EXTERNAL\"), \"/greeting.txt\")) }}",
+            )
+            .unwrap();
+        }}
+        "##,
+        external.display()
+    ));
+    shared(&a, "build").run();
+    let text = fs::read_to_string(a.root().join("target/cargo-rust/last-build.json")).unwrap();
+    assert!(
+        text.contains("an output names a path outside OUT_DIR"),
+        "{text}"
+    );
+    shared(&b, "build -v")
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+    assert_eq!(run(&b, "debug"), "generated\n");
+}
+
+#[cargo_test]
 fn build_script_runs_need_review() {
     // 没列进 `build-scripts` 的包，构建脚本在每个副本里照常运行
     let (a, b) = checkouts(&[

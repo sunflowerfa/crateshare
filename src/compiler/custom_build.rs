@@ -598,12 +598,12 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
         }
 
         // And now finally, run the build command itself!
+        let timestamp = paths::set_invocation_time(&run_files.root)?;
         let shared = share.and_then(|s| s.start(&cmd));
         let restored = shared.as_ref().and_then(|s| s.restored().cloned());
         if restored.is_none() {
             state.running(&cmd);
         }
-        let timestamp = paths::set_invocation_time(&run_files.root)?;
         let prefix = format!("[{} {}] ", id.name(), id.version());
         let mut log_messages_in_case_of_panic = Vec::new();
         let span = tracing::debug_span!("build_script", process = cmd.to_string());
@@ -697,9 +697,6 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
         paths::set_file_time_no_err(run_files.stdout, timestamp);
         paths::write(&run_files.stderr, &output.stderr)?;
         paths::write(&run_files.root_output, paths::path2bytes(&script_out_dir)?)?;
-        if let Some(shared) = shared {
-            shared.finish(&cmd, &output);
-        }
         let parsed_output = BuildOutput::parse(
             &output.stdout,
             library_name,
@@ -710,6 +707,9 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
             &targets,
             &msrv,
         )?;
+        if let Some(shared) = shared {
+            shared.finish(&cmd, &output, &parsed_output);
+        }
 
         if json_messages {
             emit_build_output(state, &parsed_output, script_out_dir.as_path(), id)?;

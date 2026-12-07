@@ -42,9 +42,10 @@ pub use roots::Roots;
 pub use snapshot::Snapshot;
 pub use stat::{Kind, Stat, now_nanos};
 pub use store::{Entry, Staging, Store, UnitLock};
-pub use units::{Origin, UnitRecord, Units, load_units, update_units};
+pub use units::{Origin, UnitRecord, Units, UnitsLock, load_units, update_units};
 
 /// Version of the on-disk format. Stores of other versions live in sibling
 /// directories and are never read. Version 1 stores may hold entries
-/// written before staging directories were made unique.
-pub const FORMAT: u32 = 2;
+/// written before staging directories were made unique; version 2 stores,
+/// units not bound to their checkout whose outputs name its `OUT_DIR`.
+pub const FORMAT: u32 = 3;
