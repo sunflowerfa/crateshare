@@ -7,6 +7,7 @@
 //! cargo rust status                   whether it is installed, and the store used here
 //! cargo rust sources <file>           where the units linked into a program came from
 //! cargo rust clear [--yes]            empty the store used here
+//! cargo rust gc [--max <size>]        remove what the checkouts in use do not need
 //! ```
 //!
 //! `status`, `sources` and `clear` take `--store <dir>`, and `sources`
@@ -20,6 +21,7 @@
 )]
 
 mod common;
+mod gc;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -60,6 +62,12 @@ fn run(args: Vec<String>) -> Result<()> {
                 opts.build_dir = Some(it.next().ok_or("--build-dir needs a directory")?.into())
             }
             "--yes" | "-y" => opts.yes = true,
+            "--max" => {
+                let s = it.next().ok_or("--max needs a size")?;
+                opts.max = Some(gc::parse_size(&s).ok_or(format!("not a size: `{s}`"))?);
+            }
+            "--dry-run" | "-n" => opts.dry_run = true,
+            "--auto" => opts.auto = true,
             "-h" | "--help" => words = vec!["help".to_owned()],
             _ => words.push(arg),
         }
@@ -71,6 +79,13 @@ fn run(args: Vec<String>) -> Result<()> {
         ["status"] | [] => status(&layout, &opts),
         ["sources", file] => sources(Path::new(file), &opts),
         ["clear"] => clear(&opts),
+        ["gc"] => {
+            let (dir, max) = match find_store(&opts)? {
+                Found::Store(dir) => (dir, configured_max()?),
+                Found::Off(why) => return Err(format!("no store here ({why})")),
+            };
+            gc::gc(&dir, opts.max.or(max), opts.dry_run, opts.auto)
+        }
         _ => {
             println!("{}", HELP);
             Ok(())
@@ -86,6 +101,8 @@ usage: cargo rust <command>
   status                  whether cargo-rust is installed, and the store used here
   sources <file>          where the units linked into a program came from
   clear [--yes]           empty the store used here
+  gc [--max <size>]       remove the entries the checkouts in use do not need,
+                          down to the limit (`cargo-rust.max-size`); -n to see
 
   --store <dir>           the store, when not found from the current directory
   --build-dir <dir>       for `sources`, the build directory of the program
@@ -99,6 +116,9 @@ struct Opts {
     store: Option<PathBuf>,
     build_dir: Option<PathBuf>,
     yes: bool,
+    max: Option<u64>,
+    dry_run: bool,
+    auto: bool,
 }
 
 /// The programs a release of cargo-rust consists of.
@@ -235,13 +255,9 @@ enum Found {
 /// The store a build in the current directory uses, found the way Cargo
 /// finds it: `[cargo-rust] store` in the nearest `.cargo/config.toml`, else
 /// the repository's common git directory.
-fn find_store(opts: &Opts) -> Result<Found> {
-    if let Some(dir) = &opts.store {
-        return Ok(Found::Store(dir.clone()));
-    }
-    if env::var_os("CARGO_RUST").is_some_and(|v| v == "0") {
-        return Ok(Found::Off("CARGO_RUST=0".into()));
-    }
+/// The `[cargo-rust]` tables of the configuration files that apply here,
+/// nearest first, with the directory each is relative to.
+fn sections() -> Result<Vec<(PathBuf, toml::Table)>> {
     let cwd = env::current_dir().map_err(|e| e.to_string())?;
     let mut configs: Vec<(PathBuf, PathBuf)> = cwd
         .ancestors()
@@ -254,17 +270,42 @@ fn find_store(opts: &Opts) -> Result<Found> {
         configs.push((home.join("config.toml"), base.clone()));
         configs.push((home.join("config"), base));
     }
-    let (mut enabled, mut store) = (None, None);
+    let mut out = Vec::new();
     for (file, base) in configs {
         let Ok(text) = fs::read_to_string(&file) else {
             continue;
         };
-        let table: toml::Table = text
+        let mut table: toml::Table = text
             .parse()
             .map_err(|e| format!("cannot read `{}`: {e}", file.display()))?;
-        let Some(section) = table.get("cargo-rust").and_then(|v| v.as_table()) else {
-            continue;
-        };
+        if let Some(toml::Value::Table(section)) = table.remove("cargo-rust") {
+            out.push((base, section));
+        }
+    }
+    Ok(out)
+}
+
+/// The size limit of the store, `cargo-rust.max-size`.
+fn configured_max() -> Result<Option<u64>> {
+    for (_, section) in sections()? {
+        if let Some(v) = section.get("max-size").and_then(|v| v.as_str()) {
+            return gc::parse_size(v)
+                .map(Some)
+                .ok_or(format!("`cargo-rust.max-size` is not a size: `{v}`"));
+        }
+    }
+    Ok(None)
+}
+
+fn find_store(opts: &Opts) -> Result<Found> {
+    if let Some(dir) = &opts.store {
+        return Ok(Found::Store(dir.clone()));
+    }
+    if env::var_os("CARGO_RUST").is_some_and(|v| v == "0") {
+        return Ok(Found::Off("CARGO_RUST=0".into()));
+    }
+    let (mut enabled, mut store) = (None, None);
+    for (base, section) in sections()? {
         if enabled.is_none() {
             enabled = section.get("enabled").and_then(|v| v.as_bool());
         }

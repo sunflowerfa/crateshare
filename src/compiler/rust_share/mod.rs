@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use cargo_rust_store::{
-    ContentIndex, Entry, Input, Key, KeyHasher, Kind, Manifest, Origin, Provenance, Roots,
-    Snapshot, Stat, Store, UnitLock, UnitRecord, Units, hash_bytes, read_file, update_units,
+    CheckoutUse, ContentIndex, Entry, Input, Key, KeyHasher, Kind, Manifest, Origin, Provenance,
+    Roots, Snapshot, Stat, Store, UnitLock, UnitRecord, Units, hash_bytes, read_file, update_units,
 };
 use cargo_util::{ProcessBuilder, paths};
 use filetime::FileTime;
@@ -99,6 +99,8 @@ pub struct Session {
     units_path: PathBuf,
     /// This build's log of restored units, see [`Session::record`].
     log_path: PathBuf,
+    /// The `cargo-rust` tool, run once a day to clean the store.
+    gc_tool: Option<PathBuf>,
 }
 
 /// What happened to the units of a build, written to
@@ -235,6 +237,11 @@ impl Session {
             units: Mutex::new(Units::new()),
             units_path: private_dir.join("units.json"),
             log_path: private_dir.join(format!("units-{}.log", std::process::id())),
+            gc_tool: Some(
+                home.join("bin")
+                    .join(format!("cargo-rust{}", std::env::consts::EXE_SUFFIX)),
+            )
+            .filter(|p| p.is_file()),
             roots,
         }))
     }
@@ -327,6 +334,36 @@ impl Session {
     }
 }
 
+impl Session {
+    /// Starts `cargo rust gc --auto` in the background, at most once a day.
+    fn start_gc(&self) {
+        let Some(tool) = &self.gc_tool else {
+            return;
+        };
+        let stamp = self.store.root().join("gc-stamp");
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        let due = fs::metadata(&stamp)
+            .and_then(|m| m.modified())
+            .map_or(true, |t| t.elapsed().map_or(true, |e| e > day));
+        if !due || fs::write(&stamp, b"").is_err() {
+            return;
+        }
+        let Some(store) = self.store.root().parent() else {
+            return;
+        };
+        let started = std::process::Command::new(tool)
+            .args(["gc", "--auto", "--store"])
+            .arg(store)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if let Err(e) = started {
+            debug!("cargo-rust: cannot start cleaning the store: {e}");
+        }
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let index = self.index.get_mut().unwrap();
@@ -339,12 +376,30 @@ impl Drop for Session {
         let saved = update_units(&self.units_path, |units| {
             units.extend(mine);
             units.retain(|rel, _| build.join(rel).is_dir());
+            units
+                .values()
+                .filter_map(|r| r.entry.as_deref().map(PathBuf::from))
+                .collect::<Vec<_>>()
         });
-        if saved.is_ok() {
-            let _ = fs::remove_file(&self.log_path);
-        }
-        if let Err(e) = saved {
-            debug!("cargo-rust: cannot save the unit records: {e}");
+        match saved {
+            Ok(entries) => {
+                let _ = fs::remove_file(&self.log_path);
+                // 登记这个构建目录在用哪些条目，清理共享库时保留
+                let used = CheckoutUse {
+                    build_dir: build.to_string_lossy().into_owned(),
+                    checkout: self.roots.checkout().to_string_lossy().into_owned(),
+                    last_build: self.built_here().built_at,
+                    entries: entries
+                        .iter()
+                        .filter_map(|e| self.store.relative(e))
+                        .collect(),
+                };
+                if let Err(e) = self.store.register(&used) {
+                    debug!("cargo-rust: cannot register the build directory: {e}");
+                }
+                self.start_gc();
+            }
+            Err(e) => debug!("cargo-rust: cannot save the unit records: {e}"),
         }
         if let Ok(report) = serde_json::to_vec_pretty(&*self.report.lock().unwrap()) {
             if let Some(dir) = self.report_path.parent() {
@@ -1288,6 +1343,12 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
                 .collect()
         })
         .unwrap_or_default();
+    if let Some(store) = store_dir
+        .filter(|d| d.exists())
+        .and_then(|d| Store::open(d).ok())
+    {
+        store.touch(&build);
+    }
     if (!path.exists() && logs.is_empty()) || bcx.gctx.cli_unstable().fine_grain_locking {
         return;
     }
@@ -1370,6 +1431,13 @@ pub fn note_after_clean(ws: &Workspace<'_>, gctx: &GlobalContext) -> CargoResult
     };
     if !dir.exists() {
         return Ok(());
+    }
+    // 整个构建目录都清掉了：不再算在用，它独占的条目可以回收
+    let build = ws.build_dir().into_path_unlocked();
+    if !build.exists() {
+        if let Ok(store) = Store::open(&dir) {
+            let _ = store.deregister(&build);
+        }
     }
     gctx.shell().note(format!(
         "units shared with other checkouts were kept in `{}`; build with `CARGO_RUST=0` \

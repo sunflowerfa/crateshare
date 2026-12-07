@@ -40,6 +40,7 @@ clones, name a store in a `.cargo/config.toml` above them:
 store = "build-store"     # relative to the directory holding .cargo/
 private-profiles = ["dist"]
 build-scripts = ["ring", "zstd-sys"]
+max-size = "40GB"
 ```
 
 The store must be on the same volume as the build directories, where files
@@ -55,6 +56,8 @@ warning.
 | `cargo-rust.build-scripts` | packages whose build script runs are shared, see below; none by default |
 | `cargo rust status` | whether cargo-rust is installed, and the store used here |
 | `cargo rust sources <program>` | the units linked into a program, and the checkout and commit each was built in |
+| `cargo-rust.max-size` | the size `cargo rust gc` keeps the store under, when the checkouts in use allow it |
+| `cargo rust gc` | remove what the checkouts in use do not need; `-n` to see what, `--max <size>` for another limit |
 | `cargo rust clear --yes` | empty the store used here; the units checkouts restored from it are rebuilt by their next build of the same profile and target (see Limits) |
 
 A build script runs in every checkout unless its package is listed in
@@ -69,8 +72,19 @@ the network, other variables, programs on the system) is not verified. A
 run whose `OUT_DIR` names the checkout or the build directory is not
 stored.
 
+Every build registers its build directory in the store, with the entries
+its units came from or were stored as. `cargo rust gc` keeps the entries of
+the build directories in use: those that exist and built in the last week,
+or are on a volume that is not mounted. It removes the entries only build
+directories that are gone used, and, above the size limit, the least
+recently used of the others; the entries in use are never removed, with a
+warning when they alone are above the limit. Entries a build is storing are
+skipped. Builds run it in the background once a day when `cargo-rust` is
+installed.
+
 `cargo clean` removes the checkout's build directory only; the store is
-kept. `<build-dir>/cargo-rust/last-build.json` counts the units the last
+kept, and a build directory removed whole is no longer registered.
+`<build-dir>/cargo-rust/last-build.json` counts the units the last
 build that compiled anything restored and stored, and why the others were
 not stored.
 

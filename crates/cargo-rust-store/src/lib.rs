@@ -24,6 +24,7 @@
 //!   checkout, by content ([`ContentIndex`]), and every file it restores
 //!   against the content hash the entry lists for it.
 
+mod checkouts;
 mod hash;
 mod index;
 mod manifest;
@@ -33,6 +34,7 @@ mod stat;
 mod store;
 mod units;
 
+pub use checkouts::CheckoutUse;
 pub use hash::{Key, KeyHasher, hash_bytes, hash_file};
 pub use index::{ContentIndex, read as read_file};
 pub use manifest::{Input, Manifest, Provenance};
