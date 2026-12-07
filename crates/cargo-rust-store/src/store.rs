@@ -24,6 +24,7 @@ const MAX_CANDIDATES: usize = 32;
 
 pub struct Store {
     root: PathBuf,
+    id: String,
 }
 
 /// A stored build unit.
@@ -51,11 +52,45 @@ impl Store {
         let root = dir.join(format!("v{}", crate::FORMAT));
         fs::create_dir_all(root.join("units"))?;
         fs::create_dir_all(root.join("tmp"))?;
-        Ok(Store { root })
+        let mut store = Store {
+            root,
+            id: String::new(),
+        };
+        let path = store.root.join("id");
+        store.id = match read_id(&path) {
+            Ok(id) => id,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // 先写好再用硬链接原子地放到位：同时打开的进程要么看不到，要么看到完整的
+                let staging = store.stage()?;
+                let written = staging.dir.join("id");
+                let id = format!("{}-{}", std::process::id(), crate::stat::now_nanos());
+                fs::write(&written, &id)?;
+                let placed = fs::hard_link(&written, &path);
+                staging.discard();
+                match placed {
+                    Ok(()) => id,
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_id(&path)?,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(store)
+    }
+
+    /// The id of the store in `dir`, if there is one, without creating it.
+    pub fn id_of(dir: &Path) -> Option<String> {
+        read_id(&dir.join(format!("v{}", crate::FORMAT)).join("id")).ok()
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Identifies this store: a store emptied and made again gets another
+    /// id, so units restored from the old one can be told apart.
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
     fn unit(&self, pre_key: &Key) -> PathBuf {
@@ -122,8 +157,20 @@ impl Store {
             .join("entries")
             .join(manifest.entry_key().to_hex());
         if target.exists() {
-            staging.discard();
-            return Ok((target, false));
+            let stored = Entry {
+                dir: target.clone(),
+                manifest: manifest.clone(),
+            };
+            if stored.intact() {
+                staging.discard();
+                return Ok((target, false));
+            }
+            // 同一条目已在库里但被改坏了：先挪进 tmp/ 再删，放这次编出的；
+            // 删不掉的（Windows 上的只读文件）留给清理
+            let aside = self.stage()?;
+            fs::remove_dir_all(&aside.dir)?;
+            fs::rename(&target, &aside.dir)?;
+            aside.discard();
         }
         let manifest_path = staging.dir.join("manifest.json");
         fs::write(&manifest_path, serde_json::to_vec_pretty(manifest)?)?;
@@ -208,7 +255,18 @@ impl Store {
     }
 }
 
+fn read_id(path: &Path) -> io::Result<String> {
+    fs::read_to_string(path)
+}
+
 impl Entry {
+    /// Whether every file of the entry has the content its manifest lists.
+    pub fn intact(&self) -> bool {
+        self.manifest.files.iter().all(|(name, hex)| {
+            crate::hash::hash_file(&self.file(name)).is_ok_and(|key| key.to_hex() == *hex)
+        })
+    }
+
     /// The stored copy of output file `name`.
     pub fn file(&self, name: &str) -> PathBuf {
         self.dir.join("files").join(name)
@@ -292,7 +350,10 @@ mod tests {
             }],
             env: vec![],
             bound: None,
-            files: vec![("libx.rlib".into(), "00".into())],
+            files: vec![(
+                "libx.rlib".into(),
+                crate::hash::hash_bytes(b"rlib").to_hex(),
+            )],
             dep_info: None,
             stdout: vec![],
             stderr: vec!["warning".into()],
@@ -329,6 +390,14 @@ mod tests {
         let staging = store.stage().unwrap();
         staging.add_file("libx.rlib", &src).unwrap();
         assert!(!store.publish(staging, &m).unwrap().1);
+        // 库里那份被改坏了：换成这次的
+        make_writable(&entry.file("libx.rlib")).unwrap();
+        fs::write(entry.file("libx.rlib"), "damaged").unwrap();
+        assert!(!entry.intact());
+        let staging = store.stage().unwrap();
+        staging.add_file("libx.rlib", &src).unwrap();
+        assert!(store.publish(staging, &m).unwrap().1);
+        assert!(entry.intact());
         // 不同输入：另一个条目
         let staging = store.stage().unwrap();
         staging.add_file("libx.rlib", &src).unwrap();
@@ -352,20 +421,32 @@ mod tests {
                 let root = root.clone();
                 std::thread::spawn(move || {
                     let store = Store::open(&root).unwrap();
-                    (0..200)
+                    let id = store.id().to_owned();
+                    let dirs = (0..200)
                         .map(|_| store.stage().unwrap().dir)
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>();
+                    (id, dirs)
                 })
             })
             .collect();
-        let mut all: Vec<PathBuf> = threads
-            .into_iter()
-            .flat_map(|t| t.join().unwrap())
-            .collect();
+        let (ids, dirs): (Vec<String>, Vec<Vec<PathBuf>>) =
+            threads.into_iter().map(|t| t.join().unwrap()).unzip();
+        assert!(ids.iter().all(|id| *id == ids[0] && !id.is_empty()));
+        let mut all: Vec<PathBuf> = dirs.into_iter().flatten().collect();
         let n = all.len();
         all.sort();
         all.dedup();
         assert_eq!(all.len(), n);
+        // 同时打开的都认同一个 id；清空后重建的库是另一个
+        let id = Store::open(&root).unwrap().id().to_owned();
+        assert_eq!(Store::id_of(&root).as_deref(), Some(id.as_str()));
+        fs::rename(
+            root.join(format!("v{}", crate::FORMAT)),
+            root.join("cleared"),
+        )
+        .unwrap();
+        assert_eq!(Store::id_of(&root), None);
+        assert_ne!(Store::open(&root).unwrap().id(), id);
     }
 
     #[test]

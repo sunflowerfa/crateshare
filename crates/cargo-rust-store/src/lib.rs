@@ -15,7 +15,8 @@
 //! * Entries are never changed once published: they are staged in a private
 //!   directory and renamed into place, and their files are read-only. Builds
 //!   never read them in place, they clone them, so an entry can be removed at
-//!   any time without breaking a build that restored it.
+//!   any time without breaking a build that restored it. An entry found
+//!   damaged when the same unit is published again is replaced.
 //! * An entry is only published when every input it lists was recorded
 //!   before the compiler ran and is unchanged afterwards ([`Snapshot`]). An
 //!   input modified while compiling may not match what the compiler read.
@@ -39,7 +40,7 @@ pub use roots::Roots;
 pub use snapshot::Snapshot;
 pub use stat::{Kind, Stat, now_nanos};
 pub use store::{Entry, Staging, Store, UnitLock};
-pub use units::{UnitRecord, Units, load_units, save_units};
+pub use units::{Origin, UnitRecord, Units, load_units, save_units};
 
 /// Version of the on-disk format. Stores of other versions live in sibling
 /// directories and are never read. Version 1 stores may hold entries

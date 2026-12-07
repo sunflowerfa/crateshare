@@ -22,8 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use cargo_rust_store::{
-    ContentIndex, Entry, Input, Key, KeyHasher, Kind, Manifest, Provenance, Roots, Snapshot, Stat,
-    Store, UnitLock, UnitRecord, Units, hash_bytes, load_units, read_file, save_units,
+    ContentIndex, Entry, Input, Key, KeyHasher, Kind, Manifest, Origin, Provenance, Roots,
+    Snapshot, Stat, Store, UnitLock, UnitRecord, Units, hash_bytes, load_units, read_file,
+    save_units,
 };
 use cargo_util::{ProcessBuilder, paths};
 use filetime::FileTime;
@@ -146,7 +147,7 @@ impl Session {
         if !gctx.cli_unstable().build_dir_new_layout {
             return Ok(None);
         }
-        let Some((store_dir, config)) = configured_store(gctx, ws.root())? else {
+        let Some((store_dir, config)) = configured_store(gctx, ws.root(), true)? else {
             return Ok(None);
         };
 
@@ -737,6 +738,7 @@ impl UnitShare {
                             deps: deps.to_vec(),
                             entry: Some(entry.dir.to_string_lossy().into_owned()),
                             provenance: m.provenance.clone(),
+                            origin: Origin::Restored(session.store.id().to_owned()),
                         },
                     );
                     debug!("cargo-rust: restored {}", entry.dir.display());
@@ -808,13 +810,17 @@ impl UnitShare {
             entry.restore_file(name, &dst)?;
             // 恢复出来的产物要比它依赖的产物新，否则下次构建会判过期
             filetime::set_file_mtime(&dst, FileTime::now())?;
-            // 读一遍克隆出来的文件核对哈希，同时记进内容索引，下游算键时不用再读
-            if session
-                .hash(&dst)
-                .is_none_or(|(key, _)| key.to_hex() != *hex)
-            {
+            // 读一遍克隆出来的字节核对哈希（不查内容索引），再记进索引，下游算键时不用再读
+            let stat = Stat::of(&dst)?;
+            let (key, hashed_at) = read_file(&dst, &stat)?;
+            if key.to_hex() != *hex {
                 return Err(differs(name));
             }
+            session
+                .index
+                .lock()
+                .unwrap()
+                .remember(&dst, stat, key, hashed_at);
         }
         if let Some(name) = &m.dep_info {
             let bytes = fs::read(entry.file(name))?;
@@ -900,8 +906,12 @@ impl Started {
         let stdout = self.stdout.take();
         let stderr = self.stderr.take();
         let reason = match self.publish(cwd, stdout, stderr) {
-            Ok(Ok(record)) => {
-                session.count(|r| r.published += 1);
+            Ok(Ok((record, new))) => {
+                if new {
+                    session.count(|r| r.published += 1);
+                } else {
+                    session.count(|r| *r.not_published.entry("already stored").or_default() += 1);
+                }
                 session.record(&out_dir, record);
                 return;
             }
@@ -926,6 +936,7 @@ impl Started {
                 deps,
                 entry: None,
                 provenance,
+                origin: Origin::Compiled,
             },
         );
     }
@@ -936,7 +947,7 @@ impl Started {
         cwd: &Path,
         stdout: Vec<String>,
         stderr: Vec<String>,
-    ) -> CargoResult<Result<UnitRecord, &'static str>> {
+    ) -> CargoResult<Result<(UnitRecord, bool), &'static str>> {
         let share = &self.share;
         let session = &share.session;
         let roots = &session.roots;
@@ -1052,12 +1063,14 @@ impl Started {
         };
         let (dir, new) = session.store.publish(staging, &manifest)?;
         debug!("cargo-rust: stored {} (new: {new})", dir.display());
-        Ok(Ok(UnitRecord {
+        let record = UnitRecord {
             outputs,
             deps: self.deps.clone(),
             entry: Some(dir.to_string_lossy().into_owned()),
             provenance: manifest.provenance,
-        }))
+            origin: Origin::Compiled,
+        };
+        Ok(Ok((record, new)))
     }
 }
 
@@ -1094,9 +1107,10 @@ fn belongs_to(file: &Path, target: &Target, targets: &[Target]) -> bool {
 fn configured_store(
     gctx: &GlobalContext,
     ws_root: &Path,
+    honor_off: bool,
 ) -> CargoResult<Option<(PathBuf, Config)>> {
     let switch = gctx.get_env_os("CARGO_RUST");
-    if switch.as_ref().is_some_and(|v| *v == "0") {
+    if honor_off && switch.as_ref().is_some_and(|v| *v == "0") {
         return Ok(None);
     }
     // Cargo 自己的测试沙箱里默认不共享，测试要共享时设 `CARGO_RUST=1`
@@ -1119,14 +1133,20 @@ fn configured_store(
     Ok(Some((dir, config)))
 }
 
-/// The checkout root: the nearest directory holding the workspace and every
-/// path package of its resolve, compared as written, without resolving
-/// links. Taken from the whole resolve, not the units of this command, so
-/// building one package gives the same root as building all.
+/// The checkout root: the nearest directory holding the workspace, the path
+/// dependencies every member declares and the path packages of the resolve,
+/// compared as written, without resolving links. The declared ones make it
+/// the same when `-p` leaves a member and its dependencies out of the
+/// resolve; a path package only reached through such a dependency is the
+/// exception.
 fn checkout_root(bcx: &BuildContext<'_, '_>) -> Option<PathBuf> {
     let mut checkout = bcx.ws.root().to_path_buf();
-    for id in bcx.packages.package_ids() {
-        let source = id.source_id();
+    let declared = bcx
+        .ws
+        .members()
+        .flat_map(|m| m.dependencies().iter().map(|d| d.source_id()));
+    let resolved = bcx.packages.package_ids().map(|id| id.source_id());
+    for source in declared.chain(resolved) {
         if !source.is_path() {
             continue;
         }
@@ -1146,7 +1166,12 @@ fn checkout_root(bcx: &BuildContext<'_, '_>) -> Option<PathBuf> {
 /// package outside the workspace in full, so a sibling repository gets
 /// other metadata in every checkout, and so does everything depending on
 /// it. With a store configured, the checkout root is used instead; this
-/// depends on the configuration only, so every command of a checkout agrees.
+/// depends on the configuration only, not on `CARGO_RUST=0`, so every
+/// command of a checkout agrees.
+///
+/// Called before cargo checks which units are fresh, so it also makes
+/// cargo rebuild the units restored from a store that is gone, see
+/// [`forget_stale_restores`].
 pub fn metadata_root(bcx: &BuildContext<'_, '_>) -> PathBuf {
     let ws_root = bcx.ws.root();
     if let Some((ws, root)) = &*METADATA_ROOT.lock().unwrap() {
@@ -1154,17 +1179,56 @@ pub fn metadata_root(bcx: &BuildContext<'_, '_>) -> PathBuf {
             return root.clone();
         }
     }
-    let shared = bcx.gctx.cli_unstable().build_dir_new_layout
-        && matches!(configured_store(bcx.gctx, ws_root), Ok(Some(_)));
-    let root = shared
-        .then(|| checkout_root(bcx))
-        .flatten()
+    let store = match configured_store(bcx.gctx, ws_root, false) {
+        Ok(Some((dir, _))) if bcx.gctx.cli_unstable().build_dir_new_layout => Some(dir),
+        _ => None,
+    };
+    if let Some(dir) = &store {
+        forget_stale_restores(bcx, dir);
+    }
+    let root = store
+        .and_then(|_| checkout_root(bcx))
         .unwrap_or_else(|| ws_root.to_path_buf());
     *METADATA_ROOT.lock().unwrap() = Some((ws_root.to_path_buf(), root.clone()));
     root
 }
 
 static METADATA_ROOT: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
+
+/// Removes the outputs of the units of this build directory restored from a
+/// store that is gone (emptied by `cargo rust clear`, or of an older
+/// format), so cargo restores them again or compiles them. Units recorded
+/// before origins were, that came from a store, are treated alike.
+fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: &Path) {
+    let build = bcx.ws.build_dir().into_path_unlocked();
+    let path = build.join("cargo-rust").join("units.json");
+    if !path.exists() {
+        return;
+    }
+    let mut units = load_units(&path);
+    let current = Store::id_of(store_dir);
+    let before = units.len();
+    units.retain(|rel, record| {
+        let stale = match &record.origin {
+            Origin::Compiled => false,
+            Origin::Restored(id) => current.as_ref() != Some(id),
+            Origin::Unknown => record.entry.is_some(),
+        };
+        if stale {
+            debug!("cargo-rust: forgetting {rel}, restored from a store that is gone");
+            for (name, _) in &record.outputs {
+                // 输出没了 cargo 就判过期；删不掉的照旧，下次再试
+                let _ = fs::remove_file(build.join(rel).join(name));
+            }
+        }
+        !stale
+    });
+    if units.len() != before {
+        if let Err(e) = save_units(&path, &units) {
+            debug!("cargo-rust: cannot save the unit records: {e}");
+        }
+    }
+}
 
 /// [`metadata_root`] as computed for the build of the workspace at
 /// `ws_root`, where the build context is out of reach; computing the
@@ -1179,7 +1243,7 @@ pub fn metadata_root_of(ws_root: &Path) -> PathBuf {
 /// Run at the end of `cargo clean`, which only removes this checkout's
 /// build directory: says the store was kept, and how to build from scratch.
 pub fn note_after_clean(ws: &Workspace<'_>, gctx: &GlobalContext) -> CargoResult<()> {
-    let Ok(Some((dir, _))) = configured_store(gctx, ws.root()) else {
+    let Ok(Some((dir, _))) = configured_store(gctx, ws.root(), true) else {
         return Ok(());
     };
     if !dir.exists() {

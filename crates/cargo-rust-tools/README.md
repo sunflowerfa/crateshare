@@ -53,7 +53,7 @@ warning.
 | `cargo-rust.private-profiles` | profiles never shared, `["dist"]` by default: builds that ship do not depend on the store |
 | `cargo rust status` | whether cargo-rust is installed, and the store used here |
 | `cargo rust sources <program>` | the units linked into a program, and the checkout and commit each was built in |
-| `cargo rust clear --yes` | empty the store used here |
+| `cargo rust clear --yes` | empty the store used here; the units checkouts restored from it are rebuilt by their next build |
 
 `cargo clean` removes the checkout's build directory only; the store is
 kept. `<build-dir>/cargo-rust/last-build.json` counts the units the last
@@ -84,7 +84,8 @@ not stored.
   as with Cargo, which does not rebuild when they change either.
 - Build scripts run in every checkout.
 - A crate restored from the store has no incremental cache in this
-  checkout: rustc ties the cache to the checkout's paths. The first edit
+  checkout, unless the checkout compiled it before: rustc ties the cache
+  to the checkout's paths. The first edit
   after restoring compiles it, and the crates depending on it, in full;
   later edits are incremental as usual. Counting from a new checkout, the
   first edited build still comes sooner than with Cargo, which compiles

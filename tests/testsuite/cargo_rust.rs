@@ -94,7 +94,8 @@ fn restores_units_built_in_another_checkout() {
 
 #[cargo_test]
 fn sibling_repositories_are_shared() {
-    // 工作区在 app/，路径依赖在工作区外的 engine/：metadata 要按副本根算
+    // 工作区在 app/，路径依赖在工作区外的 engine/：metadata 要按副本根算，
+    // `-p tool` 时 engine 不在解析结果里，副本根也不能变
     let root = paths::root();
     fs::create_dir_all(root.join(".cargo")).unwrap();
     fs::write(
@@ -108,20 +109,27 @@ fn sibling_repositories_are_shared() {
                 "app/Cargo.toml",
                 r#"
                 [workspace]
-
+                members = ["main", "tool"]
+                "#,
+            )
+            .file(
+                "app/main/Cargo.toml",
+                r#"
                 [package]
                 name = "app"
                 version = "0.1.0"
                 edition = "2021"
 
                 [dependencies]
-                engine = { path = "../engine" }
+                engine = { path = "../../engine" }
                 "#,
             )
             .file(
-                "app/src/main.rs",
+                "app/main/src/main.rs",
                 r#"fn main() { println!("{}", engine::name()); }"#,
             )
+            .file("app/tool/Cargo.toml", &BAR_MANIFEST.replace("bar", "tool"))
+            .file("app/tool/src/lib.rs", "")
             .file(
                 "engine/Cargo.toml",
                 &format!("[workspace]\n{}", BAR_MANIFEST.replace("bar", "engine")),
@@ -142,12 +150,19 @@ fn sibling_repositories_are_shared() {
             v["published"].as_u64().unwrap(),
         )
     };
-    for p in [&a, &b] {
-        let mut e = p.cargo("build");
-        e.cwd(p.root().join("app")).env("CARGO_RUST", "1").run();
-    }
+    let build = |p: &Project, args: &str| {
+        let mut e = p.cargo(args);
+        e.cwd(p.root().join("app")).env("CARGO_RUST", "1");
+        e
+    };
+    build(&a, "build -p tool").run();
+    assert_eq!(app_report(&a), (0, 1));
+    build(&a, "build")
+        .with_stderr_does_not_contain("[COMPILING] tool [..]")
+        .run();
     assert_eq!(app_report(&a), (0, 2));
-    assert_eq!(app_report(&b), (2, 0));
+    build(&b, "build").run();
+    assert_eq!(app_report(&b), (3, 0));
 }
 
 #[cargo_test]
@@ -177,6 +192,28 @@ fn damaged_entries_are_not_restored() {
     // bar 自己编出的 rlib 和 a 原来的一样，程序照样恢复
     assert_eq!(report(&b), (1, 1));
     assert_eq!(run(&b, "debug"), "hello\n");
+    // b 编出的 bar 替换了坏条目，再来一个副本两个单元都能恢复
+    let c = checkout("c", &[]);
+    shared(&c, "build").run();
+    assert_eq!(report(&c), (2, 0));
+}
+
+#[cargo_test]
+fn units_from_a_cleared_store_are_rebuilt() {
+    let (a, b) = checkouts(&[]);
+    shared(&a, "build").run();
+    shared(&b, "build").run();
+    assert_eq!(report(&b), (2, 0));
+    // 清空共享库（同 `cargo rust clear`）：b 从旧库恢复来的单元下次构建要重来
+    let root = paths::root();
+    fs::rename(root.join("store"), root.join("store-cleared")).unwrap();
+    shared(&b, "build").run();
+    assert_eq!(report(&b), (0, 2));
+    assert_eq!(run(&b, "debug"), "hello\n");
+    // a 自己编的单元不受影响
+    shared(&a, "build")
+        .with_stderr_does_not_contain("[COMPILING] [..]")
+        .run();
 }
 
 #[cargo_test]

@@ -27,6 +27,22 @@ pub struct UnitRecord {
     pub entry: Option<String>,
     /// Who built it. For a unit built here and not stored, this build.
     pub provenance: Provenance,
+    /// Whether it was compiled here or restored, and from which store.
+    #[serde(default)]
+    pub origin: Origin,
+}
+
+/// Where the outputs of a unit in a build directory came from.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Origin {
+    /// Recorded before origins were: compiled or restored from a store of
+    /// an older format.
+    #[default]
+    Unknown,
+    /// Compiled in this build directory.
+    Compiled,
+    /// Restored from the store with this id.
+    Restored(String),
 }
 
 /// The records of a build directory, by output directory.
