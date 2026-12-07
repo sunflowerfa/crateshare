@@ -39,7 +39,7 @@ import time
 from pathlib import Path
 
 FILES = {
-    "Cargo.toml": """
+    "ws/Cargo.toml": """
 [workspace]
 members = ["crates/*"]
 resolver = "2"
@@ -50,22 +50,22 @@ codegen-units = 1
 debug = 0
 """,
     "data/msg.txt": "msg-0\n",
-    "crates/core/Cargo.toml": '[package]\nname = "core0"\nversion = "0.1.0"\nedition = "2021"\n',
-    "crates/core/src/lib.rs": """
+    "engine/core/Cargo.toml": '[workspace]\n[package]\nname = "core0"\nversion = "0.1.0"\nedition = "2021"\n',
+    "engine/core/src/lib.rs": """
 #[path = "extra/more.rs"]
 mod more;
 pub use more::MORE;
 pub const VALUE: u32 = 0;
 pub fn value() -> u32 { VALUE * 2 }
 """,
-    "crates/core/src/extra/more.rs": 'pub const MORE: &str = "more-0";\n',
-    "crates/mid/Cargo.toml": '[package]\nname = "mid"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\ncore0 = { path = "../core" }\n',
-    "crates/mid/src/lib.rs": """
-pub const MSG: &str = include_str!("../../../data/msg.txt");
+    "engine/core/src/extra/more.rs": 'pub const MORE: &str = "more-0";\n',
+    "ws/crates/mid/Cargo.toml": '[package]\nname = "mid"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\ncore0 = { path = "../../../engine/core" }\n',
+    "ws/crates/mid/src/lib.rs": """
+pub const MSG: &str = include_str!("../../../../data/msg.txt");
 pub fn total() -> u32 { core0::value() + 1 }
 """,
-    "crates/gen/Cargo.toml": '[package]\nname = "gen"\nversion = "0.1.0"\nedition = "2021"\n',
-    "crates/gen/build.rs": """
+    "ws/crates/gen/Cargo.toml": '[package]\nname = "gen"\nversion = "0.1.0"\nedition = "2021"\n',
+    "ws/crates/gen/build.rs": """
 fn main() {
     println!("cargo::rerun-if-changed=input.txt");
     let input = std::fs::read_to_string("input.txt").unwrap();
@@ -73,10 +73,18 @@ fn main() {
     std::fs::write(format!("{out}/gen.rs"), format!("pub const GEN: &str = {:?};", input.trim())).unwrap();
 }
 """,
-    "crates/gen/input.txt": "gen-0\n",
-    "crates/gen/src/lib.rs": 'include!(concat!(env!("OUT_DIR"), "/gen.rs"));\n',
-    "crates/mac/Cargo.toml": '[package]\nname = "mac"\nversion = "0.1.0"\nedition = "2021"\n[lib]\nproc-macro = true\n',
-    "crates/mac/src/lib.rs": """
+    "ws/crates/gen/input.txt": "gen-0\n",
+    "ws/crates/gen/src/lib.rs": 'include!(concat!(env!("OUT_DIR"), "/gen.rs"));\n',
+    "ws/crates/gen2/Cargo.toml": '[package]\nname = "gen2"\nversion = "0.1.0"\nedition = "2021"\n',
+    "ws/crates/gen2/build.rs": """
+fn main() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/gen2.rs"), "pub const GEN2: &str = \\"gen2\\";").unwrap();
+}
+""",
+    "ws/crates/gen2/src/lib.rs": 'include!(concat!(env!("OUT_DIR"), "/gen2.rs"));\n',
+    "ws/crates/mac/Cargo.toml": '[package]\nname = "mac"\nversion = "0.1.0"\nedition = "2021"\n[lib]\nproc-macro = true\n',
+    "ws/crates/mac/src/lib.rs": """
 use proc_macro::TokenStream;
 
 /// Reads `table.txt` of the package it expands in.
@@ -87,26 +95,27 @@ pub fn table(_: TokenStream) -> TokenStream {
     format!("const TABLE: &str = {:?};", table.trim()).parse().unwrap()
 }
 """,
-    "crates/paths/Cargo.toml": '[package]\nname = "paths"\nversion = "0.1.0"\nedition = "2021"\n',
-    "crates/paths/src/lib.rs": 'pub fn dir() -> &\'static str { env!("CARGO_MANIFEST_DIR") }\n',
-    "crates/app/Cargo.toml": """[package]
+    "ws/crates/paths/Cargo.toml": '[package]\nname = "paths"\nversion = "0.1.0"\nedition = "2021"\n',
+    "ws/crates/paths/src/lib.rs": 'pub fn dir() -> &\'static str { env!("CARGO_MANIFEST_DIR") }\n',
+    "ws/crates/app/Cargo.toml": """[package]
 name = "app"
 version = "0.1.0"
 edition = "2021"
 [features]
 extra = []
 [dependencies]
-core0 = { path = "../core" }
+core0 = { path = "../../../engine/core" }
 mid = { path = "../mid" }
 gen = { path = "../gen" }
+gen2 = { path = "../gen2" }
 mac = { path = "../mac" }
 paths = { path = "../paths" }
 """,
-    "crates/app/table.txt": "table-0\n",
-    "crates/app/src/main.rs": """
+    "ws/crates/app/table.txt": "table-0\n",
+    "ws/crates/app/src/main.rs": """
 mac::table!();
 fn main() {
-    println!("{} {} {} {} {} {}", core0::value(), core0::MORE, mid::MSG.trim(), mid::total(), gen::GEN, TABLE);
+    println!("{} {} {} {} {} {} {}", core0::value(), core0::MORE, mid::MSG.trim(), mid::total(), gen::GEN, gen2::GEN2, TABLE);
     println!("flag={:?} dir={}", option_env!("RW_FLAG"), paths::dir());
     #[cfg(feature = "extra")]
     println!("extra");
@@ -116,18 +125,21 @@ fn main() {
 
 # 每个可改的文件有几个候选内容：同样的内容会反复出现，库里的旧条目才会被用上
 VARIANTS = {
-    "crates/core/src/lib.rs": [
-        FILES["crates/core/src/lib.rs"].replace("VALUE: u32 = 0", f"VALUE: u32 = {i}") for i in range(3)
+    "engine/core/src/lib.rs": [
+        FILES["engine/core/src/lib.rs"].replace("VALUE: u32 = 0", f"VALUE: u32 = {i}") for i in range(3)
     ],
-    "crates/core/src/extra/more.rs": [f'pub const MORE: &str = "more-{i}";\n' for i in range(3)],
+    "engine/core/src/extra/more.rs": [f'pub const MORE: &str = "more-{i}";\n' for i in range(3)],
     "data/msg.txt": [f"msg-{i}\n" for i in range(3)],
-    "crates/gen/input.txt": [f"gen-{i}\n" for i in range(3)],
-    "crates/app/table.txt": [f"table-{i}\n" for i in range(3)],
+    "ws/crates/gen/input.txt": [f"gen-{i}\n" for i in range(3)],
+    "ws/crates/app/table.txt": [f"table-{i}\n" for i in range(3)],
 }
+
+# 工作区在副本的 ws/ 下，core0 在工作区外的 engine/：和一个项目依赖旁边检出的另一个仓库一样
+WS = "ws"
 
 # 逐字节比对的库。过程宏 mac 不在内：macOS 把它的输出路径写进 dylib 的 install name，
 # 恢复来的副本带着原副本的路径，rustc 按文件路径加载它，不受影响；它的行为由程序输出覆盖
-LIBS = ["core0", "mid", "gen"]
+LIBS = ["core0", "mid", "gen", "gen2"]
 
 DETERMINISTIC_ENV = {"SOURCE_DATE_EPOCH": "0", "ZERO_AR_DATE": "1"}
 
@@ -147,6 +159,7 @@ class Checkout:
 
     def __init__(self, path, shared):
         self.path = Path(path)
+        self.ws = self.path / WS
         self.shared = shared
         self.features = False
         self.flag = None
@@ -218,7 +231,7 @@ class Walk:
         """Builds `c`; returns the artifacts of each package and the output."""
         if kill_after is not None:
             p = subprocess.Popen(
-                c.build_args(self.cargo), cwd=c.path, env=c.env(),
+                c.build_args(self.cargo), cwd=c.ws, env=c.env(),
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
             )
             time.sleep(kill_after)
@@ -229,10 +242,10 @@ class Walk:
                 except (ProcessLookupError, PermissionError):
                     pass
             p.wait()
-        report = c.path / "target/cargo-rust/last-build.json"
+        report = c.ws / "target/cargo-rust/last-build.json"
         if report.exists():
             report.unlink()
-        r = subprocess.run(c.build_args(self.cargo), cwd=c.path, env=c.env(), capture_output=True, text=True)
+        r = subprocess.run(c.build_args(self.cargo), cwd=c.ws, env=c.env(), capture_output=True, text=True)
         if r.returncode != 0:
             return None, r.stderr
         artifacts = {}
@@ -248,7 +261,7 @@ class Walk:
         return artifacts, r.stderr
 
     def run_app(self, c):
-        r = subprocess.run([str(c.path / "target/debug/app")], capture_output=True, text=True)
+        r = subprocess.run([str(c.ws / "target/debug/app")], capture_output=True, text=True)
         return r.stdout.replace(str(c.path), "<checkout>")
 
     def apply(self, op, pair):
@@ -332,7 +345,7 @@ class Walk:
                 h2 = hashlib.sha256(Path(f2).read_bytes()).hexdigest()
                 if h1 != h2:
                     self.fail(step, f"w{i}: {Path(f1).name} differs from a fresh build ({f2})")
-        r = subprocess.run(shared.build_args(self.cargo), cwd=shared.path, env=shared.env(),
+        r = subprocess.run(shared.build_args(self.cargo), cwd=shared.ws, env=shared.env(),
                            capture_output=True, text=True)
         if "Compiling" in r.stderr:
             self.fail(step, f"w{i}: a second build compiled again\n{r.stderr}")
