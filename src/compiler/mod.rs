@@ -466,11 +466,11 @@ fn rustc(
             }
         }
 
+        let timestamp = paths::set_invocation_time(&fingerprint_dir)?;
         let shared = share.and_then(|s| s.start(&mut rustc));
         if shared.as_ref().is_none_or(|s| !s.restored()) {
             state.running(&rustc);
         }
-        let timestamp = paths::set_invocation_time(&fingerprint_dir)?;
         if let Some(sbom) = sbom {
             for file in sbom_files {
                 tracing::debug!("writing sbom to {}", file.display());

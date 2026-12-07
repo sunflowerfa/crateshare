@@ -83,3 +83,9 @@ not stored.
   environment variables they read without telling rustc are not covered,
   as with Cargo, which does not rebuild when they change either.
 - Build scripts run in every checkout.
+- A crate restored from the store has no incremental cache in this
+  checkout: rustc ties the cache to the checkout's paths. The first edit
+  after restoring compiles it, and the crates depending on it, in full;
+  later edits are incremental as usual. Counting from a new checkout, the
+  first edited build still comes sooner than with Cargo, which compiles
+  everything first.

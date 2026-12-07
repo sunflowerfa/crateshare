@@ -151,6 +151,35 @@ fn sibling_repositories_are_shared() {
 }
 
 #[cargo_test]
+fn damaged_entries_are_not_restored() {
+    let (a, b) = checkouts(&[]);
+    shared(&a, "build").run();
+    // 把库里 bar 的 rlib 改坏：恢复时核对哈希不过，b 要自己编
+    let mut damaged = 0;
+    let mut stack = vec![paths::root().join("store")];
+    while let Some(dir) = stack.pop() {
+        for e in fs::read_dir(&dir).unwrap().flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|x| x == "rlib") {
+                let mut perm = fs::metadata(&path).unwrap().permissions();
+                #[allow(clippy::permissions_set_readonly_false, reason = "damages the entry")]
+                perm.set_readonly(false);
+                fs::set_permissions(&path, perm).unwrap();
+                fs::write(&path, "damaged").unwrap();
+                damaged += 1;
+            }
+        }
+    }
+    assert_eq!(damaged, 1);
+    shared(&b, "build").run();
+    // bar 自己编出的 rlib 和 a 原来的一样，程序照样恢复
+    assert_eq!(report(&b), (1, 1));
+    assert_eq!(run(&b, "debug"), "hello\n");
+}
+
+#[cargo_test]
 fn edits_rebuild_and_reverts_restore() {
     let (a, b) = checkouts(&[]);
     shared(&a, "build").run();

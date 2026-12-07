@@ -20,7 +20,8 @@ pub struct Manifest {
     /// in: that checkout's root. Only that checkout may restore it.
     pub bound: Option<String>,
     /// The output files, relative to the unit's output directory, and the
-    /// hex content hash of each.
+    /// hex content hash of each as stored (the dep-info file normalized).
+    /// Restoring checks every file against it.
     pub files: Vec<(String, String)>,
     /// Among `files`, the compiler's dep-info file, stored normalized.
     pub dep_info: Option<String>,

@@ -20,7 +20,8 @@
 //!   before the compiler ran and is unchanged afterwards ([`Snapshot`]). An
 //!   input modified while compiling may not match what the compiler read.
 //! * Restoring an entry verifies every input it lists against the current
-//!   checkout, by content ([`ContentIndex`]).
+//!   checkout, by content ([`ContentIndex`]), and every file it restores
+//!   against the content hash the entry lists for it.
 
 mod hash;
 mod index;
@@ -31,7 +32,7 @@ mod stat;
 mod store;
 mod units;
 
-pub use hash::{Key, KeyHasher, hash_file};
+pub use hash::{Key, KeyHasher, hash_bytes, hash_file};
 pub use index::{ContentIndex, read as read_file};
 pub use manifest::{Input, Manifest, Provenance};
 pub use roots::Roots;
@@ -41,5 +42,6 @@ pub use store::{Entry, Staging, Store, UnitLock};
 pub use units::{UnitRecord, Units, load_units, save_units};
 
 /// Version of the on-disk format. Stores of other versions live in sibling
-/// directories and are never read.
-pub const FORMAT: u32 = 1;
+/// directories and are never read. Version 1 stores may hold entries
+/// written before staging directories were made unique.
+pub const FORMAT: u32 = 2;

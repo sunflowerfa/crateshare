@@ -72,6 +72,11 @@ impl KeyHasher {
     }
 }
 
+/// Hashes `bytes` the way [`hash_file`] hashes a file holding them.
+pub fn hash_bytes(bytes: &[u8]) -> Key {
+    Key(*blake3::hash(bytes).as_bytes())
+}
+
 /// Hashes the content of a file.
 pub fn hash_file(path: &Path) -> io::Result<Key> {
     let mut hasher = blake3::Hasher::new();

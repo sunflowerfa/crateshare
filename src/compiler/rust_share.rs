@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use cargo_rust_store::{
     ContentIndex, Entry, Input, Key, KeyHasher, Kind, Manifest, Provenance, Roots, Snapshot, Stat,
-    Store, UnitLock, UnitRecord, Units, load_units, now_nanos, read_file, save_units,
+    Store, UnitLock, UnitRecord, Units, hash_bytes, load_units, read_file, save_units,
 };
 use cargo_util::{ProcessBuilder, paths};
 use filetime::FileTime;
@@ -160,10 +160,7 @@ impl Session {
         paths::create_dir_all(build)?;
         paths::create_dir_all(&store_dir)?;
         // 只在同一卷上共享：克隆才零拷贝，也不把产物写到别的盘上
-        let same_volume = match (Stat::of(&store_dir), Stat::of(build)) {
-            (Ok(a), Ok(b)) => a.dev == b.dev,
-            _ => false,
-        };
+        let same_volume = same_volume(&store_dir, build);
         if !same_volume {
             gctx.shell().warn(format!(
                 "cargo-rust: not sharing build units: the store `{}` is on another volume than \
@@ -746,9 +743,8 @@ impl UnitShare {
                     return Some(replay);
                 }
                 Err(e) => {
-                    // 恢复一半失败就照常编译，rustc 会覆盖这些文件
+                    // 换下一个条目；都不行就照常编译，rustc 会覆盖恢复了一半的文件
                     debug!("cargo-rust: cannot restore {}: {e}", entry.dir.display());
-                    return None;
                 }
             }
         }
@@ -797,9 +793,13 @@ impl UnitShare {
         true
     }
 
+    /// Clones the files of `entry` into the output directory, checking each
+    /// against the content hash the entry lists, so a damaged entry is
+    /// never used.
     fn restore_entry(&self, entry: &Entry) -> io::Result<Replay> {
         let session = &self.session;
         let m = &entry.manifest;
+        let differs = |name: &str| io::Error::other(format!("`{name}` differs from its hash"));
         for (name, hex) in &m.files {
             if m.dep_info.as_deref() == Some(name.as_str()) {
                 continue;
@@ -808,16 +808,21 @@ impl UnitShare {
             entry.restore_file(name, &dst)?;
             // 恢复出来的产物要比它依赖的产物新，否则下次构建会判过期
             filetime::set_file_mtime(&dst, FileTime::now())?;
-            if let (Ok(stat), Some(key)) = (Stat::of(&dst), Key::from_hex(hex)) {
-                session
-                    .index
-                    .lock()
-                    .unwrap()
-                    .remember(&dst, stat, key, now_nanos());
+            // 读一遍克隆出来的文件核对哈希，同时记进内容索引，下游算键时不用再读
+            if session
+                .hash(&dst)
+                .is_none_or(|(key, _)| key.to_hex() != *hex)
+            {
+                return Err(differs(name));
             }
         }
         if let Some(name) = &m.dep_info {
-            let text = fs::read_to_string(entry.file(name))?;
+            let bytes = fs::read(entry.file(name))?;
+            let listed = m.files.iter().find(|(n, _)| n == name).map(|(_, h)| h);
+            if listed != Some(&hash_bytes(&bytes).to_hex()) {
+                return Err(differs(name));
+            }
+            let text = String::from_utf8(bytes).map_err(io::Error::other)?;
             fs::write(self.out_dir.join(name), session.roots.denormalize(&text))?;
         }
         let lines = |v: &[String]| v.iter().map(|l| session.roots.denormalize(l)).collect();
@@ -1028,9 +1033,9 @@ impl Started {
             }
         }
         let outputs = stored.clone();
-        let text = paths::read(&dep_info_path)?;
-        staging.add_bytes(&share.dep_info, roots.normalize(&text).as_bytes())?;
-        stored.push((share.dep_info.clone(), String::new()));
+        let text = roots.normalize(&paths::read(&dep_info_path)?);
+        staging.add_bytes(&share.dep_info, text.as_bytes())?;
+        stored.push((share.dep_info.clone(), hash_bytes(text.as_bytes()).to_hex()));
 
         let lines = |v: Vec<String>| v.into_iter().map(|l| roots.normalize(&l)).collect();
         let manifest = Manifest {
@@ -1115,14 +1120,20 @@ fn configured_store(
 }
 
 /// The checkout root: the nearest directory holding the workspace and every
-/// path dependency, compared as written, without resolving links.
+/// path package of its resolve, compared as written, without resolving
+/// links. Taken from the whole resolve, not the units of this command, so
+/// building one package gives the same root as building all.
 fn checkout_root(bcx: &BuildContext<'_, '_>) -> Option<PathBuf> {
     let mut checkout = bcx.ws.root().to_path_buf();
-    for unit in bcx.unit_graph.keys() {
-        if !unit.pkg.package_id().source_id().is_path() {
+    for id in bcx.packages.package_ids() {
+        let source = id.source_id();
+        if !source.is_path() {
             continue;
         }
-        while !unit.pkg.root().starts_with(&checkout) {
+        let Ok(root) = source.url().to_file_path() else {
+            continue;
+        };
+        while !root.starts_with(&checkout) {
             checkout = checkout.parent()?.to_path_buf();
         }
     }
@@ -1179,6 +1190,29 @@ pub fn note_after_clean(ws: &Workspace<'_>, gctx: &GlobalContext) -> CargoResult
          to compile every unit here, or empty the store with `cargo rust clear`",
         dir.display()
     ))
+}
+
+/// Whether two existing directories are on the same volume.
+#[cfg(unix)]
+fn same_volume(a: &Path, b: &Path) -> bool {
+    match (Stat::of(a), Stat::of(b)) {
+        (Ok(a), Ok(b)) => a.dev == b.dev,
+        _ => false,
+    }
+}
+
+/// Whether two existing directories are on the same volume: here, under the
+/// same drive or share prefix; volumes mounted in folders are not told apart.
+#[cfg(not(unix))]
+fn same_volume(a: &Path, b: &Path) -> bool {
+    let prefix = |p: &Path| {
+        p.canonicalize().ok().and_then(|p| {
+            p.components()
+                .next()
+                .map(|c| c.as_os_str().to_ascii_lowercase())
+        })
+    };
+    matches!((prefix(a), prefix(b)), (Some(x), Some(y)) if x == y)
 }
 
 /// Every regular file below `dir`.
