@@ -181,7 +181,13 @@ pub fn gc(
     }
     let now = now();
     // 只看已有的库，不新建任何东西
-    let Some(store) = Store::open_existing(dir) else {
+    let opened = Store::open_existing(dir).map_err(|e| {
+        format!(
+            "cannot read the store in `{}`, nothing was removed: {e}",
+            dir.display()
+        )
+    })?;
+    let Some(store) = opened else {
         list_or_remove_old_formats(dir, dry_run, old_formats, false, &say)?;
         say(format!("{} is empty", dir.display()));
         return Ok(());

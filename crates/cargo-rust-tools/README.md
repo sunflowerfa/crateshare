@@ -83,7 +83,8 @@ files and its empty directories. Restoring fills a directory beside
 `OUT_DIR`, checks every file, then swaps it in, moving `OUT_DIR` back if
 the swap fails; a restore that fails leaves `OUT_DIR` as it was, and the
 script runs. Should moving it back fail too, it is kept beside, as
-`out.replaced-<pid>`, nothing else is restored, and the script runs. List a package
+`out.replaced-<pid>`, the build does not try to restore that run again,
+and the script runs. List a package
 only after reading its script: what it reads without declaring it (other
 files, the network, other variables, programs on the system) is not
 verified.
@@ -121,7 +122,8 @@ removed, with a warning when that alone is above the limit. Right before
 removing an entry it checks again that no build holds its unit and that it
 was not used meanwhile; a build that starts using it after that check
 restores nothing from it and compiles instead. When a registration cannot
-be read, `gc` removes nothing, old formats included. The registration of a removed build
+be read, or the store itself cannot, `gc` removes nothing, old formats
+included. The registration of a removed build
 directory is dropped once its entries are dealt with. One `gc` runs at a
 time, holding a lock in the store directory; `-n` takes no lock and
 writes nothing. Stores of older formats, never read again, are

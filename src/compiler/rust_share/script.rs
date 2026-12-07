@@ -285,13 +285,16 @@ impl ScriptShare {
                 .count(|r| *r.not_published.entry("not keyable").or_default() += 1);
             return None;
         };
-        if let Some(output) = self.restore(&pre_key, cmd) {
-            return Some(self.started(pre_key, Some(output), None));
+        match self.restore(&pre_key, cmd) {
+            Restore::Done(output) => return Some(self.started(pre_key, Some(output), None)),
+            // 旧 OUT_DIR 留在备份里没挪回去：不再恢复，免得下一次替换清掉备份
+            Restore::Stop => return Some(self.started(pre_key, None, None)),
+            Restore::Missed => {}
         }
         let lock = self.session.store.lock(&pre_key).ok();
         if lock.as_ref().is_some_and(|l| l.waited) {
             // 另一个构建刚跑完同一个构建脚本：多半已经入库
-            if let Some(output) = self.restore(&pre_key, cmd) {
+            if let Restore::Done(output) = self.restore(&pre_key, cmd) {
                 return Some(self.started(pre_key, Some(output), None));
             }
         }
@@ -374,7 +377,7 @@ impl ScriptShare {
 
     /// Restores the newest entry of `pre_key` whose inputs match this
     /// checkout, returning what the script printed.
-    fn restore(&self, pre_key: &Key, cmd: &ProcessBuilder) -> Option<Output> {
+    fn restore(&self, pre_key: &Key, cmd: &ProcessBuilder) -> Restore {
         let session = &self.session;
         for entry in session.store.entries(pre_key) {
             if !self.verify(&entry, cmd) {
@@ -385,7 +388,7 @@ impl ScriptShare {
             let record = self.record(&m.files, m.provenance.clone(), Some(&entry), origin);
             // 记不下来源就不恢复：清库后找不到它，会一直用下去
             if !session.record(&self.unit_dir, record) {
-                return None;
+                return Restore::Missed;
             }
             session.store.mark_used(&entry.dir);
             match self.restore_entry(&entry) {
@@ -395,7 +398,7 @@ impl ScriptShare {
                         "cargo-rust: restored build script run {}",
                         entry.dir.display()
                     );
-                    return Some(output);
+                    return Restore::Done(output);
                 }
                 // 换下一个条目；都不行就照常运行，OUT_DIR 没有动过
                 Err(RestoreFailed::Untouched(e)) => {
@@ -408,11 +411,11 @@ impl ScriptShare {
                         entry.dir.display(),
                         aside.display()
                     );
-                    return None;
+                    return Restore::Stop;
                 }
             }
         }
-        None
+        Restore::Missed
     }
 
     /// Whether every input `entry` lists is in the same state here, and
@@ -840,6 +843,15 @@ impl ScriptStarted {
         session.record(&share.unit_dir, record);
         Ok(Ok(new))
     }
+}
+
+/// What trying to restore a run came to.
+enum Restore {
+    Done(Output),
+    Missed,
+    /// `OUT_DIR` is kept aside and could not be moved back: not to be tried
+    /// again in this build.
+    Stop,
 }
 
 /// Why a stored run could not be restored.

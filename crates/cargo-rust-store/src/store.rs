@@ -79,14 +79,17 @@ impl Store {
     }
 
     /// Opens the store in `dir` without creating or changing anything:
-    /// `None` when there is no store there.
-    pub fn open_existing(dir: &Path) -> Option<Store> {
+    /// `None` when there is no store there, an error when there is one that
+    /// cannot be read.
+    pub fn open_existing(dir: &Path) -> io::Result<Option<Store>> {
         let root = dir.join(format!("v{}", crate::FORMAT));
-        if !root.join("units").is_dir() {
-            return None;
+        match fs::metadata(&root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(_) => {}
         }
-        let id = read_id(&root.join("id")).ok()?;
-        Some(Store { root, id })
+        let id = read_id(&root.join("id"))?;
+        Ok(Some(Store { root, id }))
     }
 
     /// The id of the store in `dir`, if there is one, without creating it.

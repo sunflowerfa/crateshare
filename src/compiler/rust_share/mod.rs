@@ -1438,8 +1438,8 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
     });
     if !unread.is_empty() {
         let _ = bcx.gctx.shell().warn(format!(
-            "cargo-rust: cannot read all of the restore log `{}`; it is kept, and the units \
-             it lists may not be rebuilt when their store is emptied",
+            "cargo-rust: cannot read all of the restore log `{}`; the units on the lines that \
+             cannot be read may not be rebuilt when their store is emptied",
             unread[0]
         ));
     }
