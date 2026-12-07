@@ -39,6 +39,7 @@ clones, name a store in a `.cargo/config.toml` above them:
 [cargo-rust]
 store = "build-store"     # relative to the directory holding .cargo/
 private-profiles = ["dist"]
+build-scripts = ["ring", "zstd-sys"]
 ```
 
 The store must be on the same volume as the build directories, where files
@@ -51,9 +52,22 @@ warning.
 | `CARGO_RUST=stock` | run the toolchain's own Cargo |
 | `cargo-rust.enabled = false` | turn sharing off in a configuration; units restored from the store are rebuilt (see Limits) |
 | `cargo-rust.private-profiles` | profiles never shared, `["dist"]` by default: builds that ship do not depend on the store |
+| `cargo-rust.build-scripts` | packages whose build script runs are shared, see below; none by default |
 | `cargo rust status` | whether cargo-rust is installed, and the store used here |
 | `cargo rust sources <program>` | the units linked into a program, and the checkout and commit each was built in |
 | `cargo rust clear --yes` | empty the store used here; the units checkouts restored from it are rebuilt by their next build of the same profile and target (see Limits) |
+
+A build script runs in every checkout unless its package is listed in
+`build-scripts`. A listed package's run is stored and restored like a
+compiled unit: it is keyed by the script, the package, the environment
+Cargo gives the script and the variables a C toolchain is found by
+(`PATH`, `CC`, `CFLAGS`, `SDKROOT`, ...), and restored when the files and
+variables the script declared (`rerun-if-changed`, `rerun-if-env-changed`),
+or else all the files of the package, are unchanged. List a package only
+after reading its script: what it reads without declaring it (other files,
+the network, other variables, programs on the system) is not verified. A
+run whose `OUT_DIR` names the checkout or the build directory is not
+stored.
 
 `cargo clean` removes the checkout's build directory only; the store is
 kept. `<build-dir>/cargo-rust/last-build.json` counts the units the last
@@ -62,12 +76,13 @@ not stored.
 
 ## Limits
 
-- Units whose output embeds a path of the checkout or of its build
-  directory (`env!("CARGO_MANIFEST_DIR")`, `env!("CARGO_TARGET_TMPDIR")`)
-  are only restored in the checkout that built them. `OUT_DIR` is the
-  exception: it is nearly always read at compile time by `include!`, whose
-  files are verified by content, so a program reading `env!("OUT_DIR")` at
-  run time reads the directory of the checkout that built it.
+- A unit that reads a variable naming a path of the checkout or of its
+  build directory, and whose outputs hold that path, is only restored in
+  the checkout that built it (`env!("CARGO_MANIFEST_DIR")` used as a
+  string). A path only used while compiling, as in
+  `include!(concat!(env!("OUT_DIR"), "/x.rs"))`, does not bind the unit:
+  the files read through it are verified by content. A path the outputs
+  hold in another form (encoded, compressed) is not found.
 - Paths inside the checkout are written relative to the workspace root in
   diagnostics, panics and debug info (`--remap-path-prefix`).
 - On macOS with unpacked debug info, the debug info of a restored program
@@ -82,11 +97,12 @@ not stored.
   are only covered when they belong to the package being compiled, and
   environment variables they read without telling rustc are not covered,
   as with Cargo, which does not rebuild when they change either.
-- Build scripts run in every checkout.
+- Build scripts of packages not listed in `build-scripts` run in every
+  checkout.
 - Units restored from a store that was emptied or turned off are rebuilt
   by removing their outputs before the build; outputs that cannot be
-  removed are used as they are, with a warning, and removed by a later
-  build.
+  removed are used as they are, with a warning, and removing them is
+  tried again by later builds.
 - Path packages are hashed relative to the checkout root, found from the
   workspace, the path dependencies its members declare and the packages
   resolved. A path package reached only through a dependency that `-p`

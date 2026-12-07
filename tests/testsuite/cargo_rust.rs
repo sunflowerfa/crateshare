@@ -373,6 +373,118 @@ fn build_script_outputs() {
     assert_eq!(run(&b, "debug"), "generated\n");
 }
 
+/// A build script of `bar` generating code from `bar/input.txt`, which it
+/// declares, and the store configured to share its runs.
+fn script_checkouts(script: &str) -> (Project, Project) {
+    let files = [
+        ("bar/build.rs", script),
+        ("bar/input.txt", "generated"),
+        (
+            "bar/src/lib.rs",
+            r#"include!(concat!(env!("OUT_DIR"), "/greet.rs"));"#,
+        ),
+    ];
+    let (a, b) = checkouts(&files);
+    fs::write(
+        paths::root().join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\nbuild-scripts = [\"bar\"]\n",
+    )
+    .unwrap();
+    (a, b)
+}
+
+const DECLARING_SCRIPT: &str = r##"
+    fn main() {
+        println!("cargo::rerun-if-changed=input.txt");
+        let text = std::fs::read_to_string("input.txt").unwrap();
+        let out = std::env::var("OUT_DIR").unwrap();
+        std::fs::create_dir_all(format!("{out}/sub")).unwrap();
+        std::fs::write(format!("{out}/sub/data.txt"), &text).unwrap();
+        std::fs::write(
+            format!("{out}/greet.rs"),
+            format!("pub fn greet() -> &'static str {{ {:?} }}", text.trim()),
+        )
+        .unwrap();
+        println!("cargo::warning=ran in {}", std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    }
+"##;
+
+#[cargo_test]
+fn build_script_runs_are_shared() {
+    let (a, b) = script_checkouts(DECLARING_SCRIPT);
+    shared(&a, "build -v")
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+    // 构建脚本程序、它的运行、库和主程序都从库里来；警告照样打出，路径是 b 的
+    shared(&b, "build -v")
+        .with_stderr_does_not_contain("[RUNNING] `[..]/build_script_build`")
+        .with_stderr_contains("[WARNING] bar@0.1.0: ran in [..]b/foo/bar")
+        .run();
+    assert_eq!(report(&b), (4, 0));
+    assert_eq!(run(&b, "debug"), "generated\n");
+
+    // 改了声明的输入：重跑，入库；改回来：恢复
+    b.change_file("bar/input.txt", "edited");
+    shared(&b, "build -v")
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+    assert_eq!(run(&b, "debug"), "edited\n");
+    b.change_file("bar/input.txt", "generated");
+    shared(&b, "build -v")
+        .with_stderr_does_not_contain("[RUNNING] `[..]/build_script_build`")
+        .run();
+    assert_eq!(run(&b, "debug"), "generated\n");
+
+    // 清空共享库：恢复来的运行要重跑
+    let root = paths::root();
+    fs::rename(root.join("store"), root.join("store-cleared")).unwrap();
+    shared(&b, "build -v")
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+    assert_eq!(run(&b, "debug"), "generated\n");
+}
+
+#[cargo_test]
+fn build_script_runs_need_review() {
+    // 没列进 `build-scripts` 的包，构建脚本在每个副本里照常运行
+    let (a, b) = checkouts(&[
+        ("bar/build.rs", DECLARING_SCRIPT),
+        ("bar/input.txt", "generated"),
+        (
+            "bar/src/lib.rs",
+            r#"include!(concat!(env!("OUT_DIR"), "/greet.rs"));"#,
+        ),
+    ]);
+    shared(&a, "build").run();
+    shared(&b, "build -v")
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+    assert_eq!(report(&b), (3, 0));
+}
+
+#[cargo_test]
+fn build_script_runs_naming_the_checkout_are_not_shared() {
+    let (a, b) = script_checkouts(
+        r##"
+        fn main() {
+            let out = std::env::var("OUT_DIR").unwrap();
+            let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+            std::fs::write(
+                format!("{out}/greet.rs"),
+                format!("pub fn greet() -> &'static str {{ {dir:?} }}"),
+            )
+            .unwrap();
+        }
+        "##,
+    );
+    shared(&a, "build").run();
+    shared(&b, "build -v")
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+    let out = run(&b, "debug");
+    assert!(out.ends_with("b/foo/bar\n"), "{out}");
+}
+
 #[cargo_test]
 fn private_profiles_are_not_shared() {
     let (a, b) = checkouts(&[]);

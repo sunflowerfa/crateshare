@@ -310,6 +310,9 @@ impl Staging {
     /// Stores `content` as output file `name`.
     pub fn add_bytes(&self, name: &str, content: &[u8]) -> io::Result<()> {
         let dst = self.dir.join("files").join(name);
+        if let Some(dir) = dst.parent() {
+            fs::create_dir_all(dir)?;
+        }
         fs::write(&dst, content)?;
         make_read_only(&dst)
     }

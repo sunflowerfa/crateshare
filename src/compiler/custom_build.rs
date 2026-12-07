@@ -365,6 +365,9 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     // NOTE: if you add any profile flags, be sure to update
     // `Profiles::get_profile_run_custom_build` so that those flags get
     // carried over.
+    // cargo-rust: lets the checkouts of a project share the run, see `rust_share`.
+    let share =
+        super::rust_share::ScriptShare::plan(build_runner, unit, &to_exec, &script_out_dir)?;
     let to_exec = to_exec.into_os_string();
     let mut cmd = build_runner.compilation.host_process(to_exec, &unit.pkg)?;
     let debug = unit.profile.debuginfo.is_turned_on();
@@ -595,12 +598,19 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
         }
 
         // And now finally, run the build command itself!
-        state.running(&cmd);
+        let shared = share.and_then(|s| s.start(&cmd));
+        let restored = shared.as_ref().and_then(|s| s.restored().cloned());
+        if restored.is_none() {
+            state.running(&cmd);
+        }
         let timestamp = paths::set_invocation_time(&run_files.root)?;
         let prefix = format!("[{} {}] ", id.name(), id.version());
         let mut log_messages_in_case_of_panic = Vec::new();
         let span = tracing::debug_span!("build_script", process = cmd.to_string());
         let output = span.in_scope(|| {
+            if let Some(restored) = restored {
+                return Ok(restored);
+            }
             cmd.exec_with_streaming(
                 &mut |stdout| {
                     if let Some(error) = stdout.strip_prefix(CARGO_ERROR_SYNTAX) {
@@ -687,6 +697,9 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
         paths::set_file_time_no_err(run_files.stdout, timestamp);
         paths::write(&run_files.stderr, &output.stderr)?;
         paths::write(&run_files.root_output, paths::path2bytes(&script_out_dir)?)?;
+        if let Some(shared) = shared {
+            shared.finish(&cmd, &output);
+        }
         let parsed_output = BuildOutput::parse(
             &output.stdout,
             library_name,

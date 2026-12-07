@@ -217,7 +217,7 @@ class Walk:
             git(origin, "-c", "user.email=walk@test", "-c", "user.name=walk", "commit", "-qam", f"c{i}")
         out = subprocess.run(["git", "rev-list", "HEAD"], cwd=origin, capture_output=True, text=True, check=True)
         self.commits = out.stdout.split()
-        write(self.dir / "shared", ".cargo/config.toml", '[cargo-rust]\nstore = "store"\n')
+        write(self.dir / "shared", ".cargo/config.toml", '[cargo-rust]\nstore = "store"\nbuild-scripts = ["gen", "gen2"]\n')
         self.pairs = []
         for i in range(self.n):
             pair = []
@@ -323,7 +323,7 @@ class Walk:
         shared, stock = self.pairs[i]
         # 同样的源码放进新目录、用新的库从头编：库文件必须逐字节一致
         root = self.dir / "fresh" / f"s{step}"
-        write(root, ".cargo/config.toml", '[cargo-rust]\nstore = "store"\n')
+        write(root, ".cargo/config.toml", '[cargo-rust]\nstore = "store"\nbuild-scripts = ["gen", "gen2"]\n')
         fresh = root / "ws"
         shutil.copytree(shared.path, fresh, ignore=shutil.ignore_patterns("target", ".git"))
         c = Checkout(fresh, True)

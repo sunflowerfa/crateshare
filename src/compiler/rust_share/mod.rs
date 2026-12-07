@@ -38,6 +38,9 @@ use crate::context::ConfigRelativePath;
 use crate::util::{CargoResult, GlobalContext};
 use crate::workspace::{PackageId, Target, Workspace};
 
+mod script;
+pub use script::ScriptShare;
+
 /// The `[cargo-rust]` configuration table.
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -47,6 +50,9 @@ struct Config {
     /// Profiles never stored nor restored. Release builds that ship
     /// should not depend on the store being right.
     private_profiles: Option<Vec<String>>,
+    /// Packages whose build script runs are shared, once reviewed: what a
+    /// build script reads without declaring it is not verified.
+    build_scripts: Option<Vec<String>>,
 }
 
 const DEFAULT_PRIVATE_PROFILES: &[&str] = &["dist"];
@@ -81,6 +87,7 @@ pub struct Session {
     /// sources): they are checked to exist, not hashed.
     immutable: Vec<PathBuf>,
     private_profiles: Vec<String>,
+    build_scripts: Vec<String>,
     index: Mutex<ContentIndex>,
     index_path: PathBuf,
     report_path: PathBuf,
@@ -90,6 +97,8 @@ pub struct Session {
     /// [`cargo_rust_store::UnitRecord`].
     units: Mutex<Units>,
     units_path: PathBuf,
+    /// This build's log of restored units, see [`Session::record`].
+    log_path: PathBuf,
 }
 
 /// What happened to the units of a build, written to
@@ -142,8 +151,9 @@ impl Session {
         let bcx = build_runner.bcx;
         let gctx = bcx.gctx;
         let ws = bcx.ws;
-        // 旧布局里所有依赖共用一个 deps 目录，不能按单元取依赖的产物
-        if !gctx.cli_unstable().build_dir_new_layout {
+        // 旧布局里所有依赖共用一个 deps 目录，不能按单元取依赖的产物；
+        // 细粒度锁下同一档位的构建可以并行，清理旧库恢复的产物时会删到别人正在用的
+        if !gctx.cli_unstable().build_dir_new_layout || gctx.cli_unstable().fine_grain_locking {
             return Ok(None);
         }
         let Some((store_dir, config)) = configured_store(gctx, ws.root(), true)? else {
@@ -201,6 +211,7 @@ impl Session {
         });
         private_profiles.sort();
         let private_dir = build.join("cargo-rust");
+        paths::create_dir_all(&private_dir)?;
         Ok(Some(Session {
             store,
             remap,
@@ -210,6 +221,7 @@ impl Session {
                 home.join("git").join("checkouts"),
             ],
             private_profiles,
+            build_scripts: config.build_scripts.unwrap_or_default(),
             index: Mutex::new(ContentIndex::load(&private_dir.join("index.json"))),
             index_path: private_dir.join("index.json"),
             report_path: private_dir.join("last-build.json"),
@@ -222,6 +234,7 @@ impl Session {
             report: Mutex::new(Report::default()),
             units: Mutex::new(Units::new()),
             units_path: private_dir.join("units.json"),
+            log_path: private_dir.join(format!("units-{}.log", std::process::id())),
             roots,
         }))
     }
@@ -270,16 +283,37 @@ impl Session {
         f(&mut self.report.lock().unwrap());
     }
 
-    fn record(&self, out_dir: &Path, record: UnitRecord) {
+    /// Records where the unit in `out_dir` came from. A unit about to be
+    /// restored is first written to this build's log, so it is found when
+    /// its store is gone even if the build is interrupted; `false` if that
+    /// fails, and the unit must not be restored.
+    fn record(&self, out_dir: &Path, record: UnitRecord) -> bool {
         let Some(rel) = out_dir
             .strip_prefix(self.roots.build())
             .ok()
             .and_then(Path::to_str)
         else {
-            return;
+            return false;
         };
         let rel = rel.replace('\\', "/");
+        if matches!(record.origin, Origin::Restored(_)) {
+            let logged = serde_json::to_vec(&(&rel, &record))
+                .map_err(io::Error::other)
+                .and_then(|mut line| {
+                    line.push(b'\n');
+                    let mut log = fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&self.log_path)?;
+                    io::Write::write_all(&mut log, &line)
+                });
+            if let Err(e) = logged {
+                debug!("cargo-rust: cannot log a restored unit: {e}");
+                return false;
+            }
+        }
         self.units.lock().unwrap().insert(rel, record);
+        true
     }
 
     /// Provenance of a unit built now by this build.
@@ -306,6 +340,9 @@ impl Drop for Session {
             units.extend(mine);
             units.retain(|rel, _| build.join(rel).is_dir());
         });
+        if saved.is_ok() {
+            let _ = fs::remove_file(&self.log_path);
+        }
         if let Err(e) = saved {
             debug!("cargo-rust: cannot save the unit records: {e}");
         }
@@ -726,24 +763,25 @@ impl UnitShare {
             if !self.verify(&entry, rustc) {
                 continue;
             }
+            let m = &entry.manifest;
+            let outputs = m
+                .files
+                .iter()
+                .filter(|(name, _)| m.dep_info.as_ref() != Some(name));
+            let record = UnitRecord {
+                outputs: outputs.cloned().collect(),
+                deps: deps.to_vec(),
+                entry: Some(entry.dir.to_string_lossy().into_owned()),
+                provenance: m.provenance.clone(),
+                origin: Origin::Restored(session.store.id().to_owned()),
+            };
+            // 记不下来源就不恢复：清库后找不到它，会一直用下去
+            if !session.record(&self.out_dir, record) {
+                return None;
+            }
             match self.restore_entry(&entry) {
                 Ok(replay) => {
                     session.count(|r| r.restored += 1);
-                    let m = &entry.manifest;
-                    let outputs = m
-                        .files
-                        .iter()
-                        .filter(|(name, _)| m.dep_info.as_ref() != Some(name));
-                    session.record(
-                        &self.out_dir,
-                        UnitRecord {
-                            outputs: outputs.cloned().collect(),
-                            deps: deps.to_vec(),
-                            entry: Some(entry.dir.to_string_lossy().into_owned()),
-                            provenance: m.provenance.clone(),
-                            origin: Origin::Restored(session.store.id().to_owned()),
-                        },
-                    );
                     debug!("cargo-rust: restored {}", entry.dir.display());
                     return Some(replay);
                 }
@@ -944,6 +982,15 @@ impl Started {
         );
     }
 
+    /// Whether one of the unit's outputs holds `text`.
+    fn outputs_contain(&self, text: &str) -> bool {
+        let share = &self.share;
+        share.outputs.iter().any(|(name, _)| {
+            fs::read(share.out_dir.join(name))
+                .is_ok_and(|bytes| memchr::memmem::find(&bytes, text.as_bytes()).is_some())
+        })
+    }
+
     /// The unit's record once stored, or why it is not stored.
     fn publish(
         self,
@@ -1013,11 +1060,11 @@ impl Started {
             .then(|| roots.checkout().to_string_lossy().into_owned());
         let mut env = Vec::new();
         for (name, value) in &info.env {
-            // 嵌进产物的路径只对这个副本有效，例如 `CARGO_TARGET_TMPDIR`；`OUT_DIR`
-            // 几乎只在编译期给 `include!` 用，读到的文件已按内容核对
-            let binds = value.as_deref().is_some_and(|v| {
-                roots.names_checkout(v) || (name != "OUT_DIR" && roots.normalize(v) != v)
-            });
+            // 读到的路径真写进了产物（`env!` 当字符串用），产物只对这个副本有效；
+            // 只在编译期拼 `include!` 路径用的不算，读到的文件已按内容核对
+            let binds = value
+                .as_deref()
+                .is_some_and(|v| roots.normalize(v) != v && self.outputs_contain(v));
             if binds {
                 bound = Some(roots.checkout().to_string_lossy().into_owned());
             }
@@ -1174,7 +1221,8 @@ fn checkout_root(bcx: &BuildContext<'_, '_>) -> Option<PathBuf> {
 ///
 /// Called before cargo checks which units are fresh, so it also makes
 /// cargo rebuild the units restored from a store that is gone, see
-/// [`forget_stale_restores`].
+/// [`forget_stale_restores`]. The root is found by [`checkout_root`], with
+/// its exception.
 pub fn metadata_root(bcx: &BuildContext<'_, '_>) -> PathBuf {
     let ws_root = bcx.ws.root();
     if let Some((ws, root)) = &*METADATA_ROOT.lock().unwrap() {
@@ -1197,6 +1245,24 @@ pub fn metadata_root(bcx: &BuildContext<'_, '_>) -> PathBuf {
 
 static METADATA_ROOT: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
 
+/// Adds the units of a restore log, see [`Session::record`], to `units` and
+/// removes the log. The log is renamed first, so a build still writing it
+/// starts a new one instead of losing what it writes meanwhile.
+fn merge_log(log: &Path, units: &mut Units) {
+    let taken = log.with_extension(format!("merging-{}", std::process::id()));
+    if fs::rename(log, &taken).is_err() {
+        return;
+    }
+    if let Ok(text) = fs::read_to_string(&taken) {
+        for line in text.lines() {
+            if let Ok((rel, record)) = serde_json::from_str::<(String, UnitRecord)>(line) {
+                units.insert(rel, record);
+            }
+        }
+    }
+    let _ = fs::remove_file(&taken);
+}
+
 /// Removes the outputs of the units of this build directory restored from a
 /// store that is gone (emptied by `cargo rust clear`, of an older format, or
 /// no longer configured), so cargo restores them again or compiles them.
@@ -1207,14 +1273,28 @@ static METADATA_ROOT: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
 /// next build, and is used as it is, with a warning.
 fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
     let build = bcx.ws.build_dir().into_path_unlocked();
-    let path = build.join("cargo-rust").join("units.json");
-    if !path.exists() {
+    let private = build.join("cargo-rust");
+    let path = private.join("units.json");
+    // 中断的构建留下的恢复日志（见 `Session::record`）也要看
+    let logs: Vec<PathBuf> = fs::read_dir(&private)
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(OsStr::to_str)
+                        .is_some_and(|n| n.starts_with("units-") && n.ends_with(".log"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if (!path.exists() && logs.is_empty()) || bcx.gctx.cli_unstable().fine_grain_locking {
         return;
     }
     // 只动这次构建的档位、目标目录：别的档位可能正在并行构建，由它自己的构建来清
     let profile = bcx.profiles.get_dir_name();
     let mut dirs = vec![profile.to_string()];
-    for kind in &bcx.build_config.requested_kinds {
+    for kind in &bcx.all_kinds {
         if !kind.is_host() {
             dirs.push(format!("{}/{profile}", bcx.target_data.short_name(kind)));
         }
@@ -1227,6 +1307,9 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
     };
     let current = store_dir.and_then(Store::id_of);
     let kept = update_units(&path, |units| {
+        for log in &logs {
+            merge_log(log, units);
+        }
         let mut kept = Vec::new();
         units.retain(|rel, record| {
             if !ours(rel) {
