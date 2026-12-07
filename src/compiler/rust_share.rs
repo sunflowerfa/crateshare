@@ -31,7 +31,9 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use crate::compiler::build_runner::OutputFile;
-use crate::compiler::{BuildRunner, CompileMode, Executor, FileFlavor, Unit, fingerprint};
+use crate::compiler::{
+    BuildRunner, CompileMode, CrateType, Executor, FileFlavor, Unit, fingerprint,
+};
 use crate::context::ConfigRelativePath;
 use crate::util::{CargoResult, GlobalContext};
 use crate::workspace::{PackageId, Target, Workspace};
@@ -337,6 +339,9 @@ pub struct UnitShare {
     dep_info: String,
     /// For a path package, the files of the package this target may read.
     package_files: Option<(PathBuf, Vec<PathBuf>)>,
+    /// Whether the outputs name their own path: a dynamic library records
+    /// it as its install name on macOS, which programs linking it load it by.
+    names_itself: bool,
 }
 
 /// What rustc printed when it built a restored unit, to print again.
@@ -419,7 +424,13 @@ impl UnitShare {
         } else {
             None
         };
+        let names_itself = unit
+            .target
+            .rustc_crate_types()
+            .iter()
+            .any(|t| matches!(t, CrateType::Dylib | CrateType::Cdylib));
         Ok(Some(UnitShare {
+            names_itself,
             session,
             out_dir: out_dir.to_path_buf(),
             outputs: names,
@@ -987,7 +998,10 @@ impl Started {
             return Ok(Err("inputs changed while compiling"));
         }
 
-        let mut bound = None;
+        // 过程宏的 dylib 也带着自己的路径，但 rustc 按文件路径加载它，不必绑定
+        let mut bound = share
+            .names_itself
+            .then(|| roots.checkout().to_string_lossy().into_owned());
         let mut env = Vec::new();
         for (name, value) in &info.env {
             // 嵌进产物的路径只对这个副本有效，例如 `CARGO_TARGET_TMPDIR`；`OUT_DIR`

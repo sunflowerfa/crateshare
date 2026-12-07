@@ -72,7 +72,14 @@ not stored.
   diagnostics, panics and debug info (`--remap-path-prefix`).
 - On macOS with unpacked debug info, the debug info of a restored program
   points to the objects of the checkout that built it.
+- Dynamic libraries (`dylib`, `cdylib`) record their own path on macOS,
+  where programs linking them look for them, so they are only restored in
+  the checkout that built them. Procedural macros record it too but are
+  loaded by rustc by path, so they are shared; the copy in another checkout
+  names the path of the checkout that built it.
 - Debug info in a directory (`.dSYM`) is not stored.
 - Files a build script or a procedural macro reads without telling rustc
-  are only covered when they belong to the package being compiled.
+  are only covered when they belong to the package being compiled, and
+  environment variables they read without telling rustc are not covered,
+  as with Cargo, which does not rebuild when they change either.
 - Build scripts run in every checkout.

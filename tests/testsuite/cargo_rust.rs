@@ -165,6 +165,18 @@ fn build_paths_bind_units() {
 }
 
 #[cargo_test]
+fn dynamic_libraries_bind_units() {
+    // macOS 把动态库自己的路径写进 install name，链接它的程序按这个路径找
+    let manifest = format!("{BAR_MANIFEST}\n[lib]\ncrate-type = [\"rlib\", \"cdylib\"]\n");
+    let (a, b) = checkouts(&[("bar/Cargo.toml", &manifest)]);
+    shared(&a, "build").run();
+    shared(&b, "build").run();
+    // 库在 b 自己编；它的 rlib 和 a 编的一样，程序照样从 a 恢复
+    assert_eq!(report(&b), (1, 1));
+    assert_eq!(run(&b, "debug"), "hello\n");
+}
+
+#[cargo_test]
 fn inputs_outside_the_package_are_verified() {
     let (a, b) = checkouts(&[
         (
