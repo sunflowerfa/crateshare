@@ -1428,7 +1428,10 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
             let _ = fs::remove_file(log);
         }
         for log in partly {
-            let _ = fs::rename(log, log.with_extension("log.unreadable"));
+            // 改不了名就删掉：留着会被再合并一次
+            if fs::rename(log, log.with_extension("log.unreadable")).is_err() {
+                let _ = fs::remove_file(log);
+            }
             unread.push(log.display().to_string());
         }
         Ok(kept)

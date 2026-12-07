@@ -53,6 +53,7 @@ const TOOL_ENV: &[&str] = &[
     "RANLIBFLAGS",
     "NM",
     "CRATE_CC_NO_DEFAULTS",
+    "CROSS_COMPILE",
     "SDKROOT",
     "DEVELOPER_DIR",
     "PKG_CONFIG",
@@ -397,7 +398,18 @@ impl ScriptShare {
                     return Some(output);
                 }
                 // 换下一个条目；都不行就照常运行，OUT_DIR 没有动过
-                Err(e) => debug!("cargo-rust: cannot restore {}: {e}", entry.dir.display()),
+                Err(RestoreFailed::Untouched(e)) => {
+                    debug!("cargo-rust: cannot restore {}: {e}", entry.dir.display())
+                }
+                // 旧的 OUT_DIR 挪不回去了：留着备份，不再试别的条目（下一次会先清掉备份所在的位置）
+                Err(RestoreFailed::Displaced(e, aside)) => {
+                    debug!(
+                        "cargo-rust: cannot restore {}: {e}; the previous OUT_DIR is in {}",
+                        entry.dir.display(),
+                        aside.display()
+                    );
+                    return None;
+                }
             }
         }
         None
@@ -505,7 +517,7 @@ impl ScriptShare {
 
     /// Replaces `OUT_DIR` with clones of the files of `entry`, checking each
     /// against the content hash the entry lists.
-    fn restore_entry(&self, entry: &Entry) -> io::Result<Output> {
+    fn restore_entry(&self, entry: &Entry) -> Result<Output, RestoreFailed> {
         let session = &self.session;
         let m = &entry.manifest;
         // 先在旁边的临时目录里恢复并核对，全对了再整个换掉 OUT_DIR：
@@ -527,34 +539,43 @@ impl ScriptShare {
                 }
                 keys.push((name, key, hashed_at));
             }
-            // 替换可以回滚：旧目录先挪到一边，新目录改名失败就挪回去
-            let aside = self
-                .unit_dir
-                .join(format!("out.replaced-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&aside);
-            let moved = match fs::rename(&self.out_dir, &aside) {
-                Ok(()) => true,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-                Err(e) => return Err(e),
-            };
-            if let Err(e) = fs::rename(&staged, &self.out_dir) {
-                if moved {
-                    fs::rename(&aside, &self.out_dir)?;
-                }
-                return Err(e);
-            }
-            if moved {
-                let _ = fs::remove_dir_all(&aside);
-            }
             Ok(keys)
         })();
         let keys = match filled {
             Ok(keys) => keys,
             Err(e) => {
                 let _ = fs::remove_dir_all(&staged);
-                return Err(e);
+                return Err(RestoreFailed::Untouched(e));
             }
         };
+        // 替换可以回滚：旧目录先挪到一边，新目录改名失败就挪回去；挪不回去时留着备份并停下
+        let aside = self
+            .unit_dir
+            .join(format!("out.replaced-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&aside);
+        let moved = match fs::rename(&self.out_dir, &aside) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staged);
+                return Err(RestoreFailed::Untouched(e));
+            }
+        };
+        if let Err(e) = fs::rename(&staged, &self.out_dir) {
+            let _ = fs::remove_dir_all(&staged);
+            if moved {
+                if let Err(back) = fs::rename(&aside, &self.out_dir) {
+                    return Err(RestoreFailed::Displaced(
+                        io::Error::other(format!("{e}; moving it back: {back}")),
+                        aside,
+                    ));
+                }
+            }
+            return Err(RestoreFailed::Untouched(e));
+        }
+        if moved {
+            let _ = fs::remove_dir_all(&aside);
+        }
         // 已经换好了：记不进内容索引只是下次要重新算哈希，不算恢复失败
         let mut index = session.index.lock().unwrap();
         for (name, key, hashed_at) in keys {
@@ -819,6 +840,15 @@ impl ScriptStarted {
         session.record(&share.unit_dir, record);
         Ok(Ok(new))
     }
+}
+
+/// Why a stored run could not be restored.
+enum RestoreFailed {
+    /// `OUT_DIR` is as it was: another entry may be tried.
+    Untouched(io::Error),
+    /// `OUT_DIR` was moved aside, to this directory, and could not be moved
+    /// back: nothing more is tried, so that it is kept.
+    Displaced(io::Error, PathBuf),
 }
 
 /// Every directory below `dir`.

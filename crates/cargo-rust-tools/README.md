@@ -65,7 +65,7 @@ A build script runs in every checkout unless its package is listed in
 version read. A listed package's run is stored and restored like a
 compiled unit. It is keyed by the script, the package, the environment
 Cargo gives the script, the inherited variables a C toolchain is found and
-configured by (`PATH`, `CC`, `AR`, `ARFLAGS`, `CFLAGS`, `SDKROOT`, ... with
+configured by (`PATH`, `CC`, `AR`, `ARFLAGS`, `CFLAGS`, `CROSS_COMPILE`, `SDKROOT`, ... with
 their `HOST_`, `TARGET_` and per-target forms), and what the C and C++
 compilers the `cc` crate would pick report with `--version` (and for macOS
 targets, the version and build of the SDK `SDKROOT` names, or of the
@@ -82,7 +82,8 @@ list; a declared directory is compared by the names and contents of its
 files and its empty directories. Restoring fills a directory beside
 `OUT_DIR`, checks every file, then swaps it in, moving `OUT_DIR` back if
 the swap fails; a restore that fails leaves `OUT_DIR` as it was, and the
-script runs. List a package
+script runs. Should moving it back fail too, it is kept beside, as
+`out.replaced-<pid>`, nothing else is restored, and the script runs. List a package
 only after reading its script: what it reads without declaring it (other
 files, the network, other variables, programs on the system) is not
 verified.
@@ -120,9 +121,10 @@ removed, with a warning when that alone is above the limit. Right before
 removing an entry it checks again that no build holds its unit and that it
 was not used meanwhile; a build that starts using it after that check
 restores nothing from it and compiles instead. When a registration cannot
-be read, `gc` removes nothing. The registration of a removed build
+be read, `gc` removes nothing, old formats included. The registration of a removed build
 directory is dropped once its entries are dealt with. One `gc` runs at a
-time; `-n` writes nothing. Stores of older formats, never read again, are
+time, holding a lock in the store directory; `-n` takes no lock and
+writes nothing. Stores of older formats, never read again, are
 listed, and removed only with `--old-formats`. When `cargo-rust` is
 installed, a build that shared units starts `gc` in the background at its
 end, once a day.
@@ -159,7 +161,8 @@ not stored.
 - Build scripts of packages not listed in `build-scripts` run in every
   checkout.
 - A log of restored units that cannot be read is kept, with a warning; one
-  read in part is merged once and kept as `*.log.unreadable`. The units
+  read in part is merged once and kept as `*.log.unreadable` (removed when
+  it cannot be renamed). The units
   whose lines cannot be read may not be rebuilt when their store is
   emptied.
 - With `-Zfine-grain-locking`, nothing is shared and units restored before

@@ -180,54 +180,25 @@ pub fn gc(
         lower_priority();
     }
     let now = now();
-    let root = dir.join(format!("v{}", cargo_rust_store::FORMAT));
-    // 预览不新建任何东西：还没建好的库就当空的
-    let built = ["id", "units", "tmp"].iter().all(|n| root.join(n).exists());
-    let store = if built {
-        Some(Store::open(dir).map_err(|e| format!("cannot open `{}`: {e}", dir.display()))?)
-    } else {
-        None
-    };
-    // 同一时间只跑一个：每天的自动清理可能由几个构建同时触发
-    let _gc_lock = match (&store, dry_run) {
-        (Some(store), false) => {
-            let lock = fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(store.root().join("gc.lock"))
-                .map_err(|e| e.to_string())?;
-            if lock.try_lock().is_err() {
-                say("another `cargo rust gc` is running".to_owned());
-                return Ok(());
-            }
-            Some(lock)
-        }
-        _ => None,
-    };
-    // 旧格式的库只在明确要求时删：自动清理不删不是这一版写的目录
-    for old in older_formats(dir) {
-        if old_formats && !dry_run {
-            match remove_tree(&old) {
-                Ok(()) => say(format!(
-                    "removed the store of an older format, `{}`",
-                    old.display()
-                )),
-                Err(e) => say(format!("cannot remove `{}`: {e}", old.display())),
-            }
-        } else {
-            say(format!(
-                "`{}` is a store of an older format, never read again; remove it with \
-                 `cargo rust gc --old-formats`",
-                old.display()
-            ));
-        }
-    }
-    let Some(store) = store else {
+    // 只看已有的库，不新建任何东西
+    let Some(store) = Store::open_existing(dir) else {
+        list_or_remove_old_formats(dir, dry_run, old_formats, false, &say)?;
         say(format!("{} is empty", dir.display()));
         return Ok(());
     };
-    let entries = list_entries(&store);
+    // 同一时间只跑一个：每天的自动清理可能由几个构建同时触发。锁放在库目录这一级，
+    // 只有旧格式库时也锁得住；预览不加锁、不写任何文件
+    let _gc_lock = if dry_run {
+        None
+    } else {
+        match lock_gc(dir)? {
+            Some(lock) => Some(lock),
+            None => {
+                say("another `cargo rust gc` is running".to_owned());
+                return Ok(());
+            }
+        }
+    };
     let Some(registered) = store.checkouts() else {
         // 有登记读不出来：不知道哪些条目在用，这次什么都不删
         eprintln_warning(&format!(
@@ -236,6 +207,8 @@ pub fn gc(
         ));
         return Ok(());
     };
+    list_or_remove_old_formats(dir, dry_run, old_formats, true, &say)?;
+    let entries = list_entries(&store);
     let checkouts = registered
         .into_iter()
         .map(|(file, used)| {
@@ -502,6 +475,66 @@ fn remove_entry(store: &Store, rel: &str, planned_at: u64) -> io::Result<Option<
         let _ = fs::remove_dir(&entries);
     }
     Ok(Some(bytes))
+}
+
+/// Takes the lock of `gc` in the store directory: `None` when another
+/// `gc` holds it.
+fn lock_gc(dir: &Path) -> Result<Option<fs::File>> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("gc.lock"))
+        .map_err(|e| e.to_string())?;
+    Ok(lock.try_lock().is_ok().then_some(lock))
+}
+
+/// Lists the stores of older formats in `dir`, or removes them when asked
+/// and not previewing, holding the lock of `gc` (taken here unless
+/// `locked`).
+fn list_or_remove_old_formats(
+    dir: &Path,
+    dry_run: bool,
+    remove: bool,
+    locked: bool,
+    say: &dyn Fn(String),
+) -> Result<()> {
+    let old = older_formats(dir);
+    if old.is_empty() {
+        return Ok(());
+    }
+    if !remove || dry_run {
+        for path in old {
+            say(format!(
+                "`{}` is a store of an older format, never read again; remove it with \
+                 `cargo rust gc --old-formats`",
+                path.display()
+            ));
+        }
+        return Ok(());
+    }
+    // 同一进程里再锁同一个文件也会失败：调用方拿着锁时不再拿
+    let _lock = if locked {
+        None
+    } else {
+        match lock_gc(dir)? {
+            Some(lock) => Some(lock),
+            None => {
+                say("another `cargo rust gc` is running".to_owned());
+                return Ok(());
+            }
+        }
+    };
+    for path in old {
+        match remove_tree(&path) {
+            Ok(()) => say(format!(
+                "removed the store of an older format, `{}`",
+                path.display()
+            )),
+            Err(e) => say(format!("cannot remove `{}`: {e}", path.display())),
+        }
+    }
+    Ok(())
 }
 
 /// The stores of older formats in `dir`: directories `v<N>` holding only

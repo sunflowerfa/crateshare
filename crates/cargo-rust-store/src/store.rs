@@ -78,6 +78,17 @@ impl Store {
         Ok(store)
     }
 
+    /// Opens the store in `dir` without creating or changing anything:
+    /// `None` when there is no store there.
+    pub fn open_existing(dir: &Path) -> Option<Store> {
+        let root = dir.join(format!("v{}", crate::FORMAT));
+        if !root.join("units").is_dir() {
+            return None;
+        }
+        let id = read_id(&root.join("id")).ok()?;
+        Some(Store { root, id })
+    }
+
     /// The id of the store in `dir`, if there is one, without creating it.
     pub fn id_of(dir: &Path) -> Option<String> {
         read_id(&dir.join(format!("v{}", crate::FORMAT)).join("id")).ok()
