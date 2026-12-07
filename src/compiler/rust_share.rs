@@ -32,7 +32,7 @@ use tracing::debug;
 
 use crate::compiler::build_runner::OutputFile;
 use crate::compiler::{
-    BuildRunner, CompileMode, CrateType, Executor, FileFlavor, Unit, fingerprint,
+    BuildContext, BuildRunner, CompileMode, CrateType, Executor, FileFlavor, Unit, fingerprint,
 };
 use crate::context::ConfigRelativePath;
 use crate::util::{CargoResult, GlobalContext};
@@ -150,19 +150,9 @@ impl Session {
             return Ok(None);
         };
 
-        // 根目录：工作区根与全部路径依赖的最近共同上级，按字面比较，不解软链
-        let mut checkout = ws.root().to_path_buf();
-        for unit in bcx.unit_graph.keys() {
-            if !unit.pkg.package_id().source_id().is_path() {
-                continue;
-            }
-            while !unit.pkg.root().starts_with(&checkout) {
-                match checkout.parent() {
-                    Some(p) => checkout = p.to_path_buf(),
-                    None => return Ok(None),
-                }
-            }
-        }
+        let Some(checkout) = checkout_root(bcx) else {
+            return Ok(None);
+        };
         let Some(roots) = Roots::new(&checkout, build) else {
             return Ok(None);
         };
@@ -1122,6 +1112,57 @@ fn configured_store(
         },
     };
     Ok(Some((dir, config)))
+}
+
+/// The checkout root: the nearest directory holding the workspace and every
+/// path dependency, compared as written, without resolving links.
+fn checkout_root(bcx: &BuildContext<'_, '_>) -> Option<PathBuf> {
+    let mut checkout = bcx.ws.root().to_path_buf();
+    for unit in bcx.unit_graph.keys() {
+        if !unit.pkg.package_id().source_id().is_path() {
+            continue;
+        }
+        while !unit.pkg.root().starts_with(&checkout) {
+            checkout = checkout.parent()?.to_path_buf();
+        }
+    }
+    // 一路退到根目录说明路径依赖散在各处，不算一个副本
+    checkout.parent().is_some().then_some(checkout)
+}
+
+/// The directory path packages are hashed relative to in their metadata
+/// (`-C metadata`, unit directory names). Cargo hashes the path of a
+/// package outside the workspace in full, so a sibling repository gets
+/// other metadata in every checkout, and so does everything depending on
+/// it. With a store configured, the checkout root is used instead; this
+/// depends on the configuration only, so every command of a checkout agrees.
+pub fn metadata_root(bcx: &BuildContext<'_, '_>) -> PathBuf {
+    let ws_root = bcx.ws.root();
+    if let Some((ws, root)) = &*METADATA_ROOT.lock().unwrap() {
+        if ws == ws_root {
+            return root.clone();
+        }
+    }
+    let shared = bcx.gctx.cli_unstable().build_dir_new_layout
+        && matches!(configured_store(bcx.gctx, ws_root), Ok(Some(_)));
+    let root = shared
+        .then(|| checkout_root(bcx))
+        .flatten()
+        .unwrap_or_else(|| ws_root.to_path_buf());
+    *METADATA_ROOT.lock().unwrap() = Some((ws_root.to_path_buf(), root.clone()));
+    root
+}
+
+static METADATA_ROOT: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
+
+/// [`metadata_root`] as computed for the build of the workspace at
+/// `ws_root`, where the build context is out of reach; computing the
+/// metadata of the build's units comes first.
+pub fn metadata_root_of(ws_root: &Path) -> PathBuf {
+    match &*METADATA_ROOT.lock().unwrap() {
+        Some((ws, root)) if ws == ws_root => root.clone(),
+        _ => ws_root.to_path_buf(),
+    }
 }
 
 /// Run at the end of `cargo clean`, which only removes this checkout's

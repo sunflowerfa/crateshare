@@ -13,6 +13,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::hash::Key;
 use crate::manifest::Manifest;
@@ -86,15 +87,28 @@ impl Store {
         entries
     }
 
-    /// Starts writing an entry.
+    /// Starts writing an entry, in a directory no other build writes to.
     pub fn stage(&self) -> io::Result<Staging> {
-        let dir = self.root.join("tmp").join(format!(
-            "{}-{}",
-            std::process::id(),
-            crate::stat::now_nanos()
-        ));
-        fs::create_dir_all(dir.join("files"))?;
-        Ok(Staging { dir })
+        // 同一进程里几个单元可能在同一微秒入库：名字带计数，目录用 create_dir 原子地占住
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let tmp = self.root.join("tmp");
+        loop {
+            let dir = tmp.join(format!(
+                "{}-{}-{}",
+                std::process::id(),
+                crate::stat::now_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&dir) {
+                Ok(()) => {
+                    fs::create_dir(dir.join("files"))?;
+                    return Ok(Staging { dir });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir_all(&tmp)?,
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Writes `manifest` into `staging` and moves it into place as the entry
@@ -327,6 +341,31 @@ mod tests {
         entry.restore_file("libx.rlib", &out).unwrap();
         assert_eq!(fs::read(&out).unwrap(), b"rlib");
         assert!(!fs::metadata(&out).unwrap().permissions().readonly());
+    }
+
+    #[test]
+    fn concurrent_stagings_are_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    let store = Store::open(&root).unwrap();
+                    (0..200)
+                        .map(|_| store.stage().unwrap().dir)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut all: Vec<PathBuf> = threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect();
+        let n = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), n);
     }
 
     #[test]

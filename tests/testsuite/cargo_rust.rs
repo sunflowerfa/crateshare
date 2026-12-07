@@ -93,6 +93,64 @@ fn restores_units_built_in_another_checkout() {
 }
 
 #[cargo_test]
+fn sibling_repositories_are_shared() {
+    // 工作区在 app/，路径依赖在工作区外的 engine/：metadata 要按副本根算
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\n",
+    )
+    .unwrap();
+    let make = |dir: &str| {
+        project_in(dir)
+            .file(
+                "app/Cargo.toml",
+                r#"
+                [workspace]
+
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                engine = { path = "../engine" }
+                "#,
+            )
+            .file(
+                "app/src/main.rs",
+                r#"fn main() { println!("{}", engine::name()); }"#,
+            )
+            .file(
+                "engine/Cargo.toml",
+                &format!("[workspace]\n{}", BAR_MANIFEST.replace("bar", "engine")),
+            )
+            .file(
+                "engine/src/lib.rs",
+                r#"pub fn name() -> &'static str { "engine" }"#,
+            )
+            .build()
+    };
+    let (a, b) = (make("a"), make("b"));
+    let app_report = |p: &Project| {
+        let text =
+            fs::read_to_string(p.root().join("app/target/cargo-rust/last-build.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        (
+            v["restored"].as_u64().unwrap(),
+            v["published"].as_u64().unwrap(),
+        )
+    };
+    for p in [&a, &b] {
+        let mut e = p.cargo("build");
+        e.cwd(p.root().join("app")).env("CARGO_RUST", "1").run();
+    }
+    assert_eq!(app_report(&a), (0, 2));
+    assert_eq!(app_report(&b), (2, 0));
+}
+
+#[cargo_test]
 fn edits_rebuild_and_reverts_restore() {
     let (a, b) = checkouts(&[]);
     shared(&a, "build").run();

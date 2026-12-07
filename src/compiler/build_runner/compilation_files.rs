@@ -208,7 +208,9 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
     /// Gets the short hash based only on the `PackageId`.
     /// Used for the metadata when `c_extra_filename` returns `None`.
     fn target_short_hash(&self, unit: &Unit) -> String {
-        let hashable = unit.pkg.package_id().stable_hash(self.ws.root());
+        // cargo-rust: the same in every checkout, see `rust_share::metadata_root`.
+        let root = crate::compiler::rust_share::metadata_root_of(self.ws.root());
+        let hashable = unit.pkg.package_id().stable_hash(&root);
         util::short_hash(&(METADATA_VERSION, hashable))
     }
 
@@ -758,13 +760,16 @@ fn compute_metadata(
 
     METADATA_VERSION.hash(&mut shared_hasher);
 
+    let metadata_root;
     let ws_root = if unit.is_std {
         // SourceId for stdlib crates is an absolute path inside the sysroot.
         // Pass the sysroot as workspace root so that we hash a relative path.
         // This avoids the metadata hash changing depending on where the user installed rustc.
         &bcx.target_data.get_info(unit.kind).unwrap().sysroot
     } else {
-        bcx.ws.root()
+        // cargo-rust: the same in every checkout, see `rust_share::metadata_root`.
+        metadata_root = crate::compiler::rust_share::metadata_root(bcx);
+        &metadata_root
     };
 
     // Unique metadata per (name, source, version) triple. This'll allow us
