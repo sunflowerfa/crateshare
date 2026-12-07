@@ -1317,34 +1317,48 @@ impl UnitShare {
     }
 }
 
-/// Runs rustc for a unit like [`Executor::exec`], through the unit's
-/// [`Started`] if it has one: prints what rustc printed for a restored unit
-/// instead of running it, and records what it prints otherwise.
 /// Puts back the outputs a killed `cargo rust warm` left aside in one of
-/// the profile directories `dirs` of this build, see
-/// [`cargo_rust_store::warm`]. Called before cargo checks which units are
-/// fresh, holding the locks of those directories, so no `warm` is between
-/// moving outputs aside and putting them back there. Those of another
-/// profile are left to its builds, or to the next `warm`.
-fn recover_warm(bcx: &BuildContext<'_, '_>, build: &Path, dirs: &[String], path: &Path) {
-    let Some(journal) = Journal::read(path) else {
-        return;
+/// the profile directories of this build, see [`cargo_rust_store::warm`].
+/// Called once cargo holds the locks of those directories, so no `warm` is
+/// between moving outputs aside and putting them back there, and before it
+/// checks which units are fresh. When they can be neither put back nor
+/// removed, the build stops: what rustc left must not be taken for fresh.
+/// Those of another profile are left to its builds, or to the next `warm`.
+pub fn recover_warm(build_runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
+    let bcx = build_runner.bcx;
+    let build = bcx.ws.build_dir().into_path_unlocked();
+    let path = build.join("cargo-rust").join("warm-journal");
+    let Some(journal) = Journal::read(&path) else {
+        return Ok(());
     };
     let lock = Path::new(&journal.lock);
-    if !dirs
+    if !profile_dirs(bcx)
         .iter()
         .any(|d| build.join(d).join(".cargo-build-lock") == lock)
     {
-        return;
+        return Ok(());
     }
-    // 放不回去就把这个单元的输出全删掉，让它重编，不能拿 rustc 写了一半的去判断新鲜度
-    if !journal.recover(path) && !journal.discard(path) {
-        let _ = bcx.gctx.shell().warn(format!(
-            "cargo-rust: cannot put back or remove the outputs `cargo rust warm` moved aside in \
-             `{}`; run `cargo clean`",
+    // 放不回去就把这个单元的输出全删掉，让它重编
+    if !journal.recover(&path) && !journal.discard(&path) {
+        anyhow::bail!(
+            "cargo-rust: cannot put back, nor remove, the outputs a background \
+             `cargo rust warm` moved aside in `{}`; remove that directory and build again",
             journal.out_dir.display()
-        ));
+        );
     }
+    Ok(())
+}
+
+/// The profile directories of this build, relative to the build directory.
+fn profile_dirs(bcx: &BuildContext<'_, '_>) -> Vec<String> {
+    let profile = bcx.profiles.get_dir_name();
+    let mut dirs = vec![profile.to_string()];
+    for kind in &bcx.all_kinds {
+        if !kind.is_host() {
+            dirs.push(format!("{}/{profile}", bcx.target_data.short_name(kind)));
+        }
+    }
+    dirs
 }
 
 /// Marks the directory of `unit` used by this build, fresh or not:
@@ -1362,6 +1376,9 @@ pub fn mark_used(build_runner: &BuildRunner<'_, '_>, unit: &Unit) {
     }
 }
 
+/// Runs rustc for a unit like [`Executor::exec`], through the unit's
+/// [`Started`] if it has one: prints what rustc printed for a restored unit
+/// instead of running it, and records what it prints otherwise.
 pub fn runner<'a>(started: Option<&'a Started>, inner: &'a dyn Executor) -> Runner<'a> {
     Runner { started, inner }
 }
@@ -1772,14 +1789,7 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
         })
         .unwrap_or_default();
     // 只动这次构建的档位、目标目录：别的档位可能正在并行构建，由它自己的构建来清
-    let profile = bcx.profiles.get_dir_name();
-    let mut dirs = vec![profile.to_string()];
-    for kind in &bcx.all_kinds {
-        if !kind.is_host() {
-            dirs.push(format!("{}/{profile}", bcx.target_data.short_name(kind)));
-        }
-    }
-    recover_warm(bcx, &build, &dirs, &private.join("warm-journal"));
+    let dirs = profile_dirs(bcx);
     if let Some(store) = store_dir
         .filter(|d| d.exists())
         .and_then(|d| Store::open(d).ok())

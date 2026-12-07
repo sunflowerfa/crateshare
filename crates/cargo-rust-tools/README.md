@@ -149,8 +149,9 @@ the rustc it started ends too. Then the next build of that profile, which
 takes the same lock, first puts every output back from the journal
 `warm` wrote and removes what rustc wrote, whole or not; when an output
 cannot be put back, it removes every output of the crate, which is then
-compiled again. The next `warm` does the same, reading the journal again
-once it holds the lock. Crates compiled through a wrapper, or whose rustc
+compiled again, and when they cannot be removed either, the build stops
+with an error naming the directory. The next `warm` does the same,
+reading the journal again once it holds the lock. Crates compiled through a wrapper, or whose rustc
 invocation names other files to write (`-o`, `--emit` paths, linker
 arguments, `save-temps`), are not warmed. The first edit then compiles
 incrementally (in a 22-crate workspace: 54 s without the cache, 6.8 s
@@ -159,8 +160,11 @@ crates listed while it runs too; a crate built again meanwhile is
 skipped. A build about to start in a checkout that was warmed leaves
 `warm.stop` (the launcher, when it finds the build directory from the
 current directory or `CARGO_TARGET_DIR`); a `warm` that started before
-gives up the crate being compiled, with every process rustc started, and
-what is left is warmed after that build. Only stops left after a `warm`
+gives up the crate being compiled: it kills the process group of rustc
+and puts the outputs back once the group is gone, or, when it cannot tell
+within five seconds, leaves them to the build, which gets the lock only
+when the processes holding it have ended. What is left is warmed after
+that build. Only stops left after a `warm`
 started count, by their time, and none are removed. It waits two seconds
 before the first crate, so that a build run right after the one that
 started it takes the lock first. On Windows, a `warm` killed would not

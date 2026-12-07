@@ -69,6 +69,10 @@ impl Stop {
 }
 
 pub fn warm(build: &Path) -> Result<()> {
+    // Windows 上被强杀的 warm 不会让 rustc 拿着锁：不预热，也不重放旧清单
+    if cfg!(not(unix)) {
+        return Ok(());
+    }
     let since = SystemTime::now();
     let dir = build.join("cargo-rust");
     let queue = dir.join("warm");
@@ -159,21 +163,35 @@ fn warm_unit(unit: &WarmUnit, journal_path: &Path, stop: &Stop) -> Done {
             return Done::Skipped;
         }
     }
-    let Some(stopped) = run(unit, stop, &build_lock) else {
-        journal.recover(journal_path);
-        return Done::Skipped;
+    let done = match run(unit, stop, &build_lock) {
+        Ran::NotRun => Done::Skipped,
+        Ran::Finished => Done::Warmed,
+        Ran::Stopped => Done::Stopped,
+        // 不能确定 rustc 起的进程都退出了：不放回，留给之后拿到锁的构建。
+        // 它们继承了锁，没退出之前谁也拿不到
+        Ran::Unsure => return Done::Stopped,
     };
     // 放不回去就留着日志，下一次构建开始前接着放
     journal.recover(journal_path);
     drop(build_lock);
-    if stopped { Done::Stopped } else { Done::Warmed }
+    done
 }
 
-/// Runs rustc; `true` when it was stopped for a build, `None` when it
-/// could not be run as it must. rustc inherits the lock of the build
-/// directory: if `warm` is killed, the lock is held until rustc and what it
-/// started end too, and only then can a build put the outputs back.
-fn run(unit: &WarmUnit, stop: &Stop, build_lock: &fs::File) -> Option<bool> {
+/// How a rustc run by `warm` ended.
+enum Ran {
+    /// It could not be run as it must; nothing was written.
+    NotRun,
+    Finished,
+    /// Stopped for a build; it and every process it started are gone.
+    Stopped,
+    /// Stopped for a build, but processes it started may still write.
+    Unsure,
+}
+
+/// Runs rustc. It inherits the lock of the build directory: if `warm` is
+/// killed, the lock is held until rustc and what it started end too, and
+/// only then can a build put the outputs back.
+fn run(unit: &WarmUnit, stop: &Stop, build_lock: &fs::File) -> Ran {
     let mut rustc = Command::new(&unit.program);
     rustc.args(&unit.args);
     for name in JOBSERVER_ENV {
@@ -193,7 +211,9 @@ fn run(unit: &WarmUnit, stop: &Stop, build_lock: &fs::File) -> Option<bool> {
         // 自成一个进程组：叫停时连同它起的链接器一起停下
         use std::os::unix::process::CommandExt;
         rustc.process_group(0);
-        inherit(build_lock).ok()?;
+        if inherit(build_lock).is_err() {
+            return Ran::NotRun;
+        }
     }
     #[cfg(not(unix))]
     let _ = build_lock;
@@ -203,15 +223,16 @@ fn run(unit: &WarmUnit, stop: &Stop, build_lock: &fs::File) -> Option<bool> {
         .stderr(Stdio::null())
         .spawn()
     else {
-        return Some(false);
+        return Ran::NotRun;
     };
     loop {
         match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return Some(false),
+            Ok(Some(_)) => return Ran::Finished,
             Ok(None) => {}
+            Err(_) => return Ran::Unsure,
         }
         if stop.wait(Duration::from_millis(100)) {
-            return Some(stop_all(&mut child));
+            return stop_all(&mut child);
         }
     }
 }
@@ -234,36 +255,41 @@ fn inherit(file: &fs::File) -> std::io::Result<()> {
     }
 }
 
-/// Stops rustc and what it started; `true` once they are gone.
+/// Stops rustc and what it started: [`Ran::Stopped`] once the whole
+/// process group is known to be gone.
 #[cfg(unix)]
-fn stop_all(child: &mut Child) -> bool {
+fn stop_all(child: &mut Child) -> Ran {
     let _ = child.kill();
-    if let Ok(group) = i32::try_from(child.id()) {
-        // SAFETY: libc calls signalling the process group made for rustc.
-        unsafe {
-            libc::killpg(group, libc::SIGKILL);
-        }
-        let _ = child.wait();
-        // 等整组都退出：链接器这类子进程退出前还拿着输出文件
-        for _ in 0..100 {
-            // SAFETY: as above; signal 0 only checks the group exists.
-            if unsafe { libc::killpg(group, 0) } != 0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    } else {
-        let _ = child.wait();
+    let Ok(group) = i32::try_from(child.id()) else {
+        return Ran::Unsure;
+    };
+    // SAFETY: libc calls signalling the process group made for rustc.
+    unsafe {
+        libc::killpg(group, libc::SIGKILL);
     }
-    true
+    if child.wait().is_err() {
+        return Ran::Unsure;
+    }
+    // 等整组都退出：链接器这类子进程退出前还拿着输出文件
+    for _ in 0..100 {
+        // SAFETY: as above; signal 0 only checks the group exists.
+        if unsafe { libc::killpg(group, 0) } != 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return Ran::Stopped;
+            }
+            return Ran::Unsure;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ran::Unsure
 }
 
-/// On Windows the processes rustc started cannot all be told apart: rustc
-/// is left to finish, then `warm` stops.
 #[cfg(not(unix))]
-fn stop_all(child: &mut Child) -> bool {
-    let _ = child.wait();
-    true
+fn stop_all(child: &mut Child) -> Ran {
+    match child.wait() {
+        Ok(_) => Ran::Stopped,
+        Err(_) => Ran::Unsure,
+    }
 }
 
 /// The regular files in `dir`, none of them moved aside.

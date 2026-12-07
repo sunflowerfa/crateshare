@@ -949,3 +949,45 @@ fn why_units_were_compiled_is_recorded() {
     );
     assert!(v["finished_at"].as_u64().unwrap() > 0);
 }
+
+#[cfg(unix)]
+#[cargo_test]
+fn outputs_a_killed_warm_left_that_cannot_be_put_back_stop_the_build() {
+    use std::os::unix::fs::PermissionsExt;
+    let (a, b) = checkouts(&[]);
+    shared(&a, "build").run();
+    shared(&b, "build").run();
+    let build = b.root().join("target/debug/build/bar");
+    let out = fs::read_dir(&build)
+        .unwrap()
+        .map(|e| e.unwrap().path().join("out"))
+        .find(|o| {
+            fs::read_dir(o).is_ok_and(|mut l| {
+                l.any(|f| f.unwrap().file_name().to_string_lossy().ends_with(".rlib"))
+            })
+        })
+        .unwrap();
+    let rlib = fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .find(|n| n.ends_with(".rlib"))
+        .unwrap();
+    fs::rename(out.join(&rlib), out.join(format!("{rlib}.cargo-rust-warm"))).unwrap();
+    fs::write(out.join(&rlib), b"half").unwrap();
+    let lock = b.root().join("target/debug/.cargo-build-lock");
+    fs::write(
+        b.root().join("target/cargo-rust/warm-journal"),
+        format!("{}\n{}\n{rlib}\n", lock.display(), out.display()),
+    )
+    .unwrap();
+    // 输出目录只读：放不回也删不掉，构建要停下，不能拿半个 rlib 判新鲜
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o555)).unwrap();
+    shared(&b, "build")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] cargo-rust: cannot put back, nor remove, [..]")
+        .run();
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).unwrap();
+    shared(&b, "build").run();
+    assert_ne!(fs::read(out.join(&rlib)).unwrap(), b"half");
+    assert_eq!(run(&b, "debug"), "hello\n");
+}

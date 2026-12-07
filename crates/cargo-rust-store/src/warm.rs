@@ -117,7 +117,10 @@ impl Journal {
             );
             text.push('\n');
         }
-        fs::write(path, text)
+        // 先写临时文件再改名：被杀在半路时，不留半份清单
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, path)
     }
 
     pub fn read(path: &Path) -> Option<Journal> {
@@ -176,20 +179,24 @@ impl Journal {
     /// instead of using what rustc run by `warm` left. Removes the journal
     /// once done; `false` when a file cannot be removed.
     pub fn discard(&self, path: &Path) -> bool {
-        let mut gone = true;
-        if let Ok(entries) = fs::read_dir(&self.out_dir) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|t| t.is_file())
-                    && fs::remove_file(entry.path()).is_err()
-                {
-                    gone = false;
-                }
+        let entries = match fs::read_dir(&self.out_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return fs::remove_file(path).is_ok();
+            }
+            Err(_) => return false,
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            // 读不出类型也删：删不掉才算失败
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            if !is_dir && fs::remove_file(entry.path()).is_err() {
+                return false;
             }
         }
-        if gone {
-            let _ = fs::remove_file(path);
-        }
-        gone
+        fs::remove_file(path).is_ok()
     }
 }
 

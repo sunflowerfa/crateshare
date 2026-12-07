@@ -178,6 +178,8 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         self.lto = super::lto::generate(self.bcx)?;
         self.prepare_units()?;
         self.prepare()?;
+        // cargo-rust: puts back what a killed `cargo rust warm` left, see `rust_share`.
+        super::rust_share::recover_warm(&self)?;
         custom_build::build_map(&mut self)?;
         self.check_collisions()?;
         self.compute_metadata_for_doc_units();
