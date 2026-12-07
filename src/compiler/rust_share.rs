@@ -23,8 +23,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use cargo_rust_store::{
     ContentIndex, Entry, Input, Key, KeyHasher, Kind, Manifest, Origin, Provenance, Roots,
-    Snapshot, Stat, Store, UnitLock, UnitRecord, Units, hash_bytes, load_units, read_file,
-    save_units,
+    Snapshot, Stat, Store, UnitLock, UnitRecord, Units, hash_bytes, read_file, update_units,
 };
 use cargo_util::{ProcessBuilder, paths};
 use filetime::FileTime;
@@ -221,7 +220,7 @@ impl Session {
                 tool: format!("cargo {}", crate::version()),
             },
             report: Mutex::new(Report::default()),
-            units: Mutex::new(load_units(&private_dir.join("units.json"))),
+            units: Mutex::new(Units::new()),
             units_path: private_dir.join("units.json"),
             roots,
         }))
@@ -300,10 +299,14 @@ impl Drop for Session {
         if let Err(e) = index.save(&self.index_path, &|_| false) {
             debug!("cargo-rust: cannot save the content index: {e}");
         }
-        let units = self.units.get_mut().unwrap();
+        // 只写这次构建的记录，在锁里并进别的档位、目标同时写的
+        let mine = std::mem::take(self.units.get_mut().unwrap());
         let build = self.roots.build().to_path_buf();
-        units.retain(|rel, _| build.join(rel).is_dir());
-        if let Err(e) = save_units(&self.units_path, units) {
+        let saved = update_units(&self.units_path, |units| {
+            units.extend(mine);
+            units.retain(|rel, _| build.join(rel).is_dir());
+        });
+        if let Err(e) = saved {
             debug!("cargo-rust: cannot save the unit records: {e}");
         }
         if let Ok(report) = serde_json::to_vec_pretty(&*self.report.lock().unwrap()) {
@@ -1183,9 +1186,8 @@ pub fn metadata_root(bcx: &BuildContext<'_, '_>) -> PathBuf {
         Ok(Some((dir, _))) if bcx.gctx.cli_unstable().build_dir_new_layout => Some(dir),
         _ => None,
     };
-    if let Some(dir) = &store {
-        forget_stale_restores(bcx, dir);
-    }
+    // 共享关了也查：不再有库可核，从库恢复来的单元都要重来
+    forget_stale_restores(bcx, store.as_deref());
     let root = store
         .and_then(|_| checkout_root(bcx))
         .unwrap_or_else(|| ws_root.to_path_buf());
@@ -1196,38 +1198,56 @@ pub fn metadata_root(bcx: &BuildContext<'_, '_>) -> PathBuf {
 static METADATA_ROOT: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
 
 /// Removes the outputs of the units of this build directory restored from a
-/// store that is gone (emptied by `cargo rust clear`, or of an older
-/// format), so cargo restores them again or compiles them. Units recorded
-/// before origins were, that came from a store, are treated alike.
-fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: &Path) {
+/// store that is gone (emptied by `cargo rust clear`, of an older format, or
+/// no longer configured), so cargo restores them again or compiles them.
+/// Units recorded before origins were, that came from a store, are treated
+/// alike. A unit whose outputs cannot all be removed keeps its record, to be
+/// tried again by the next build.
+fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
     let build = bcx.ws.build_dir().into_path_unlocked();
     let path = build.join("cargo-rust").join("units.json");
     if !path.exists() {
         return;
     }
-    let mut units = load_units(&path);
-    let current = Store::id_of(store_dir);
-    let before = units.len();
-    units.retain(|rel, record| {
-        let stale = match &record.origin {
-            Origin::Compiled => false,
-            Origin::Restored(id) => current.as_ref() != Some(id),
-            Origin::Unknown => record.entry.is_some(),
-        };
-        if stale {
-            debug!("cargo-rust: forgetting {rel}, restored from a store that is gone");
-            for (name, _) in &record.outputs {
-                // 输出没了 cargo 就判过期；删不掉的照旧，下次再试
-                let _ = fs::remove_file(build.join(rel).join(name));
+    let current = store_dir.and_then(Store::id_of);
+    let kept = update_units(&path, |units| {
+        let mut kept = Vec::new();
+        units.retain(|rel, record| {
+            let stale = match &record.origin {
+                Origin::Compiled => false,
+                Origin::Restored(id) => current.as_ref() != Some(id),
+                Origin::Unknown => record.entry.is_some(),
+            };
+            if !stale {
+                return true;
             }
-        }
-        !stale
+            debug!("cargo-rust: forgetting {rel}, restored from a store that is gone");
+            let mut removed = true;
+            for (name, _) in &record.outputs {
+                match fs::remove_file(build.join(rel).join(name)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => removed = false,
+                }
+            }
+            if !removed {
+                kept.push(rel.clone());
+            }
+            !removed
+        });
+        kept
     });
-    if units.len() != before {
-        if let Err(e) = save_units(&path, &units) {
-            debug!("cargo-rust: cannot save the unit records: {e}");
-        }
-    }
+    let msg = match kept {
+        Ok(kept) if kept.is_empty() => return,
+        Ok(kept) => format!(
+            "cargo-rust: cannot remove the outputs of {} units restored from a store that is \
+             gone, they are used as they are (first: `{}`)",
+            kept.len(),
+            kept[0]
+        ),
+        Err(e) => format!("cargo-rust: cannot check the units restored from a store: {e}"),
+    };
+    let _ = bcx.gctx.shell().warn(msg);
 }
 
 /// [`metadata_root`] as computed for the build of the workspace at

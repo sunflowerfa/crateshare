@@ -217,6 +217,29 @@ fn units_from_a_cleared_store_are_rebuilt() {
 }
 
 #[cargo_test]
+fn units_restored_are_rebuilt_when_sharing_is_turned_off() {
+    let (a, b) = checkouts(&[]);
+    shared(&a, "build").run();
+    shared(&b, "build").run();
+    assert_eq!(report(&b), (2, 0));
+    // 关掉共享就不再有库可核：恢复来的单元照原版重编
+    fs::create_dir_all(b.root().join(".cargo")).unwrap();
+    fs::write(
+        b.root().join(".cargo/config.toml"),
+        "[cargo-rust]\nenabled = false\n",
+    )
+    .unwrap();
+    shared(&b, "build")
+        .with_stderr_contains("[COMPILING] bar [..]")
+        .with_stderr_contains("[COMPILING] foo [..]")
+        .run();
+    assert_eq!(run(&b, "debug"), "hello\n");
+    shared(&b, "build")
+        .with_stderr_does_not_contain("[COMPILING] [..]")
+        .run();
+}
+
+#[cargo_test]
 fn edits_rebuild_and_reverts_restore() {
     let (a, b) = checkouts(&[]);
     shared(&a, "build").run();

@@ -49,7 +49,7 @@ warning.
 |---|---|
 | `CARGO_RUST=0` | build without the store |
 | `CARGO_RUST=stock` | run the toolchain's own Cargo |
-| `cargo-rust.enabled = false` | turn sharing off in a configuration |
+| `cargo-rust.enabled = false` | turn sharing off in a configuration; units restored from the store are rebuilt |
 | `cargo-rust.private-profiles` | profiles never shared, `["dist"]` by default: builds that ship do not depend on the store |
 | `cargo rust status` | whether cargo-rust is installed, and the store used here |
 | `cargo rust sources <program>` | the units linked into a program, and the checkout and commit each was built in |

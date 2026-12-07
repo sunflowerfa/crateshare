@@ -105,12 +105,7 @@ impl Store {
         };
         let mut entries: Vec<Entry> = dirs
             .flatten()
-            .filter_map(|d| {
-                let dir = d.path();
-                let manifest = fs::read(dir.join("manifest.json")).ok()?;
-                let manifest: Manifest = serde_json::from_slice(&manifest).ok()?;
-                (manifest.format == crate::FORMAT).then_some(Entry { dir, manifest })
-            })
+            .filter_map(|d| Entry::load(&d.path()))
             .collect();
         entries.sort_by(|a, b| {
             b.manifest
@@ -157,11 +152,8 @@ impl Store {
             .join("entries")
             .join(manifest.entry_key().to_hex());
         if target.exists() {
-            let stored = Entry {
-                dir: target.clone(),
-                manifest: manifest.clone(),
-            };
-            if stored.intact() {
+            // 按库里那份自己的清单核对：清单读不出来也算坏
+            if Entry::load(&target).is_some_and(|e| e.intact()) {
                 staging.discard();
                 return Ok((target, false));
             }
@@ -260,6 +252,16 @@ fn read_id(path: &Path) -> io::Result<String> {
 }
 
 impl Entry {
+    /// The entry in `dir`, if its manifest can be read and is of this format.
+    pub fn load(dir: &Path) -> Option<Entry> {
+        let manifest = fs::read(dir.join("manifest.json")).ok()?;
+        let manifest: Manifest = serde_json::from_slice(&manifest).ok()?;
+        (manifest.format == crate::FORMAT).then(|| Entry {
+            dir: dir.to_path_buf(),
+            manifest,
+        })
+    }
+
     /// Whether every file of the entry has the content its manifest lists.
     pub fn intact(&self) -> bool {
         self.manifest.files.iter().all(|(name, hex)| {
@@ -398,6 +400,15 @@ mod tests {
         staging.add_file("libx.rlib", &src).unwrap();
         assert!(store.publish(staging, &m).unwrap().1);
         assert!(entry.intact());
+        // 库里那份的清单坏了（产物没坏）：也换掉
+        let manifest_path = entry.dir.join("manifest.json");
+        make_writable(&manifest_path).unwrap();
+        fs::write(&manifest_path, "{").unwrap();
+        assert!(Entry::load(&entry.dir).is_none());
+        let staging = store.stage().unwrap();
+        staging.add_file("libx.rlib", &src).unwrap();
+        assert!(store.publish(staging, &m).unwrap().1);
+        assert!(Entry::load(&entry.dir).is_some_and(|e| e.intact()));
         // 不同输入：另一个条目
         let staging = store.stage().unwrap();
         staging.add_file("libx.rlib", &src).unwrap();

@@ -55,12 +55,56 @@ pub fn load_units(path: &Path) -> Units {
         .unwrap_or_default()
 }
 
-/// Writes `units` atomically.
-pub fn save_units(path: &Path, units: &Units) -> io::Result<()> {
+/// Changes the records at `path` with `change`, holding a lock: builds of
+/// other profiles or targets in the same build directory run alongside and
+/// change them too. The records are written atomically.
+pub fn update_units<T>(path: &Path, change: impl FnOnce(&mut Units) -> T) -> io::Result<T> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    // 不支持锁的文件系统上照样写，最多丢掉同时写的另一份记录
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the records degrade to no locking where locks are unsupported"
+    )]
+    let _ = lock.lock();
+    let mut units = load_units(path);
+    let result = change(&mut units);
     let tmp = path.with_extension(format!("json.{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_vec(units)?)?;
-    fs::rename(&tmp, path)
+    fs::write(&tmp, serde_json::to_vec(&units)?)?;
+    fs::rename(&tmp, path)?;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_updates_keep_every_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("units.json");
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..20 {
+                        update_units(&path, |units| {
+                            units.insert(format!("{t}/{i}"), UnitRecord::default());
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(load_units(&path).len(), 160);
+    }
 }
