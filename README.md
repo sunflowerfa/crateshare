@@ -153,17 +153,17 @@ machine was idle.
 | Step | Cargo | crateshare |
 |---|---:|---:|
 | A new checkout, first build | 107.4 s | **1.2 s** |
-| Edit the main crate right after | 17.1 s | **5.0 s** |
+| Edit the main crate right after | **17.1 s** | 28.8 s |
 | Edit it again | **16.0 s** | 16.7 s |
 | Undo the edits | 18.0 s | **0.5 s** |
-| New checkout and first edit, together | 124.5 s | **6.2 s** |
+| New checkout and first edit, together | 124.5 s | **30.0 s** |
 | `cargo clippy` of the main crate in a new checkout | **25.9 s** | 27.2 s |
 
 The root of this workspace is below the root of the checkout, with path
-dependencies beside it. In the first round, incremental caches were not shared
-in such a layout, and the first edit took 28.8 s, longer than with Cargo. They
-are shared now: that row was measured again after the fix, and the total uses
-the new number. Later edits take as long as with Cargo. After an upgrade that changes the store's format, the
+dependencies beside it. When this was measured, incremental caches were not
+shared in such a layout, so the first edit took longer than with Cargo. They
+are shared now; this table is updated once it is measured again under the same
+conditions. Later edits take as long as with Cargo. After an upgrade that changes the store's format, the
 first new checkout also compiles what the existing checkout did not need to
 rebuild (67.4 s here).
 
