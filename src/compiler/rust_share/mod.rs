@@ -23,14 +23,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::SystemTime;
 
 use crate::util::data_structures::{HashMap, HashSet};
 use cargo_util::{ProcessBuilder, paths};
 use crateshare_store::{
     CheckoutUse, ContentIndex, Entry, Input, Key, KeyHasher, Kind, Manifest, Origin, Provenance,
-    Roots, Snapshot, Stat, Store, UnitLock, UnitRecord, Units, UnitsLock, git_common_dir, git_dirs,
-    hash_bytes, hash_file_with, now_nanos, read_file, resolve_default_store, same_volume,
-    volume_of,
+    Roots, Snapshot, Stat, Store, UnitLock, UnitRecord, Units, UnitsLock, changed_since,
+    git_common_dir, git_dirs, hash_bytes, hash_file_with, now_nanos, read_file,
+    resolve_default_store, same_volume, volume_of,
     warm::{Journal, WarmUnit},
 };
 use filetime::FileTime;
@@ -1597,6 +1598,9 @@ pub struct Started {
     /// Held until the unit is stored, see [`Store::lock`].
     _lock: Option<UnitLock>,
     snapshot: Snapshot,
+    /// When rustc started: inputs the snapshot does not cover must not have
+    /// changed since.
+    since: SystemTime,
     /// Shared incremental cache `(local_dir, shared_dir, crate_name)` used by
     /// this compilation, protected by an external shared lease and healed once
     /// if rustc trips over a corrupted session before unblocking downstream.
@@ -1964,6 +1968,7 @@ impl UnitShare {
             stderr: RefCell::default(),
             _lock: lock,
             snapshot,
+            since: SystemTime::now(),
             shared_inc,
             degraded_to_check,
         }
@@ -3202,7 +3207,8 @@ impl Started {
 
         let mut inputs = Vec::new();
         let mut seen = Vec::new();
-        let mut first_seen = false;
+        // 运行前快照没覆盖到的（第一次见的文件）：改用变更时间核
+        let mut unseen = Vec::new();
         let mut changed = false;
         let mut files = info.files.keys().collect::<Vec<_>>();
         files.sort();
@@ -3220,12 +3226,12 @@ impl Started {
                 continue;
             }
             seen.push(normalized.clone());
-            if !self.snapshot.covers(&path) {
-                first_seen = true;
-                continue;
-            }
+            let covered = self.snapshot.covers(&path);
             match session.hash(&path) {
-                Some((key, stat)) if Some(stat) == self.snapshot.stat(&path) => {
+                Some((key, stat)) if !covered || Some(stat) == self.snapshot.stat(&path) => {
+                    if !covered {
+                        unseen.push(path);
+                    }
                     inputs.push(Input {
                         path: normalized,
                         hash: Some(key.to_hex()),
@@ -3236,8 +3242,13 @@ impl Started {
         }
         // 下次编译前就能把这些输入记下来，那时编出的产物才能入库
         session.store.remember_inputs(&self.pre_key, &seen)?;
-        if first_seen {
-            return Ok(Err("inputs seen for the first time"));
+        // 内容已经在上面读过：核在读之后，读到的就是编译时的
+        if let Some(path) = changed_since(&unseen, self.since) {
+            debug!(
+                "crateshare: {} changed while compiling, or just before",
+                path.display()
+            );
+            return Ok(Err("inputs changed while compiling or just before"));
         }
         if changed {
             return Ok(Err("inputs changed while compiling"));

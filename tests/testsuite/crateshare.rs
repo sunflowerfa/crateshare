@@ -74,6 +74,19 @@ fn report(p: &Project) -> (u64, u64) {
     )
 }
 
+/// Long enough for files written before it to count as older than a run
+/// started after: file times may lag the clock by two seconds.
+fn wait_past_stamp_slack() {
+    std::thread::sleep(std::time::Duration::from_millis(2300));
+}
+
+/// Why the last build of `p` stored what it did not, as it says.
+fn not_stored(p: &Project) -> String {
+    let text = fs::read_to_string(p.root().join("target/crateshare/last-build.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    v["not_published"].to_string()
+}
+
 fn run(p: &Project, profile: &str) -> String {
     let bin = p.root().join("target").join(profile).join("foo");
     let out = std::process::Command::new(bin).output().unwrap();
@@ -335,12 +348,12 @@ fn inputs_outside_the_package_are_verified() {
         ),
         ("shared.txt", "one"),
     ]);
+    // 第一次见到 shared.txt：编译前没记下，它的变更时间早于编译开始，照样入库
+    wait_past_stamp_slack();
     shared(&a, "build").run();
-    // 第一次见到 shared.txt：先记下，不入库
-    assert_eq!(report(&a), (0, 1));
-    // 这次编库前就记下了 shared.txt，可以入库；程序用 a 编好的
+    assert_eq!(report(&a), (0, 2));
     shared(&b, "build").run();
-    assert_eq!(report(&b), (1, 1));
+    assert_eq!(report(&b), (2, 0));
     assert_eq!(run(&b, "debug"), "one\n");
 
     a.change_file("shared.txt", "two");
@@ -350,6 +363,33 @@ fn inputs_outside_the_package_are_verified() {
     shared(&a, "build").run();
     assert_eq!(report(&a), (2, 0));
     assert_eq!(run(&a, "debug"), "one\n");
+}
+
+#[cargo_test]
+fn inputs_seen_first_and_changed_just_before_are_not_stored() {
+    let (a, b) = checkouts(&[
+        (
+            "bar/src/lib.rs",
+            r#"pub fn greet() -> &'static str { include_str!("../../shared.txt") }"#,
+        ),
+        // 编库之前刚重写过 shared.txt（内容没变）
+        (
+            "bar/build.rs",
+            r#"fn main() { std::fs::write("../shared.txt", "one").unwrap(); }"#,
+        ),
+        ("shared.txt", "one"),
+    ]);
+    wait_past_stamp_slack();
+    shared(&a, "build").run();
+    let why = not_stored(&a);
+    assert!(
+        why.contains("inputs changed while compiling or just before"),
+        "{why}"
+    );
+    // 下一个副本编库前就记下了 shared.txt：照常核对、入库
+    shared(&b, "build").run();
+    assert_eq!(not_stored(&b), "{}");
+    assert_eq!(run(&b, "debug"), "one\n");
 }
 
 #[cargo_test]
@@ -619,9 +659,8 @@ fn build_script_runs_verify_declared_directories() {
         fs::create_dir_all(p.root().join("bar/data")).unwrap();
         fs::write(p.root().join("bar/data/greeting.txt"), "generated").unwrap();
     }
-    // 第一次运行时目录还没记录过，不入库；碰一下文件让它再跑一次，这次入库
-    shared(&a, "build").run();
-    a.change_file("bar/data/greeting.txt", "generated");
+    // 第一次运行时目录还没记录过：它和里面的文件都早于运行开始，照样入库
+    wait_past_stamp_slack();
     shared(&a, "build -v")
         .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
         .run();
@@ -635,6 +674,41 @@ fn build_script_runs_verify_declared_directories() {
         .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
         .run();
     assert_eq!(run(&b, "debug"), "edited\n");
+}
+
+#[cargo_test]
+fn build_script_runs_changing_their_inputs_are_not_stored() {
+    let (a, b) = script_checkouts(
+        r##"
+        fn main() {
+            println!("cargo::rerun-if-changed=../extra/greeting.txt");
+            let text = std::fs::read_to_string("../extra/greeting.txt").unwrap();
+            // 运行中重写了自己声明的输入，内容没变
+            std::fs::write("../extra/greeting.txt", &text).unwrap();
+            let out = std::env::var("OUT_DIR").unwrap();
+            std::fs::write(
+                format!("{out}/greet.rs"),
+                format!("pub fn greet() -> &'static str {{ {:?} }}", text.trim()),
+            )
+            .unwrap();
+        }
+        "##,
+    );
+    for p in [&a, &b] {
+        fs::create_dir_all(p.root().join("extra")).unwrap();
+        fs::write(p.root().join("extra/greeting.txt"), "generated").unwrap();
+    }
+    wait_past_stamp_slack();
+    shared(&a, "build").run();
+    let why = not_stored(&a);
+    assert!(
+        why.contains("inputs changed while running or just before"),
+        "{why}"
+    );
+    shared(&b, "build -v")
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+    assert_eq!(run(&b, "debug"), "generated\n");
 }
 
 #[cargo_test]

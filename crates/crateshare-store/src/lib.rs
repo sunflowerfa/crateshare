@@ -42,7 +42,7 @@ pub use hash::{Key, KeyHasher, hash_bytes, hash_file, hash_file_with};
 pub use index::{ContentIndex, read as read_file};
 pub use manifest::{Input, Manifest, Provenance};
 pub use roots::Roots;
-pub use snapshot::Snapshot;
+pub use snapshot::{STAMP_SLACK, Snapshot, changed_since};
 pub use stat::{Kind, Stat, now_nanos};
 pub use store::{Entry, Staging, Store, UnitLock};
 pub use units::{Origin, UnitRecord, Units, UnitsLock, load_units, update_units};

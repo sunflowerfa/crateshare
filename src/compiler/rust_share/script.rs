@@ -26,11 +26,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use cargo_util::ProcessBuilder;
 use crateshare_store::{
     Entry, Input, Key, KeyHasher, Manifest, Origin, Provenance, Snapshot, Stat, UnitLock,
-    UnitRecord, hash_bytes,
+    UnitRecord, changed_since, hash_bytes,
 };
 use filetime::FileTime;
 use tracing::debug;
@@ -474,6 +475,9 @@ pub struct ScriptStarted {
     restored: Option<Output>,
     _lock: Option<UnitLock>,
     snapshot: Snapshot,
+    /// When the run started: inputs the snapshot does not cover must not
+    /// have changed since.
+    since: SystemTime,
     /// The variables [`ScriptShare::start`] set for C compilers, and what
     /// they were before.
     added: Vec<(String, Option<OsString>)>,
@@ -712,6 +716,7 @@ impl ScriptShare {
             restored,
             _lock: lock,
             snapshot,
+            since: SystemTime::now(),
             added,
             retried: false,
         }
@@ -1137,7 +1142,8 @@ impl ScriptStarted {
         paths.dedup();
 
         let mut seen = Vec::new();
-        let mut first_seen = false;
+        // 运行前快照没覆盖到的（第一次见的路径、目录里新出现的文件）：改用变更时间核
+        let mut unseen = Vec::new();
         let mut changed = false;
         for path in &paths {
             let Some(spelled) = path.to_str() else {
@@ -1152,9 +1158,10 @@ impl ScriptStarted {
                 continue;
             }
             seen.push(normalized.clone());
-            // 没见过的路径（包括现在不存在的）都要等下次带着运行前快照再入库
             if !self.snapshot.covers(path) {
-                first_seen = true;
+                unseen.push(path.clone());
+                // 没文件的子目录在运行中出现或消失也算改动
+                unseen.extend(walk_dirs(path));
             }
             let files = if path.is_dir() {
                 walk_files(path)
@@ -1165,7 +1172,7 @@ impl ScriptStarted {
             };
             for file in &files {
                 if !self.snapshot.covers(file) {
-                    first_seen = true;
+                    unseen.push(file.clone());
                 } else if session.hash(file).map(|(_, stat)| stat) != self.snapshot.stat(file) {
                     debug!(
                         "crateshare: {} changed while the build script ran",
@@ -1183,8 +1190,13 @@ impl ScriptStarted {
             });
         }
         session.store.remember_inputs(&self.pre_key, &seen)?;
-        if first_seen {
-            return Ok(Err("inputs seen for the first time"));
+        // 内容已经在上面读过：核在读之后，读到的就是运行时的
+        if let Some(path) = changed_since(&unseen, self.since) {
+            debug!(
+                "crateshare: {} changed while the build script ran, or just before",
+                path.display()
+            );
+            return Ok(Err("inputs changed while running or just before"));
         }
         if let Some(path) = self.snapshot.changed() {
             debug!(
