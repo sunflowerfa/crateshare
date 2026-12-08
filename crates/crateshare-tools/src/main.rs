@@ -230,6 +230,7 @@ fn install(layout: &Layout, from: Option<PathBuf>, no_guard: bool) -> Result<()>
         &layout.bin.join(exe("cargo-crateshare")),
     )?;
     println!("installed crateshare: {} now runs it", cargo.display());
+    warn_shadowed(layout);
 
     // rustup 自更新会把代理放回去；不让它自动更新，被换回时 `cargo crateshare status` 能看出来
     let rustup = layout.bin.join(exe("rustup"));
@@ -358,6 +359,9 @@ fn status(layout: &Layout, opts: &Opts) -> Result<()> {
         );
     } else {
         println!("not installed");
+    }
+    if is_launcher(layout, &cargo) {
+        warn_shadowed(layout);
     }
     match guard::status(layout) {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1080,6 +1084,46 @@ fn remove_tree(dir: &Path) -> io::Result<()> {
     crateshare_store::incremental::safe_remove_tree(dir)
 }
 
+/// Says so when the `cargo` found first on `PATH` does not run crateshare,
+/// as when a rustup installed by a package manager comes before the Cargo
+/// home: builds started as `cargo …` then skip it.
+fn warn_shadowed(layout: &Layout) {
+    if let Some(first) = shadowing_cargo(layout, &env::var_os("PATH").unwrap_or_default()) {
+        println!(
+            "on PATH: `cargo` is {}, found before {}, and does not run crateshare; \
+             put {} first in PATH, or make that `cargo` run {}",
+            first.display(),
+            layout.cargo().display(),
+            layout.bin.display(),
+            layout.cargo().display()
+        );
+    }
+}
+
+/// The `cargo` found first on `path` (a `PATH`) when it is neither the
+/// launcher nor a short script naming it, as a wrapper put first to reach
+/// it is.
+fn shadowing_cargo(layout: &Layout, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    let launcher = layout.cargo();
+    let first = env::split_paths(path)
+        .map(|dir| dir.join(exe("cargo")))
+        .find(|p| p.is_file())?;
+    let same = matches!(
+        (fs::canonicalize(&first), fs::canonicalize(&launcher)),
+        (Ok(a), Ok(b)) if a == b
+    );
+    if same || is_launcher(layout, &first) {
+        return None;
+    }
+    // 转给启动器的包装脚本里写着它的路径
+    let names_launcher = fs::read(&first).is_ok_and(|bytes| {
+        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        bytes.len() < 4096
+            && (has(launcher.to_string_lossy().as_bytes()) || has(b".cargo/bin/cargo"))
+    });
+    (!names_launcher).then_some(first)
+}
+
 fn is_launcher(layout: &Layout, path: &Path) -> bool {
     same_content(path, &layout.installed("crateshare-launcher"))
 }
@@ -1418,6 +1462,43 @@ mod tests {
         .unwrap();
         let inc_tables = config_tables(&inc_proj, Some(&home)).unwrap();
         assert!(has_config_include(&inc_tables));
+    }
+
+    #[test]
+    fn a_cargo_before_the_launcher_on_path_is_told() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("cargo-home");
+        let layout = Layout {
+            bin: home.join("bin"),
+            dir: home.join("crateshare"),
+        };
+        let launcher = [b"launcher ".as_slice(), common::LAUNCHER_MARKER].concat();
+        fs::create_dir_all(layout.installed("x").parent().unwrap()).unwrap();
+        fs::create_dir_all(&layout.bin).unwrap();
+        fs::write(layout.installed("crateshare-launcher"), &launcher).unwrap();
+        fs::write(layout.cargo(), &launcher).unwrap();
+        // 包管理器装的 rustup：它的 cargo 不经过启动器
+        let brew = tmp.path().join("brew");
+        fs::create_dir_all(&brew).unwrap();
+        fs::write(
+            brew.join(exe("cargo")),
+            b"#!/bin/sh\nexec /opt/rustup/libexec/cargo \"$@\"\n",
+        )
+        .unwrap();
+        let path = |dirs: &[&Path]| env::join_paths(dirs).unwrap();
+        assert_eq!(
+            shadowing_cargo(&layout, &path(&[&brew, &layout.bin])),
+            Some(brew.join(exe("cargo")))
+        );
+        assert_eq!(shadowing_cargo(&layout, &path(&[&layout.bin, &brew])), None);
+        assert_eq!(
+            shadowing_cargo(&layout, &path(&[&tmp.path().join("none")])),
+            None
+        );
+        // 放在前面转给启动器的脚本
+        let script = format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", layout.cargo().display());
+        fs::write(brew.join(exe("cargo")), script).unwrap();
+        assert_eq!(shadowing_cargo(&layout, &path(&[&brew, &layout.bin])), None);
     }
 
     #[test]
