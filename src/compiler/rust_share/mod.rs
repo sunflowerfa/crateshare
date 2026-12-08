@@ -1253,9 +1253,10 @@ impl Session {
         let full_from = if path.starts_with(self.roots.build()) {
             // 构建期间 cargo 会在构建目录各级里不断新建单元目录：只全比文件所在的那一级
             path.parent().unwrap_or(path)
-        } else if path.starts_with(self.roots.checkout()) {
-            self.roots.checkout()
         } else {
+            // 副本里的上层目录也有无关条目来去（访达写的 .DS_Store、编辑器的临时文件、
+            // 构建时新建的文件），全比会让输入没变的单元一直存不进库：只全比路径本身，
+            // 上层比设备号和 inode，目录被换成别的目录照样看得出
             path
         };
         snapshot.add(path, full_from);

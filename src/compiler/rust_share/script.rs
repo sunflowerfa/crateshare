@@ -1167,6 +1167,10 @@ impl ScriptStarted {
                 if !self.snapshot.covers(file) {
                     first_seen = true;
                 } else if session.hash(file).map(|(_, stat)| stat) != self.snapshot.stat(file) {
+                    debug!(
+                        "crateshare: {} changed while the build script ran",
+                        file.display()
+                    );
                     changed = true;
                 }
             }
@@ -1182,7 +1186,14 @@ impl ScriptStarted {
         if first_seen {
             return Ok(Err("inputs seen for the first time"));
         }
-        if changed || self.snapshot.changed().is_some() {
+        if let Some(path) = self.snapshot.changed() {
+            debug!(
+                "crateshare: {} changed while the build script ran",
+                path.display()
+            );
+            return Ok(Err("inputs changed while running"));
+        }
+        if changed {
             return Ok(Err("inputs changed while running"));
         }
         let mut env = Vec::new();
@@ -1237,7 +1248,11 @@ impl ScriptStarted {
             staging.add_bytes(&name, &bytes)?;
             files.push((name, hash_bytes(&bytes).to_hex()));
         }
-        if self.snapshot.changed().is_some() {
+        if let Some(path) = self.snapshot.changed() {
+            debug!(
+                "crateshare: {} changed while the build script ran",
+                path.display()
+            );
             staging.discard();
             return Ok(Err("inputs changed while running"));
         }

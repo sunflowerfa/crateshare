@@ -16,7 +16,8 @@ use crate::stat::Stat;
 /// their change time, which moves whenever an entry is added, removed or
 /// renamed in a directory; components above it only by device and inode,
 /// for directories where unrelated entries come and go (the parent of many
-/// checkouts, the build directory during a build).
+/// checkouts, the build directory during a build, a checkout, where the
+/// system and editors add files beside the inputs).
 #[derive(Default)]
 pub struct Snapshot {
     /// Keyed by path and whether the stat follows a final symbolic link.
