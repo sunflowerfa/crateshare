@@ -724,7 +724,19 @@ impl ScriptShare {
         let norm = |s: &OsStr| -> Option<String> { Some(roots.normalize(s.to_str()?)) };
         let mut h = KeyHasher::new("crateshare build script run");
         h.str(&session.rustc_version);
-        h.key(&session.hash(&self.script)?.0);
+        let (program, _) = session.hash(&self.script)?;
+        match cfg!(windows)
+            .then(|| self.program_entry(&program.to_hex()))
+            .flatten()
+        {
+            Some(entry) => {
+                h.str("program entry");
+                h.str(&entry);
+            }
+            None => {
+                h.key(&program);
+            }
+        }
         h.str(&norm(self.pkg_root.as_os_str())?);
         if let Some(cwd) = cmd.get_cwd() {
             h.str(&norm(cwd.as_os_str())?);
@@ -749,6 +761,41 @@ impl ScriptShare {
         }
         h.str(&toolchain(session, cmd)?);
         Some(h.finish())
+    }
+
+    /// The store entry the build script program was compiled as or restored
+    /// from, as the key of its unit and the inputs that entry lists, when the
+    /// record of its unit says the file here, of content `content`, is that
+    /// entry's. On Windows the linker writes the time into every program, so
+    /// the same program compiled in two checkouts differs; this does not.
+    fn program_entry(&self, content: &str) -> Option<String> {
+        let session = &self.session;
+        let out_dir = self.script.parent()?;
+        let rel = out_dir
+            .strip_prefix(session.roots.build())
+            .ok()?
+            .to_str()?
+            .replace('\\', "/");
+        let name = self.script.file_name()?.to_str()?;
+        let record = session.unit_record(&rel)?;
+        if !record
+            .outputs
+            .iter()
+            .any(|(n, h)| n == name && h == content)
+        {
+            return None;
+        }
+        let entry_dir = PathBuf::from(record.entry.as_ref()?);
+        let unit_key = entry_dir.parent()?.parent()?.file_name()?.to_str()?;
+        let entry = Entry::load(&entry_dir)?;
+        let mut out = unit_key.to_owned();
+        for input in &entry.manifest.inputs {
+            out.push('\n');
+            out.push_str(&input.path);
+            out.push('\t');
+            out.push_str(input.hash.as_deref().unwrap_or("-"));
+        }
+        Some(out)
     }
 
     /// Restores the newest entry of `pre_key` whose inputs match this

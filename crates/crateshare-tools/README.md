@@ -39,8 +39,8 @@ status` reports both installation and guard state.
 is a set of archives, one per platform, with `SHA256SUMS` listing their
 digests and `SHA256SUMS.sig`, an SSH signature of that list made with the
 release key built into crateshare. The archive is installed only when the
-signature checks (with `ssh-keygen` of OpenSSH 8.1 or later; without it
-nothing is installed) and its digest is the one listed. It is installed by
+signature checks (crateshare checks it itself, on every platform, without
+`ssh-keygen`) and its digest is the one listed. It is installed by
 the new release's own `cargo-crateshare install`, renaming each program into
 place, so builds running meanwhile keep the programs they started with.
 Releases are fetched from the GitHub API, with a token when one is set

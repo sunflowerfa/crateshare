@@ -27,6 +27,7 @@ mod common;
 mod gc;
 mod guard;
 mod report;
+mod sshsig;
 mod update;
 mod warm;
 #[cfg(windows)]

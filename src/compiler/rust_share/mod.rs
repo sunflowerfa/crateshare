@@ -1287,6 +1287,15 @@ impl Session {
         }
     }
 
+    /// The record of the unit whose outputs are in `rel` (relative to the
+    /// build directory, with `/`): of this build, or kept from earlier ones.
+    fn unit_record(&self, rel: &str) -> Option<UnitRecord> {
+        if let Some(record) = self.units.lock().unwrap().get(rel) {
+            return Some(record.clone());
+        }
+        crateshare_store::load_units(&self.units_path).remove(rel)
+    }
+
     /// Why an input listed by a stored build does not match here.
     fn differs(&self, path: &Path) -> String {
         let shown = self.shown(path);

@@ -3,8 +3,8 @@
 //!
 //! A release has one archive per platform, `SHA256SUMS` listing their
 //! digests, and `SHA256SUMS.sig`, an SSH signature of that list made with
-//! the key in [`KEY`]. OpenSSH's `ssh-keygen` (8.1 or later) checks the
-//! signature; without it nothing is installed.
+//! the key in [`KEY`], checked here (see [`crate::sshsig`]) before anything
+//! is installed.
 
 use std::env;
 use std::fs;
@@ -249,42 +249,12 @@ fn token() -> Option<String> {
 
 /// Checks `SHA256SUMS.sig` in `dir` is a signature of `SHA256SUMS` by `key`.
 fn verify(dir: &Path, key: &str) -> Result<()> {
-    let signers = dir.join("allowed_signers");
-    fs::write(
-        &signers,
-        format!("{NAMESPACE} namespaces=\"{NAMESPACE}\" {key}\n"),
-    )
-    .map_err(|e| format!("cannot write `{}`: {e}", signers.display()))?;
-    let sums = fs::read(dir.join("SHA256SUMS")).map_err(|e| e.to_string())?;
-    let needed = |e: std::io::Error| {
-        format!(
-            "cannot check the signature of the release: ssh-keygen (OpenSSH 8.1 or later) is needed: {e}"
-        )
-    };
-    // 清单经管道交给它，写完就关上：Windows 自带的 OpenSSH 从重定向的文件读标准输入时会一直挂住
-    let mut child = ssh_keygen()
-        .args(["-Y", "verify", "-I", NAMESPACE, "-n", NAMESPACE, "-f"])
-        .arg(&signers)
-        .arg("-s")
-        .arg(dir.join("SHA256SUMS.sig"))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(needed)?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write as _;
-        // 写不进去（它已经退出）时照样等它的结果
-        let _ = stdin.write_all(&sums);
-    }
-    let out = child.wait_with_output().map_err(needed)?;
-    if !out.status.success() {
-        return Err(format!(
-            "the signature of the release does not check: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(())
+    let read =
+        |name: &str| fs::read(dir.join(name)).map_err(|e| format!("cannot read `{name}`: {e}"));
+    let sums = read("SHA256SUMS")?;
+    let sig = String::from_utf8_lossy(&read("SHA256SUMS.sig")?).into_owned();
+    crate::sshsig::verify(key, NAMESPACE, &sig, &sums)
+        .map_err(|e| format!("the signature of the release does not check: {e}"))
 }
 
 /// The digest `sums` lists for `name`, in the format of `sha256sum`.
@@ -303,24 +273,83 @@ fn sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// `ssh-keygen`, started on Windows without a console: OpenSSH for Windows
-/// reads a passphrase it wants from the console, not from standard input,
-/// and would wait for one forever; without a console it fails instead.
-fn ssh_keygen() -> Command {
-    #[allow(unused_mut, reason = "set on Windows only")]
-    let mut cmd = Command::new("ssh-keygen");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
+    use std::process::Output;
+    use std::time::{Duration, Instant};
+
+    /// `ssh-keygen`, started on Windows without a console: OpenSSH for Windows
+    /// reads a passphrase it wants from the console, not from standard input,
+    /// and would wait for one forever; without a console it fails instead.
+    fn ssh_keygen() -> Command {
+        #[allow(unused_mut, reason = "set on Windows only")]
+        let mut cmd = Command::new("ssh-keygen");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd
+    }
+
+    /// Runs `cmd` with `input` on its standard input and ends it after `limit`:
+    /// OpenSSH for Windows never returns from `-Y verify`, and a test must not wait for it.
+    fn output_within(cmd: &mut Command, input: &[u8], limit: Duration) -> io::Result<Output> {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // 写不进去（它已经退出）时照样等它的结果；写完关上，它读到结尾
+            let _ = stdin.write_all(input);
+        }
+        // 两个输出在线程里读：它写满管道也不会停住，主线程只管计时
+        let read = |pipe: Option<Box<dyn Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut bytes);
+                }
+                bytes
+            })
+        };
+        let stdout = read(
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        );
+        let stderr = read(
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        );
+        let end = Instant::now() + limit;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= end {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("it did not answer within {} s", limit.as_secs()),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        Ok(Output {
+            status,
+            stdout: stdout.join().unwrap_or_default(),
+            stderr: stderr.join().unwrap_or_default(),
+        })
+    }
 
     #[test]
     fn what_to_keep_installed() {
@@ -357,11 +386,14 @@ mod tests {
 
     #[test]
     fn only_a_signature_by_the_key_is_accepted() {
-        let ok = |c: &mut Command| c.output().is_ok_and(|o| o.status.success());
+        // 限时跑：卡住的 ssh-keygen 让测试失败，而不是一直挂着
+        let ok = |c: &mut Command| {
+            output_within(c, b"", Duration::from_secs(15)).is_ok_and(|o| o.status.success())
+        };
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         let keygen = |name: &str| {
-            ok(super::ssh_keygen()
+            ok(ssh_keygen()
                 .args(["-q", "-t", "ed25519", "-N", "", "-f"])
                 .arg(d.join(name)))
         };
@@ -378,7 +410,7 @@ mod tests {
         };
         fs::write(d.join("SHA256SUMS"), "ab12  a.tar.gz\n").unwrap();
         let sign = |name: &str| {
-            assert!(ok(super::ssh_keygen()
+            assert!(ok(ssh_keygen()
                 .args(["-Y", "sign", "-q", "-n", NAMESPACE, "-f"])
                 .arg(d.join(name))
                 .arg(d.join("SHA256SUMS"))));
@@ -392,7 +424,7 @@ mod tests {
         // 别的用途的签名也不认
         fs::write(d.join("SHA256SUMS"), "ab12  a.tar.gz\n").unwrap();
         let _ = fs::remove_file(d.join("SHA256SUMS.sig"));
-        assert!(ok(super::ssh_keygen()
+        assert!(ok(ssh_keygen()
             .args(["-Y", "sign", "-q", "-n", "file", "-f"])
             .arg(d.join("signer"))
             .arg(d.join("SHA256SUMS"))));

@@ -17,7 +17,9 @@ name = "crateshare-launcher"
 path = "src/launcher.rs"
 
 [dependencies]
+base64.workspace = true
 crateshare-store.workspace = true
+ed25519-dalek = "2.2"
 flate2.workspace = true
 home.workspace = true
 rustc-stable-hash.workspace = true
