@@ -72,11 +72,17 @@ fn main() {
         run(&proxy, &args);
     }
     // 和代理一样设全名与 RUSTUP_HOME：cargo 拿它们给 `rustc -vV` 的缓存做键，
-    // 下面起的每个 rustc 代理也就都落到同一个工具链
+    // 下面起的每个 rustc 代理也就都落到同一个工具链。CARGO_HOME 代理也会设，
+    // 构建脚本和测试里读它的（如再调起 rustup 的 cargo）靠这一项
     // SAFETY: single-threaded, before anything else reads the environment.
     unsafe {
         env::set_var("RUSTUP_TOOLCHAIN", name);
         env::set_var("RUSTUP_HOME", &rustup_home);
+        if env::var_os("CARGO_HOME").is_none() {
+            if let Some(home) = layout.bin.parent() {
+                env::set_var("CARGO_HOME", home);
+            }
+        }
     }
     let command = subcommand(rest);
     stop_warm(command);
