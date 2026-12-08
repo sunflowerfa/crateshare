@@ -1,48 +1,142 @@
-# crateshare
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/readme/hero-dark.svg">
+    <img alt="crateshare：各 crate を一度だけビルドし、すべてのチェックアウトで復元する" src=".github/readme/hero-light.svg" width="100%">
+  </picture>
+</p>
 
-[English](README.md) · [简体中文](README.zh-CN.md) · 日本語
+<p align="center">
+  <a href="https://github.com/sunflowerfa/crateshare/releases"><img alt="Release" src="https://img.shields.io/github/v/release/sunflowerfa/crateshare?style=flat-square&color=2563eb&label=release"></a>
+  <a href="#ライセンス"><img alt="License: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-2563eb?style=flat-square"></a>
+  <img alt="Platforms: macOS, Linux, Windows" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-2563eb?style=flat-square">
+  <img alt="Rust 1.95 or later" src="https://img.shields.io/badge/rust-1.95%2B-2563eb?style=flat-square">
+  <a href="https://github.com/sunflowerfa/crateshare/actions/workflows/crateshare-tests.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/sunflowerfa/crateshare/crateshare-tests.yml?branch=main&style=flat-square&label=tests"></a>
+</p>
 
-**プロジェクトのすべてのチェックアウトで、各 crate を一度だけビルドする Cargo。**
+<p align="center">
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <b>日本語</b>
+</p>
 
-crateshare は [Cargo](https://github.com/rust-lang/cargo) のフォークで、独立して保守しています。Rust の公式プロジェクトではなく、Rust プロジェクトや Cargo チームとは関係ありません。Cargo の各安定版に追従し（[Cargo への追従](#cargo-への追従)を参照）、Cargo 本来の機能と動作はそのままに、フォークで追加した部分を以下で説明します。
+git worktree、クローン、複数のコーディングエージェントがそれぞれ作業するコピー。Cargo では、どれもすべてを最初からビルドし、成果物を個別に持ちます。**crateshare** は、これらのチェックアウトで共有するビルド済みユニットのストアを持ちます。チェックアウトは、ほかのチェックアウトが同じ入力でまだコンパイルしていないものだけをコンパイルし、残りはファイルのクローンとして復元するので、追加のディスク容量を使いません（APFS、Btrfs、XFS）。プロジェクト側の変更は不要です。
 
-git worktree、クローン、複数のコーディングエージェントがそれぞれ作業するコピー。Cargo では、どれもすべてを最初からビルドし、成果物を個別に持ちます。crateshare は、これらのチェックアウトで共有するビルド済みユニットのストアを追加します。チェックアウトは、ほかのチェックアウトが同じ入力でまだコンパイルしていないものだけをコンパイルし、残りはストアから復元します。復元はファイルのクローンなので、追加のディスク容量を使いません（APFS、Btrfs、XFS）。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/readme/stats-ja-dark.svg">
+  <img alt="新しいチェックアウトの初回ビルド 1.2 秒（Cargo 107.4 秒）。5 つの worktree のディスク 7.7 GB（Cargo 43.1 GB）。編集を元に戻す 0.5 秒（Cargo 18.0 秒）。" src=".github/readme/stats-ja-light.svg" width="100%">
+</picture>
 
-プロジェクト側の変更は不要です。各チェックアウトはこれまでどおり自分の `target` ディレクトリを持ち、`--target-dir` もツールチェーンもそのまま。安定版 Rust 1.95 以降で動作します。
+> [!NOTE]
+> crateshare は [Cargo](https://github.com/rust-lang/cargo) のフォークで、独立して保守しています。Rust の公式プロジェクトではなく、Rust プロジェクトや Cargo チームとは関係ありません。Cargo の各安定版に追従し、Cargo 本来の機能と動作はそのままです。
 
-![同じコミットの 5 つの worktree：ビルド時間とディスク使用量](crates/crateshare-tools/bench/results/worktrees.svg)
+## クイックスタート
+
+Apple シリコンの macOS の場合（Linux は target を `x86_64-unknown-linux-gnu` に。Windows 版と過去のリリースは[リリースページ](https://github.com/sunflowerfa/crateshare/releases)にあります）：
+
+```sh
+tag=v1.100.0-cs.1 target=aarch64-apple-darwin
+curl -LO https://github.com/sunflowerfa/crateshare/releases/download/$tag/crateshare-$tag-$target.tar.gz
+tar xzf crateshare-$tag-$target.tar.gz
+crateshare-$tag-$target/cargo-crateshare install --from crateshare-$tag-$target
+```
+
+これだけです。すべてのプロジェクトで `cargo build`、`cargo test` などが crateshare を通るようになり、`cargo crateshare status` で使用中のストアを確認できます。`cargo crateshare uninstall` で rustup の `cargo` に戻ります。
+
+## プラットフォーム
+
+| | macOS | Linux | Windows |
+|---|---|---|---|
+| リリース | arm64 | x86_64 | x86_64 |
+| 追加のディスクなしで復元できるファイルシステム | APFS | Btrfs、XFS。ext4 では完全なコピー | NTFS では完全なコピー。ReFS は未検証 |
+| インクリメンタルキャッシュの共有 | 対応 | 対応 | 非対応 |
+| バックグラウンドのウォームアップ | 対応 | 対応 | 未対応 |
+| テスト | Cargo のテストスイートと crateshare のテスト | 同上、CI で実行 | crateshare のテスト、CI で実行 |
+| 実測 | 下記のベンチマーク | まだ | まだ |
+
+Windows と、Btrfs・XFS のない Linux でも、新しいチェックアウトはコンパイルせずに復元しますが、復元のたびに完全なコピーになります。Windows では、新しいチェックアウトでの最初の編集で、関係する crate を全体コンパイルします。
+
+## 仕組み
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/readme/flow-ja-dark.svg">
+  <img alt="各チェックアウトの cargo build は crateshare を通り、入力からユニットをキー化し、ストアにあれば検証して復元、なければコンパイルして保存する。" src=".github/readme/flow-ja-light.svg" width="100%">
+</picture>
+
+ユニットに対して rustc を実行する前に、crateshare は次の内容からキーを作ります：チェックアウトのパスを除いた rustc の呼び出し、ソースの内容、依存先の成果物の内容、環境変数、ツールチェーン。そのキーのビルドがストアにあれば、そのビルドで rustc が報告したすべての入力をこのチェックアウトと照合し、成果物をクローンしてそれぞれのハッシュを検証し、rustc のメッセージを再生します。なければコンパイルし、コンパイル中に入力が変わらなかった場合だけ結果を保存します。パスは相対パスで書き込まれます（`--remap-path-prefix`、ビルドスクリプトがコンパイルする C には `-ffile-prefix-map`）。成果物にまだチェックアウトのパスが含まれるユニットは、そのチェックアウトでのみ復元されます。ストアとキーの実装は [crates/crateshare-store](crates/crateshare-store) にあります。
 
 ## 最適化の内容
 
-実測値は後述の[ベンチマーク](#ベンチマーク)によるものです。「既定」はインストール直後の状態で、設定はすべて `.cargo/config.toml` の `[crateshare]` テーブルに書きます。
+| | 得られるもの | 既定 |
+|---|---|---|
+| **ビルド結果の共有ストア** | 別の場所でビルド済みのコミットなら、新しい worktree はコンパイルせず復元 | 有効 |
+| **ビルドスクリプト実行結果の共有** | ビルドスクリプトとそれがコンパイルする C コードを、チェックアウトごとではなく一度だけ実行 | レジストリと git の依存は有効。自分のパッケージは列挙したときのみ |
+| **インクリメンタルキャッシュの共有** | 新しい worktree での最初の編集からインクリメンタルにコンパイル | 有効（`fast-dev`）、Unix、rustc 1.100+ |
+| **バックグラウンドのウォームアップ** | キャッシュを共有できない場合、復元した crate のキャッシュをバックグラウンドで作成 | キャッシュを共有しない場合 |
+| **元に戻す・ブランチに戻る** | ほかのチェックアウトがまだ使っているバージョンを復元 | 有効 |
+| **`check` / `clippy` / `doc` が `build` を再利用** | ビルド済みの依存を二度チェックしない | 有効 |
+| **全プロジェクトで一つのストア** | 同じボリューム上の全プロジェクトで、依存は一度だけビルド | 有効 |
+| **同時ビルドでもコンパイルは一度** | 2 つのチェックアウトが同時に同じユニットを必要とすると、一方がコンパイルし、もう一方が復元 | 有効 |
+| **デバッグ情報の軽量化** | `dev` ビルドを小さく：自分の crate は行テーブルのみ、依存はなし | 有効（`fast-dev`）、`dev` のみ |
+| **メタデータの二重保存をやめる** | `.rlib` に `.rmeta` の複製を埋め込まない | 有効（`fast-dev`）、`dev` のみ |
+| **Cranelift** | nightly で自分の crate のコード生成が速くなる | 有効（`fast-dev`）、インストール時のみ |
+| **自動クリーンアップ** | ストアを 50 GiB 以内に保ち、ディスクが残り少なければ空ける | 有効 |
 
-| 最適化 | 内容 | 効果 | 既定 |
+<details>
+<summary><b>それぞれの内容と無効にする方法</b></summary>
+
+<br>
+
+設定はすべて `.cargo/config.toml` の `[crateshare]` テーブルに書きます。
+
+| 最適化 | 内容 | 実測 | 設定 |
 |---|---|---|---|
-| **ビルド結果の共有ストア** | 各ユニットを入力（ソース、依存先の成果物、フラグ、環境変数、ツールチェーン）からキー化し、成果物をストアに一度だけ保存して、必要なチェックアウトにクローンする | 別の場所でビルド済みのコミットで新しい worktree を作ると 90 秒 → 10〜17 秒。5 つの worktree で 43.1 GB → 7.7〜17.1 GB | 有効 |
-| **ビルドスクリプト実行結果の共有** | build script の出力と `OUT_DIR` に書いたファイル（コンパイルした C コードを含む）を保存する | 依存クレートのビルドスクリプトがチェックアウトごとではなく一度だけ実行される | レジストリと git の依存は有効。自分のパッケージは `build-scripts` に列挙したときのみ |
-| **インクリメンタルキャッシュの共有**（`share-incremental`） | ワークスペースの crate をコンパイルするとき、チェックアウトごとにキャッシュを作らず、ストア内の rustc インクリメンタルキャッシュを直接使う | 新しい worktree での最初の編集：43.8 秒 → 13.7 秒 | `fast-dev` で有効。Unix、rustc 1.100 以降 |
-| **バックグラウンドのウォームアップ**（`warm-incremental`） | キャッシュを共有できない場合、復元した crate をバックグラウンドで低優先度のまま再コンパイルし、チェックアウト自身のキャッシュを作る | ウォームアップ後の最初の編集がインクリメンタルになる：22 crate のワークスペースで 54 秒 → 6.8 秒 | キャッシュを共有しない場合に有効。Windows は未対応 |
-| **元に戻す・ブランチに戻る** | ほかのチェックアウトがまだ使っているバージョンを復元する。`keep-for-undo` はこのチェックアウトの以前のビルドも残す | 2 つの編集を元に戻す：12.0 秒 → 3.2 秒。`keep-for-undo` なら 1.2 秒（約 3.5 GB 増） | 有効。`keep-for-undo` は無効 |
-| **`check`・`clippy`・`doc` が `build` を再利用**（`check-reuse-build`） | `cargo build` でビルド済みのサードパーティライブラリを、`cargo check`、`cargo clippy`、`cargo doc`、rust-analyzer がそのまま使う | 依存クレートを二度チェックしない | 有効 |
-| **全プロジェクトで一つのストア** | `$CARGO_HOME` と同じボリューム上のプロジェクトは `$CARGO_HOME/crateshare/store` を共有する | 同じフラグの同じ依存は、全プロジェクトで一度だけビルドされる | 有効 |
-| **同時ビルドでもコンパイルは一度** | 複数のチェックアウトが同時に同じユニットを必要とすると、一つがコンパイルし、ほかは完了を待って復元する | 並行してビルドするエージェントが同じユニットを何度もコンパイルしない | 有効 |
-| **デバッグ情報の軽量化**（`lean-dev`） | `dev` プロファイルで、ワークスペースのメンバーは行テーブルのみ、依存クレートはデバッグ情報なし。`debug` を明示した設定が優先 | 開発ビルドが小さくなり、書き込み・リンク・保存の量が減る | `fast-dev` で有効。`dev` プロファイルのみ |
-| **メタデータの二重保存をやめる**（`no-embed-metadata`） | `dev` プロファイルで、`.rlib` に `.rmeta` の複製を埋め込まない | ライブラリごとにディスクと I/O を節約 | `fast-dev` で有効。`dev` プロファイルのみ |
-| **Cranelift**（`cranelift`） | nightly で `rustc-codegen-cranelift-preview` が入っていれば、`dev` プロファイルのワークスペースメンバーを Cranelift でコンパイルする。依存クレートは LLVM のまま | 自分の crate のコード生成が速くなる | `fast-dev` で有効（条件を満たす場合） |
-| **並列フロントエンド**（`parallel-frontend`） | rustc に `-Zthreads=N` を渡す | 大きな crate が速くなることがある。ただし成果物が実行ごとに変わることがあり、キャッシュのヒットが減る | 無効 |
-| **自動クリーンアップ** | 編集途中のバージョンはビルド直後に削除。ストアの上限は 50 GiB。ディスクが残り少ないと、使われていないチェックアウトの分を削除。ビルドディレクトリも整理。macOS では rustc がライブラリの横に残すオブジェクトファイルを削除 | 下記の操作をすべて終えた 6 つの worktree：16.2 GB、整理後 10.2 GB（Cargo は 51.6 GB） | 有効 |
+| **ビルド結果の共有ストア** | 各ユニットを入力（ソース、依存先の成果物、フラグ、環境変数、ツールチェーン）からキー化し、成果物をストアに一度だけ保存して、必要なチェックアウトにクローンする | 別の場所でビルド済みのコミットで新しい worktree：90 秒 → 10〜17 秒。5 つの worktree：43.1 GB → 7.7〜17.1 GB | `enabled = false`、コマンド単位なら `CRATESHARE=0` |
+| **ビルドスクリプト実行結果の共有** | build script の出力と `OUT_DIR` に書いたファイル（コンパイルした C コードを含む）を保存する | 依存クレートのビルドスクリプトは一度だけ実行 | `build-scripts`（自分のパッケージ）、`unshared-build-scripts` |
+| **インクリメンタルキャッシュの共有** | ワークスペースの crate をコンパイルするとき、チェックアウトごとにキャッシュを作らず、ストア内の rustc インクリメンタルキャッシュを直接使う | 新しい worktree での最初の編集：43.8 秒 → 13.7 秒 | `share-incremental` |
+| **バックグラウンドのウォームアップ** | キャッシュを共有できない場合、復元した crate をバックグラウンドで低優先度のまま再コンパイルし、チェックアウト自身のキャッシュを作る | ウォームアップ後の最初の編集：22 crate のワークスペースで 54 秒 → 6.8 秒 | `warm-incremental = false` |
+| **元に戻す・ブランチに戻る** | ほかのチェックアウトがまだ使っているバージョンを復元する。`keep-for-undo` はこのチェックアウトの以前のビルドも残す | 2 つの編集を元に戻す：12.0 秒 → 3.2 秒。`keep-for-undo` なら 1.2 秒（約 3.5 GB 増） | `keep-for-undo = true` |
+| **`check`・`clippy`・`doc` が `build` を再利用** | `cargo build` でビルド済みのサードパーティライブラリを、`cargo check`、`cargo clippy`、`cargo doc`、rust-analyzer がそのまま使う | 依存クレートを二度チェックしない | `check-reuse-build = false` |
+| **全プロジェクトで一つのストア** | `$CARGO_HOME` と同じボリューム上のプロジェクトは `$CARGO_HOME/crateshare/store` を共有する | 同じフラグの同じ依存は一度だけビルド | `store = "<パス>"` |
+| **同時ビルドでもコンパイルは一度** | 複数のチェックアウトが同時に同じユニットを必要とすると、一つがコンパイルし、ほかは完了を待って復元する | 並行してビルドするエージェントが同じユニットを二度コンパイルしない | — |
+| **デバッグ情報の軽量化** | `dev` プロファイルで、ワークスペースのメンバーは行テーブルのみ、依存クレートはデバッグ情報なし。`debug` を明示した設定が優先 | 書き込み・リンク・保存の量が減る | `lean-dev` |
+| **メタデータの二重保存をやめる** | `dev` プロファイルで、`.rlib` に `.rmeta` の複製を埋め込まない | ライブラリごとにディスクと I/O を節約 | `no-embed-metadata` |
+| **Cranelift** | nightly で `rustc-codegen-cranelift-preview` が入っていれば、`dev` プロファイルのワークスペースメンバーを Cranelift でコンパイルする。依存クレートは LLVM のまま | コード生成が速くなる | `cranelift` |
+| **並列フロントエンド** | rustc に `-Zthreads=N` を渡す。成果物が実行ごとに変わることがあり、キャッシュのヒットが減る | 大きな crate が速くなることがある | `parallel-frontend`、既定は無効 |
+| **自動クリーンアップ** | 編集途中のバージョンはビルド直後に削除。ストアの上限は 50 GiB。ディスクが残り少ないと、使われていないチェックアウトの分を削除。ビルドディレクトリも整理。macOS では rustc がライブラリの横に残すオブジェクトファイルを削除 | ベンチマークの操作をすべて終えた 6 つの worktree：16.2 GB、整理後 10.2 GB（Cargo は 51.6 GB） | `max-size`、`max-unused` |
 
-`fast-dev = false` にすると、まとめている 4 つのオプションを無効にし、安定版 rustc のオプションとプロファイルどおりのデバッグ情報だけを使います。配布用のリリースビルド（既定では `dist`、`private-profiles` を参照）はストアを読み書きしません。
+`fast-dev = false` にすると、まとめている 4 つのオプション（インクリメンタルキャッシュの共有、デバッグ情報の軽量化、メタデータの二重保存をやめる、Cranelift）を無効にし、安定版 rustc のオプションとプロファイルどおりのデバッグ情報だけを使います。配布用のリリースビルド（既定では `dist`、`private-profiles` を参照）はストアを読み書きしません。
+
+</details>
 
 ## ベンチマーク
 
-[nsh](https://github.com/longbridge/nsh)（コミット `33b1b50`）の `nsh-cli` の dev ビルド（762 ユニット）で計測しました。マシンは Apple M4 Pro（14 コア、48 GB）、すべて Rust 1.100.0、構成ごとに別の Cargo home を使い、同じマシンで各 1 回実行しました。ディスクはボリュームの空き容量の減少分で、クローンは一度だけ数えています。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/readme/bench-ja-dark.svg">
+  <img alt="nsh、同じコミットの新しい worktree を 5 つ：順にビルドして 122.3 秒（Cargo 449.8 秒）、ディスク 7.7 GB（Cargo 43.1 GB）、2 つの編集を元に戻して 3.2 秒（Cargo 12.0 秒）。" src=".github/readme/bench-ja-light.svg" width="100%">
+</picture>
 
-- **Cargo**：標準の 1.100.0。
-- **crateshare、安定版のみ**：安定版 rustc のオプションとプロファイルどおりのデバッグ情報。`fast-dev = false` に相当。
-- **crateshare、共有 + 軽量**：`share-incremental` と軽量なデバッグ情報（ワークスペースの crate は行テーブルのみ、依存クレートはなし）。現在はどちらも既定で有効です。
+### より大きなワークスペース（現在のコード）
 
-計測に使ったのは以前の開発版です。その後、各チェックアウトがストア内の共有インクリメンタルキャッシュを（コピーではなく）直接使うようになり、`fast-dev` が既定になりました。このベンチマークはまだ再計測していません。[次の節](#より大きなワークスペース現在のコード)は現在のコードで計測したものです。
+50 パッケージ・354 依存のワークスペースを、インクリメンタルコンパイルを有効にした `release` プロファイルでビルドしました。そのため `dev` プロファイルにのみ効く `lean-dev` と `no-embed-metadata` は関係しません。同じマシンで、既定設定の現在のコードと標準の Cargo 1.100.0 を各 1 回計測しています。新しいチェックアウトは、そのコミットがストアにあり、マシンが空いている状態でビルドしました。
+
+| 操作 | Cargo | crateshare |
+|---|---:|---:|
+| 新しいチェックアウトの初回ビルド | 107.4 秒 | **1.2 秒** |
+| その直後にメインの crate を編集 | **17.1 秒** | 28.8 秒 |
+| もう一度編集 | **16.0 秒** | 16.7 秒 |
+| 編集を元に戻す | 18.0 秒 | **0.5 秒** |
+| 新しいチェックアウトと最初の編集の合計 | 124.5 秒 | **30.0 秒** |
+| 新しいチェックアウトでメインの crate に `cargo clippy` | **25.9 秒** | 27.2 秒 |
+
+新しいチェックアウトでの最初の編集は Cargo より時間がかかります。ほかのチェックアウトがストアに残したインクリメンタルキャッシュを使ってコンパイルしますが、ここでは nsh のベンチマークほど短縮できませんでした。原因はまだわかっていません。以降の編集は Cargo と同じ速さです。ストアの形式が変わるアップグレードの後は、最初の新しいチェックアウトで、既存のチェックアウトが再ビルドする必要のなかった分もコンパイルします（ここでは 67.4 秒）。
+
+<details>
+<summary><b>nsh ベンチマークの詳細</b></summary>
+
+<br>
+
+[nsh](https://github.com/longbridge/nsh)（コミット `33b1b50`）の `nsh-cli` の dev ビルド（762 ユニット）で計測しました。マシンは Apple M4 Pro（14 コア、48 GB）、すべて Rust 1.100.0、構成ごとに別の Cargo home を使い、同じマシンで各 1 回実行しました。ディスクはボリュームの空き容量の減少分で、クローンは一度だけ数えています。計測に使ったのは以前の開発版です。その後、各チェックアウトがストア内の共有インクリメンタルキャッシュを（コピーではなく）直接使うようになり、`fast-dev` が既定になりました。このベンチマークはまだ再計測していません。
+
+- **安定版のみ**：安定版 rustc のオプションとプロファイルどおりのデバッグ情報。`fast-dev = false` に相当。
+- **共有 + 軽量**：`share-incremental` と軽量なデバッグ情報。現在はどちらも既定で有効です。
 
 同じコミットの新しい worktree を 5 つ、順にビルド：
 
@@ -55,8 +149,6 @@ git worktree、クローン、複数のコーディングエージェントが�
 | 5 | 89.5 秒 | 19.5 秒 | 9.8 秒 |
 | **合計** | **449.8 秒** | **152.1 秒** | **122.3 秒** |
 | **ディスク** | **43.1 GB** | **17.1 GB** | **7.7 GB** |
-
-![各 worktree のビルド時間](crates/crateshare-tools/bench/results/builds.svg)
 
 続いて、それらの中で作業（編集は 3 回の中央値）：
 
@@ -73,8 +165,6 @@ git worktree、クローン、複数のコーディングエージェントが�
 | ディスク：以上をすべて終えた 6 つの worktree | 51.6 GB | 25.2 GB | 16.2 GB |
 | 同上、整理後 | 51.6 GB | 25.2 GB | 10.2 GB |
 
-![編集、元に戻す、新しい worktree](crates/crateshare-tools/bench/results/edits.svg)
-
 数値の背景：
 
 - **2 つ目以降の worktree。** crateshare はほかの 761 ユニットを、ビルドスクリプトの実行結果とそれがコンパイルする C コードも含めて復元します。`nsh-cli` は自身のパスを成果物に埋め込む（`env!("CARGO_MANIFEST_DIR")`）ため、どちらでも worktree ごとにコンパイルされます。自身のパスを埋め込まないプロジェクトなら、すべて復元できます。
@@ -83,20 +173,9 @@ git worktree、クローン、複数のコーディングエージェントが�
 - **2 つの worktree での同時ビルド**は、それぞれ自分の `target` で行われます。同じユニットが必要な場合は、一方がコンパイルし、もう一方が復元します。
 - **ディスク。** 各ユニットの各バージョンはストアに一度だけ保存され、使うチェックアウトにクローンされます。「共有 + 軽量」の整理後の値は、`cargo crateshare gc` が 10 分間使われていないインクリメンタルキャッシュを回収した後のものです。
 
-### より大きなワークスペース（現在のコード）
+計測スクリプトは [bench/worktrees.sh](crates/crateshare-tools/bench/worktrees.sh)、結果は [bench/results/bench.txt](crates/crateshare-tools/bench/results/bench.txt) にあります。
 
-50 パッケージ・354 依存のワークスペースを、インクリメンタルコンパイルを有効にした `release` プロファイルでビルドしました。そのため `dev` プロファイルにのみ効く `lean-dev` と `no-embed-metadata` は関係しません。同じマシンで、既定設定の現在のコードと標準の Cargo 1.100.0 を各 1 回計測しています。新しいチェックアウトは、そのコミットがストアにあり、マシンが空いている状態でビルドしました。
-
-| 操作 | Cargo | crateshare |
-|---|---:|---:|
-| 新しいチェックアウトの初回ビルド | 107.4 秒 | 1.2 秒 |
-| その直後にメインの crate を編集 | 17.1 秒 | 28.8 秒 |
-| もう一度編集 | 16.0 秒 | 16.7 秒 |
-| 編集を元に戻す | 18.0 秒 | 0.5 秒 |
-| 新しいチェックアウトと最初の編集の合計 | 124.5 秒 | 30.0 秒 |
-| 新しいチェックアウトでメインの crate に `cargo clippy` | 25.9 秒 | 27.2 秒 |
-
-新しいチェックアウトでの最初の編集は Cargo より時間がかかります。ほかのチェックアウトがストアに残したインクリメンタルキャッシュを使ってコンパイルしますが、ここでは上のベンチマークほど短縮できませんでした。原因はまだわかっていません。以降の編集は Cargo と同じ速さです。ストアの形式が変わるアップグレードの後は、最初の新しいチェックアウトで、既存のチェックアウトが再ビルドする必要のなかった分もコンパイルします（ここでは 67.4 秒）。
+</details>
 
 ## 標準の Cargo との比較
 
@@ -121,12 +200,49 @@ git worktree、クローン、複数のコーディングエージェントが�
 | 更新 | rustup | 毎日、このリポジトリのリリースから。SSH 署名を検証。固定・無効化も可能 |
 | 上流への追従 | — | Cargo の各安定版に追従。Cargo 自身のテストスイートを通過条件とする |
 
-## インストール
+## コマンド
 
-[リリース](https://github.com/sunflowerfa/crateshare/releases)（macOS arm64、Linux x86_64、Windows x86_64）から自分のプラットフォームのアーカイブを展開し、次を実行します。
+| | |
+|---|---|
+| `cargo crateshare status` | インストールされたリリース、ガードの状態、ここで使うストア |
+| `cargo crateshare why` | 前回のビルドで、復元せずにコンパイルしたものとその理由 |
+| `cargo crateshare usage` | ストアと、それを使う各チェックアウトのサイズ |
+| `cargo crateshare sources <プログラム>` | プログラムにリンクされたユニットがどこでビルドされたか |
+| `cargo crateshare gc` | ストアを今すぐ整理（普段は自動で実行）。`-n` で削除対象の表示のみ |
+| `cargo crateshare update` | 署名を検証したうえで最新のリリースをインストール |
+| `cargo crateshare uninstall` | crateshare を削除し、rustup の `cargo` に戻す |
+| `CRATESHARE=0 cargo …` | ストアを使わずにビルド |
+| `CRATESHARE=stock cargo …` | ツールチェーン付属の Cargo を実行 |
+
+`$CARGO_HOME` と同じボリュームでは全プロジェクトが `$CARGO_HOME/crateshare/store` を共有し、別のボリュームでは git リポジトリごとに `.git/crateshare` を使います。別のボリュームにある複数のリポジトリで共有するには、それらより上の `.cargo/config.toml` でストアを指定します。
+
+```toml
+[crateshare]
+store = "/path/on/the/same/volume"
+build-scripts = ["my-sys"]   # ビルドスクリプトの実行結果を共有する自分のパッケージ
+max-size = "40GB"            # ストアの上限。既定は 50 GiB
+```
+
+すべてのオプション、ビルドスクリプトの規則、クリーンアップとインクリメンタルキャッシュの詳細、制限の一覧は [crates/crateshare-tools/README.md](crates/crateshare-tools/README.md)（英語）にあります。
+
+<details>
+<summary><b><code>install</code> が変更するもの、更新、リリースの手動検証</b></summary>
+
+<br>
+
+`install` は rustup の `cargo` プロキシを脇に移し（名前を変えるだけです。このプロキシは rustup 本体です）、その場所にランチャーを置きます。ランチャーは rustup と同じ規則でツールチェーンを選び（`cargo +toolchain`、`RUSTUP_TOOLCHAIN`、`rust-toolchain.toml`）、そのツールチェーンの rustc で crateshare を実行します。Rust 1.95 より古いツールチェーンでは、そのツールチェーン自身の Cargo を実行します。`rustup self update` はプロキシを元に戻してしまうため、`install` は rustup の自動セルフアップデートを無効にし、macOS と Linux ではガード（LaunchAgent または systemd ユーザーの path ユニット。`$CARGO_HOME/bin` が変わると起動。`--no-guard` で省略可）を入れて、ランチャーを元に戻します。リリース版は `cargo -V` に自身を表示します：`cargo 1.100.0 (…) (crateshare v1.100.0-cs.1)`。
+
+`cargo crateshare update` は、SSH 署名とチェックサムを検証したうえで最新のリリースをインストールします。crateshare は 1 日に 1 回、バックグラウンドで自動的にも確認します。`CRATESHARE_UPDATE=0`、または `$CARGO_HOME/config.toml` の `[crateshare]` に `update = false` やリリース名（`update = "v1.100.0-cs.1"`）を書くと、無効化または固定できます。
+
+ダウンロードを自分で検証するには（OpenSSH 8.1 以降）：
 
 ```sh
-./cargo-crateshare install --from .
+tag=v1.100.0-cs.1
+base=https://github.com/sunflowerfa/crateshare/releases/download/$tag
+curl -LO $base/SHA256SUMS -LO $base/SHA256SUMS.sig
+echo 'crateshare-release namespaces="crateshare-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPVqzXagof/W89iiwdnnyAG43wY1gEv2kA5bT4nXdHxM' > allowed_signers
+ssh-keygen -Y verify -f allowed_signers -I crateshare-release -n crateshare-release -s SHA256SUMS.sig < SHA256SUMS
+shasum -a 256 -c --ignore-missing SHA256SUMS
 ```
 
 ソースからビルドする場合：
@@ -136,40 +252,11 @@ cargo build --release -p cargo -p crateshare-tools
 target/release/cargo-crateshare install --from target/release
 ```
 
-`install` は rustup の `cargo` プロキシを脇に移し（名前を変えるだけです。このプロキシは rustup 本体です）、その場所にランチャーを置きます。ランチャーは rustup と同じ規則でツールチェーンを選び（`cargo +toolchain`、`RUSTUP_TOOLCHAIN`、`rust-toolchain.toml`）、そのツールチェーンの rustc で crateshare を実行します。Rust 1.95 より古いツールチェーンでは、そのツールチェーン自身の Cargo を実行します。`rustup self update` はプロキシを元に戻してしまうため、`install` は rustup の自動セルフアップデートを無効にし、macOS と Linux ではガード（LaunchAgent または systemd ユーザーの path ユニット。`$CARGO_HOME/bin` が変わると起動。`--no-guard` で省略可）を入れて、ランチャーを元に戻します。`cargo crateshare uninstall` はガードを削除し、すべてを元に戻します。リリース版は `cargo -V` に自身を表示します：`cargo 1.100.0 (…) (crateshare v1.100.0-cs.1)`。
-
-`cargo crateshare update` は、SSH 署名とチェックサムを検証したうえで最新のリリースをインストールします。crateshare は 1 日に 1 回、バックグラウンドで自動的にも確認します。`CRATESHARE_UPDATE=0`、または `$CARGO_HOME/config.toml` の `[crateshare]` に `update = false` やリリース名（`update = "v1.100.0-cs.1"`）を書くと、無効化または固定できます。
-
-## 使い方
-
-プロジェクト側の変更は不要です。`$CARGO_HOME` と同じボリュームでは全プロジェクトが `$CARGO_HOME/crateshare/store` を共有し、別のボリュームでは git リポジトリごとに `.git/crateshare` を使います。別のボリュームにある複数のリポジトリで共有するには、それらより上の `.cargo/config.toml` でストアを指定します。
-
-```toml
-[crateshare]
-store = "/path/on/the/same/volume"
-build-scripts = ["my-sys"]   # ビルドスクリプトの実行結果を共有する自分のパッケージ
-max-size = "40GB"            # ストアの上限。既定は 50 GiB
-```
-
-| | |
-|---|---|
-| `cargo crateshare status` | インストールされたリリース、ガードの状態、ここで使うストア |
-| `cargo crateshare why` | 前回のビルドで、復元せずにコンパイルしたものとその理由 |
-| `cargo crateshare usage` | ストアと、それを使う各チェックアウトのサイズ |
-| `cargo crateshare sources <プログラム>` | プログラムにリンクされたユニットがどこでビルドされたか |
-| `cargo crateshare gc` | ストアを今すぐ整理（普段は自動で実行）。`-n` で削除対象の表示のみ |
-| `CRATESHARE=0 cargo …` | ストアを使わずにビルド |
-| `CRATESHARE=stock cargo …` | ツールチェーン付属の Cargo を実行 |
-
-すべてのオプション、ビルドスクリプトの規則、クリーンアップとインクリメンタルキャッシュの詳細、制限の一覧は [crates/crateshare-tools/README.md](crates/crateshare-tools/README.md)（英語）にあります。
+</details>
 
 ### 1 台のマシンで複数のエージェントを動かす
 
 ビルドはそれぞれ全コアを使います。複数のエージェントが同時にビルドする場合は、各セッションに `CARGO_BUILD_JOBS` = コア数 ÷ 同時ビルド数 を設定してください。12 コア・16 GB のマシンで Cargo を 3 つ同時にクリーンビルドしたところ、各 4 ジョブのほうが各 12 ジョブより 9.6% 短くなりました（1 回の計測。どちらもスワップは発生せず）。
-
-## 仕組み
-
-ユニットに対して rustc を実行する前に、crateshare は次の内容からキーを作ります：チェックアウトのパスを除いた rustc の呼び出し、ソースの内容、依存先の成果物の内容、環境変数、ツールチェーン。そのキーのビルドがストアにあれば、そのビルドで rustc が報告したすべての入力をこのチェックアウトと照合し、成果物をクローンしてそれぞれのハッシュを検証し、rustc のメッセージを再生します。なければコンパイルし、コンパイル中に入力が変わらなかった場合だけ結果を保存します。チェックアウトのパスは相対パスで書き込まれます（`--remap-path-prefix`、ビルドスクリプトがコンパイルする C には `-ffile-prefix-map`）。成果物にまだチェックアウトのパスが含まれるユニットは、そのチェックアウトでのみ復元されます。ビルドスクリプトの実行結果も、出力内容と `OUT_DIR` に書いたファイルと一緒に同じ方法で保存されます。ストアとキーの実装は [crates/crateshare-store](crates/crateshare-store) にあります。
 
 ## Cargo への追従
 

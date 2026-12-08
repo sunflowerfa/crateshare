@@ -1,0 +1,48 @@
+# crateshare 在 Linux 与 Windows 上的测试：macOS 在本机跑，这里补另两个平台。
+# Linux 跑 Cargo 的整套测试集（含 crateshare 的），Windows 整套太慢，只跑 crateshare 自己的部分
+name: crateshare tests
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", ".github/readme/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TEST_DISABLE_NIGHTLY: 1
+
+jobs:
+  test:
+    name: Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            suite: ""
+          - os: windows-latest
+            suite: crateshare
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -V
+      - name: crateshare's crates
+        run: cargo test -p crateshare-store -p crateshare-tools
+      - name: Cargo's test suite ${{ matrix.suite && format('(only {0})', matrix.suite) || '' }}
+        run: cargo test --test testsuite ${{ matrix.suite }}
