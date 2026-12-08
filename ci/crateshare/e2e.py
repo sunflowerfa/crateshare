@@ -23,6 +23,8 @@ from pathlib import Path
 
 EXE = ".exe" if os.name == "nt" else ""
 FUNCTIONS = 6000
+# core、mid 和 app 的程序：第二个副本应全部恢复
+UNITS = 3
 
 
 def run(cmd, cwd, env, check=True):
@@ -136,8 +138,9 @@ def main():
     # crateshare，共享增量缓存
     sh = {c: timed([cargo] + build, checkouts["shared", c], env) for c in ("a", "b")}
     n, why = restored(cargo, checkouts["shared", "b"], env)
-    if n < 2:
-        failures.append(f"the second checkout restored {n} units, not at least 2:\n{why}")
+    whys = [("shared caches", why)]
+    if n < UNITS:
+        failures.append(f"the second checkout restored {n} of its {UNITS} units:\n{why}")
     edit(checkouts["shared", "b"], 2)
     sh["edit"] = timed([cargo] + build, checkouts["shared", "b"], env)
     store = store_of(cargo, checkouts["shared", "b"], env)
@@ -148,8 +151,9 @@ def main():
     # crateshare，不共享增量缓存、后台预热
     w = {c: timed([cargo] + build, checkouts["warm", c], env) for c in ("a", "b")}
     n, why = restored(cargo, checkouts["warm", "b"], env)
-    if n < 2:
-        failures.append(f"the second checkout (warming) restored {n} units, not at least 2:\n{why}")
+    whys.append(("warmed caches", why))
+    if n < UNITS:
+        failures.append(f"the second checkout (warming) restored {n} of its {UNITS} units:\n{why}")
     t = time.monotonic()
     while not warmed(checkouts["warm", "b"]) and time.monotonic() - t < 600:
         time.sleep(1)
@@ -179,6 +183,8 @@ def main():
     ]
     table += [f"| {name} | {a:.1f} s | {b:.1f} s | {c:.1f} s | {d:.1f} s |" for name, a, b, c, d in rows]
     table.append(f"| Warming after the second build | | | {w['warm']:.1f} s | |")
+    for name, why in whys:
+        table += ["", f"<details><summary><code>cargo crateshare why</code> in the second checkout, {name}</summary>", "", "```", why.strip(), "```", "</details>"]
     text = "\n".join(table) + "\n"
     print(text)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")

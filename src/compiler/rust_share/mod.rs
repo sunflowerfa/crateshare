@@ -1271,11 +1271,19 @@ impl Session {
 
     /// Why an input listed by a stored build does not match here.
     fn differs(&self, path: &Path) -> String {
-        let shown = path.strip_prefix(self.roots.checkout()).unwrap_or(path);
+        // 副本里的路径按 `/` 分隔显示，各平台一样；副本外的照原样
+        let shown = match path.strip_prefix(self.roots.checkout()) {
+            Ok(rel) => rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/"),
+            Err(_) => path.display().to_string(),
+        };
         if path.exists() {
-            format!("`{}` changed", shown.display())
+            format!("`{shown}` changed")
         } else {
-            format!("`{}` is missing", shown.display())
+            format!("`{shown}` is missing")
         }
     }
 

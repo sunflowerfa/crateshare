@@ -94,11 +94,13 @@ pub(super) fn tool_env<'a>(env: impl Iterator<Item = (&'a str, &'a str)>) -> Vec
 }
 
 /// What the C and C++ compilers the `cc` crate picks for the target of
-/// `cmd` say they are (`--version`), and for macOS the SDK's version and
-/// build: compilers and SDKs updated in place keep their paths. `None` when
-/// a compiler cannot be found or does not answer, as for the default
-/// compilers of MSVC and of cross targets other than Windows GNU: then the
-/// run is not shared.
+/// `cmd` say they are (`--version`; for MSVC, see [`msvc`]), and for macOS
+/// the SDK's version and build: compilers and SDKs updated in place keep
+/// their paths. A compiler that is not installed is noted as such: a script
+/// that needs it fails, and once it is installed the key changes. `None`
+/// when a compiler cannot be told or does not answer, as for the default
+/// compilers of cross targets other than Windows GNU: then the run is not
+/// shared.
 fn toolchain(session: &Session, cmd: &ProcessBuilder) -> Option<String> {
     let get = |name: &str| cmd.get_env(name).and_then(|v| v.into_string().ok());
     let target = get("TARGET").unwrap_or_default();
@@ -110,7 +112,7 @@ fn toolchain(session: &Session, cmd: &ProcessBuilder) -> Option<String> {
     // 相对路径的编译器要按脚本的工作目录找，工作目录也算进缓存键
     let relative = programs
         .iter()
-        .any(|(_, p)| p.contains(['/', '\\']) && !Path::new(p).is_absolute());
+        .any(|(_, c)| matches!(c, Compiler::Program(p) if p.contains(['/', '\\']) && !Path::new(p).is_absolute()));
     let cache_key = format!(
         "{target}\0{programs:?}\0{path}\0{sdk}\0{developer}\0{}",
         if relative {
@@ -125,7 +127,8 @@ fn toolchain(session: &Session, cmd: &ProcessBuilder) -> Option<String> {
         return known.clone();
     }
     // 探测用脚本自己的环境和工作目录：Cargo 给脚本单独设的变量（如 DEVELOPER_DIR）也带上
-    let probe = |program: &str, args: &[&str]| -> Option<String> {
+    // `missing`：程序不在时记下的内容；不给就当作认不出
+    let probe = |program: &str, args: &[&str], missing: Option<&str>| -> Option<String> {
         let mut c = std::process::Command::new(program);
         c.args(args);
         for (name, value) in cmd.get_envs() {
@@ -137,21 +140,37 @@ fn toolchain(session: &Session, cmd: &ProcessBuilder) -> Option<String> {
         if let Some(cwd) = &cwd {
             c.current_dir(cwd);
         }
-        let o = c.output().ok().filter(|o| o.status.success())?;
+        let o = match c.output() {
+            Ok(o) => o,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return missing.map(str::to_owned),
+            Err(_) => return None,
+        };
+        if !o.status.success() {
+            return None;
+        }
         let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&o.stderr));
         Some(text)
     };
     let found = (|| {
         let mut out = String::new();
-        for (var, program) in &programs {
-            let (exe, mut args) = words_of(program)?;
-            args.push("--version");
-            out.push_str(&format!("{var}: {program}\n{}", probe(exe, &args)?));
+        for (var, compiler) in &programs {
+            match compiler {
+                Compiler::Program(program) => {
+                    let (exe, mut args) = words_of(program)?;
+                    args.push("--version");
+                    let said = probe(exe, &args, Some("not installed\n"))?;
+                    out.push_str(&format!("{var}: {program}\n{said}"));
+                }
+                Compiler::Msvc => {
+                    let found = msvc(cmd, &target).map(|s| session.roots.normalize(&s))?;
+                    out.push_str(&format!("{var}: cl.exe\n{found}"));
+                }
+            }
         }
         if target.ends_with("-apple-darwin") {
             for what in ["--show-sdk-version", "--show-sdk-build-version"] {
-                out.push_str(&probe("xcrun", &["--sdk", &sdk, what])?);
+                out.push_str(&probe("xcrun", &["--sdk", &sdk, what], None)?);
             }
         }
         Some(out)
@@ -257,16 +276,64 @@ fn printed_path(line: &str) -> Option<&str> {
     (value.starts_with('/') || value.starts_with("\\\\") || drive).then_some(value)
 }
 
+/// A C or C++ compiler the `cc` crate would use.
+#[derive(Debug)]
+enum Compiler {
+    /// A program, as named or by default.
+    Program(String),
+    /// The `cl.exe` of MSVC, found as `cc` finds it when none is named.
+    Msvc,
+}
+
+/// What tells apart the `cl.exe` the `cc` crate finds for `target` when no
+/// compiler is named: its path, which names the version of the tools, its
+/// size and time, and the variables it is run with (the `INCLUDE` and `LIB`
+/// naming the Windows SDK), but `PATH`; `None` if it is not found.
+#[cfg(windows)]
+fn msvc(cmd: &ProcessBuilder, target: &str) -> Option<String> {
+    /// The variables the build script, and so `cc`, sees.
+    struct ScriptEnv<'a>(&'a ProcessBuilder);
+    impl find_msvc_tools::EnvGetter for ScriptEnv<'_> {
+        fn get_env(&self, name: &'static str) -> Option<find_msvc_tools::Env> {
+            self.0.get_env(name).map(find_msvc_tools::Env::Owned)
+        }
+    }
+    let arch = target.split('-').next()?;
+    let tool = find_msvc_tools::find_tool_with_env(arch, "cl.exe", &ScriptEnv(cmd))?;
+    let meta = fs::metadata(tool.path()).ok()?;
+    let mut out = format!(
+        "{} {} {:?}\n",
+        tool.path().display(),
+        meta.len(),
+        meta.modified().ok()?
+    );
+    for (name, value) in tool.env() {
+        if !name.eq_ignore_ascii_case("PATH") {
+            let (name, value) = (name.to_string_lossy(), value.to_string_lossy());
+            out.push_str(&format!("{name}={value}\n"));
+        }
+    }
+    Some(out)
+}
+
+#[cfg(not(windows))]
+fn msvc(_cmd: &ProcessBuilder, _target: &str) -> Option<String> {
+    None
+}
+
 /// The C and C++ compilers (`CC`, `CXX`) the `cc` crate picks for the
 /// target of `cmd`; `None` when that cannot be told.
-fn compilers(cmd: &ProcessBuilder) -> Option<Vec<(&'static str, String)>> {
+fn compilers(cmd: &ProcessBuilder) -> Option<Vec<(&'static str, Compiler)>> {
     let get = |name: &str| cmd.get_env(name).and_then(|v| v.into_string().ok());
     let target = get("TARGET").unwrap_or_default();
     let host = get("HOST").unwrap_or_default();
     let under = target.replace('-', "_");
     let kind = if target == host { "HOST" } else { "TARGET" };
     let mut programs = Vec::new();
-    for (var, default, gnu) in [("CC", "cc", "gcc"), ("CXX", "c++", "g++")] {
+    for (var, default, gnu, clang) in [
+        ("CC", "cc", "gcc", "clang"),
+        ("CXX", "c++", "g++", "clang++"),
+    ] {
         let set = [
             format!("{var}_{target}"),
             format!("{var}_{under}"),
@@ -277,16 +344,28 @@ fn compilers(cmd: &ProcessBuilder) -> Option<Vec<(&'static str, String)>> {
         .find_map(|n| get(n));
         // 交叉编译时 cc 还会按 CROSS_COMPILE、RUSTC_LINKER 推前缀：认不准就不共享
         let prefixed = get("CROSS_COMPILE").is_some() || get("RUSTC_LINKER").is_some();
-        let program = match set {
-            Some(v) => v,
-            None if target == host && !target.contains("-msvc") => default.to_owned(),
+        let compiler = match set {
+            Some(v) => Compiler::Program(v),
+            // 在 Windows 上为 Windows 构建时 cc 不看前缀：MSVC 自己去找 cl.exe，gnullvm 用 clang，GNU 用 gcc
+            None if cfg!(windows) && target.contains("-windows") => {
+                if target.ends_with("-msvc") {
+                    Compiler::Msvc
+                } else if target.ends_with("-gnullvm") {
+                    Compiler::Program(format!("{clang}.exe"))
+                } else {
+                    Compiler::Program(format!("{gnu}.exe"))
+                }
+            }
+            None if target == host && !target.contains("-msvc") => {
+                Compiler::Program(default.to_owned())
+            }
             None if target.ends_with("-windows-gnu") && !prefixed => {
                 let arch = target.split('-').next().unwrap_or_default();
-                format!("{arch}-w64-mingw32-{gnu}")
+                Compiler::Program(format!("{arch}-w64-mingw32-{gnu}"))
             }
             None => return None,
         };
-        programs.push((var, program));
+        programs.push((var, compiler));
     }
     Some(programs)
 }
@@ -468,7 +547,7 @@ impl ScriptShare {
             session,
             unit_dir: unit_dir.to_path_buf(),
             out_dir: out_dir.to_path_buf(),
-            script: script.to_path_buf(),
+            script: program_file(script),
             pkg_root: unit.pkg.root().to_path_buf(),
             package_files,
             immutable,
@@ -557,7 +636,11 @@ impl ScriptShare {
         let under = target.replace('-', "_");
         let kind = if target == host { "HOST" } else { "TARGET" };
         let mut added = Vec::new();
-        for (var, program) in compilers {
+        for (var, compiler) in compilers {
+            // cl.exe 不认 -ffile-prefix-map
+            let Compiler::Program(program) = compiler else {
+                continue;
+            };
             let (flags_var, cxx) = if var == "CC" {
                 ("CFLAGS", false)
             } else {
@@ -1294,6 +1377,17 @@ fn roots_spelled(checkout: &Path, build: &Path) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// The file of the program Cargo runs as `path`: on Windows, Cargo names
+/// it without `.exe`, which the system adds when it starts it.
+fn program_file(path: &Path) -> PathBuf {
+    if path.extension().is_some() {
+        return path.to_path_buf();
+    }
+    let mut file = path.as_os_str().to_owned();
+    file.push(std::env::consts::EXE_SUFFIX);
+    PathBuf::from(file)
 }
 
 /// Whether `needle` occurs in `haystack`.

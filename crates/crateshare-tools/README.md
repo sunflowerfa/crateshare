@@ -127,13 +127,16 @@ and restored like a compiled unit. It is keyed by the script, the package, the e
 Cargo gives the script, the inherited variables a C toolchain is found and
 configured by (`PATH`, `CC`, `AR`, `ARFLAGS`, `CFLAGS`, `CROSS_COMPILE`, `SDKROOT`, ... with
 their `HOST_`, `TARGET_` and per-target forms), and what the C and C++
-compilers the `cc` crate would pick report with `--version` (and for macOS
-targets, the version and build of the SDK `SDKROOT` names, or of the
-default one). When those compilers cannot be told, as for the default
-compilers of MSVC and of cross targets other than Windows GNU (or of
-Windows GNU when `CROSS_COMPILE` or `RUSTC_LINKER` is set), or one does
-not answer, the run is not shared. The compilers are asked with the
-script's environment and working directory.
+compilers the `cc` crate would pick report with `--version` (for MSVC,
+the `cl.exe` it finds, by its path, which names the version of the tools,
+and the `INCLUDE` and `LIB` naming the Windows SDK; for macOS targets, the
+version and build of the SDK `SDKROOT` names, or of the default one). A
+compiler that is not installed counts as such: the run is shared, and
+runs again once one is. When those compilers cannot be told, as for the
+default compilers of cross targets other than Windows GNU (or, on hosts
+other than Windows, of Windows GNU when `CROSS_COMPILE` or `RUSTC_LINKER`
+is set), or one does not answer, the run is not shared. The compilers are
+asked with the script's environment and working directory.
 
 A run is restored when the files and variables the script declared
 (`rerun-if-changed`, `rerun-if-env-changed`, as Cargo parsed them) are

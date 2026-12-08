@@ -294,7 +294,7 @@ fn checkout_paths_bind_units() {
     shared(&b, "build").run();
     // 只有库被恢复：程序里嵌着副本自己的路径
     assert_eq!(report(&b), (1, 1));
-    let out = run(&b, "debug");
+    let out = run(&b, "debug").replace('\\', "/");
     assert!(out.ends_with("b/foo\n"), "{out}");
 }
 
@@ -525,10 +525,10 @@ fn build_script_runs_naming_paths_now_gone_run_again() {
         fn main() {{
             let out = std::env::var("OUT_DIR").unwrap();
             std::fs::write(format!("{{out}}/n.rs"), "pub const N: u32 = 7;").unwrap();
-            println!("cargo::rustc-link-search=native={}");
+            println!("cargo::rustc-link-search=native={{}}", {:?});
         }}
         "#,
-        lib.display()
+        lib.display().to_string()
     );
     let (a, b) = registry_checkouts(&script, "");
     shared(&a, "build -v").run();
@@ -741,7 +741,7 @@ fn build_script_runs_naming_paths_outside_out_dir_are_not_shared() {
         r##"
         fn main() {{
             let out = std::env::var("OUT_DIR").unwrap();
-            println!("cargo::rustc-env=EXTERNAL={}");
+            println!("cargo::rustc-env=EXTERNAL={{}}", {:?});
             std::fs::write(
                 format!("{{out}}/greet.rs"),
                 "pub fn greet() -> &'static str {{ include_str!(concat!(env!(\"EXTERNAL\"), \"/greeting.txt\")) }}",
@@ -749,7 +749,7 @@ fn build_script_runs_naming_paths_outside_out_dir_are_not_shared() {
             .unwrap();
         }}
         "##,
-        external.display()
+        external.display().to_string()
     ));
     shared(&a, "build").run();
     let text = fs::read_to_string(a.root().join("target/crateshare/last-build.json")).unwrap();
@@ -800,7 +800,7 @@ fn build_script_runs_naming_the_checkout_are_not_shared() {
     shared(&b, "build -v")
         .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
         .run();
-    let out = run(&b, "debug");
+    let out = run(&b, "debug").replace('\\', "/");
     assert!(out.ends_with("b/foo/bar\n"), "{out}");
 }
 
