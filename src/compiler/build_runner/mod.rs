@@ -95,7 +95,7 @@ pub struct BuildRunner<'a, 'gctx> {
     /// Manages locks for build units when fine grain locking is enabled.
     pub lock_manager: Arc<LockManager>,
 
-    /// cargo-rust: per-build sharing session slot so concurrent `BuildRunner`s
+    /// crateshare: per-build sharing session slot so concurrent `BuildRunner`s
     /// in the same process never share or steal each other's session.
     pub(crate) rust_share_session: super::rust_share::SessionSlot,
 }
@@ -179,13 +179,13 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             .bcx
             .gctx
             .acquire_package_cache_lock(CacheLockMode::Shared)?;
-        // cargo-rust: 等待本轮构建的后台入库全部完成并收尾 Session，空构建零开销
+        // crateshare: 等待本轮构建的后台入库全部完成并收尾 Session，空构建零开销
         let _share_guard = super::rust_share::BuildGuard::new(&self);
         let mut queue = JobQueue::new(self.bcx);
         self.lto = super::lto::generate(self.bcx)?;
         self.prepare_units()?;
         self.prepare()?;
-        // cargo-rust: stops when what a killed `cargo rust warm` left cannot be
+        // crateshare: stops when what a killed `cargo crateshare warm` left cannot be
         // put back, see `rust_share`.
         super::rust_share::check_warm(&self)?;
         custom_build::build_map(&mut self)?;
@@ -850,12 +850,9 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                         .find(|other| other.mode.is_check())
                 })
                 .or_else(|| {
-                    matching_units
-                        .iter()
-                        .copied()
-                        .find(|other| {
-                            matches!(other.mode, CompileMode::Build) && other.kind == unit.kind
-                        })
+                    matching_units.iter().copied().find(|other| {
+                        matches!(other.mode, CompileMode::Build) && other.kind == unit.kind
+                    })
                 })
                 .or_else(|| {
                     matching_units

@@ -1,6 +1,6 @@
 //! Sharing the runs of build scripts between checkouts: of registry and git
-//! packages, unless named in `cargo-rust.unshared-build-scripts`, and of the
-//! path packages named in `cargo-rust.build-scripts`.
+//! packages, unless named in `crateshare.unshared-build-scripts`, and of the
+//! path packages named in `crateshare.build-scripts`.
 //!
 //! A build script may read anything. A registry or git package never
 //! changes, and Cargo itself does not run its script again in a build
@@ -27,11 +27,11 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::{Arc, Mutex};
 
-use cargo_rust_store::{
+use cargo_util::ProcessBuilder;
+use crateshare_store::{
     Entry, Input, Key, KeyHasher, Manifest, Origin, Provenance, Snapshot, Stat, UnitLock,
     UnitRecord, hash_bytes,
 };
-use cargo_util::ProcessBuilder;
 use filetime::FileTime;
 use tracing::debug;
 
@@ -203,7 +203,7 @@ pub fn exec_script(
         fs::remove_dir_all(&out_dir).and_then(|()| fs::create_dir_all(&out_dir))
     });
     if let Err(e) = cleared {
-        debug!("cargo-rust: cannot empty OUT_DIR to run the build script again: {e}");
+        debug!("crateshare: cannot empty OUT_DIR to run the build script again: {e}");
         replay(&out, &err, on_stdout_line, on_stderr_line)?;
         return Err(failure);
     }
@@ -316,10 +316,10 @@ fn takes_prefix_map(session: &Session, cmd: &ProcessBuilder, program: &str, cxx:
         let dir = session.report_path.parent()?.join("probe");
         fs::create_dir_all(&dir).ok()?;
         let src = dir.join(if cxx { "probe.cpp" } else { "probe.c" });
-        fs::write(&src, "int cargo_rust_probe;\n").ok()?;
+        fs::write(&src, "int crateshare_probe;\n").ok()?;
         let mut c = std::process::Command::new(exe);
         c.args(args)
-            .arg("-ffile-prefix-map=/cargo-rust-probe=.")
+            .arg("-ffile-prefix-map=/crateshare-probe=.")
             .arg("-c")
             .arg(&src)
             .arg("-o")
@@ -361,7 +361,7 @@ pub struct ScriptShare {
     /// Whether the package is from a registry or git, and unpacked where
     /// nothing changes it.
     immutable: bool,
-    /// The run, as `cargo rust why` names it.
+    /// The run, as `cargo crateshare why` names it.
     label: String,
 }
 
@@ -437,12 +437,12 @@ impl ScriptShare {
         let immutable =
             (source.is_registry() || source.is_git()) && session.is_immutable(unit.pkg.root());
         if named(&session.unshared_build_scripts, true) {
-            let why = "its package is in `cargo-rust.unshared-build-scripts`";
+            let why = "its package is in `crateshare.unshared-build-scripts`";
             session.compiled(&label, why.to_owned());
             return Ok(None);
         }
         if !immutable && !named(&session.build_scripts, false) {
-            let why = "its package is not in `cargo-rust.build-scripts`";
+            let why = "its package is not in `crateshare.build-scripts`";
             session.compiled(&label, why.to_owned());
             return Ok(None);
         }
@@ -639,7 +639,7 @@ impl ScriptShare {
         let session = &self.session;
         let roots = &session.roots;
         let norm = |s: &OsStr| -> Option<String> { Some(roots.normalize(s.to_str()?)) };
-        let mut h = KeyHasher::new("cargo-rust build script run");
+        let mut h = KeyHasher::new("crateshare build script run");
         h.str(&session.rustc_version);
         h.key(&session.hash(&self.script)?.0);
         h.str(&norm(self.pkg_root.as_os_str())?);
@@ -690,14 +690,14 @@ impl ScriptShare {
                 Ok(output) => {
                     session.count(|r| r.restored += 1);
                     debug!(
-                        "cargo-rust: restored build script run {}",
+                        "crateshare: restored build script run {}",
                         entry.dir.display()
                     );
                     return Restore::Done(output);
                 }
                 // 换下一个条目；都不行就照常运行，OUT_DIR 没有动过
                 Err(RestoreFailed::Untouched(e)) => {
-                    debug!("cargo-rust: cannot restore {}: {e}", entry.dir.display());
+                    debug!("crateshare: cannot restore {}: {e}", entry.dir.display());
                     miss.get_or_insert_with(|| "the stored run cannot be restored".to_owned());
                 }
                 // 旧的 OUT_DIR 挪不回去了：留着备份，不再试别的条目（下一次会先清掉备份所在的位置）
@@ -705,7 +705,7 @@ impl ScriptShare {
                     // 脚本照常运行，它和 Cargo 一样预期 OUT_DIR 已经建好
                     let _ = fs::create_dir_all(&self.out_dir);
                     debug!(
-                        "cargo-rust: cannot restore {}: {e}; the previous OUT_DIR is in {}",
+                        "crateshare: cannot restore {}: {e}; the previous OUT_DIR is in {}",
                         entry.dir.display(),
                         aside.display()
                     );
@@ -750,7 +750,7 @@ impl ScriptShare {
             };
             if !same {
                 debug!(
-                    "cargo-rust: {} differs from {}",
+                    "crateshare: {} differs from {}",
                     path.display(),
                     entry.dir.display()
                 );
@@ -923,7 +923,7 @@ impl ScriptShare {
         })
     }
 
-    /// The record of the unit for `<build-dir>/cargo-rust/units.json`. Its
+    /// The record of the unit for `<build-dir>/crateshare/units.json`. Its
     /// outputs include the script's stdout as Cargo keeps it, so removing
     /// them makes Cargo run the script again.
     fn record(
@@ -997,7 +997,7 @@ impl ScriptStarted {
             }
             Ok(Err(reason)) => reason,
             Err(e) => {
-                debug!("cargo-rust: cannot store a build script run: {e}");
+                debug!("crateshare: cannot store a build script run: {e}");
                 "error"
             }
         };
@@ -1162,7 +1162,7 @@ impl ScriptStarted {
 
         let lines = |s: &str| s.lines().map(|l| roots.normalize(l)).collect();
         let manifest = Manifest {
-            format: cargo_rust_store::FORMAT,
+            format: crateshare_store::FORMAT,
             pre_key: self.pre_key.to_hex(),
             inputs,
             env,
@@ -1178,7 +1178,7 @@ impl ScriptStarted {
             session.stored(&dir);
         }
         debug!(
-            "cargo-rust: stored build script run {} (new: {new})",
+            "crateshare: stored build script run {} (new: {new})",
             dir.display()
         );
         let entry = Entry {

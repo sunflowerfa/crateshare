@@ -1,0 +1,38 @@
+[package]
+name = "crateshare-tools"
+version = "0.1.0"
+rust-version = "1.98"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Installs crateshare in place of the rustup `cargo` proxy, and inspects and clears its store."
+publish = false
+
+[[bin]]
+name = "cargo-crateshare"
+path = "src/main.rs"
+
+[[bin]]
+name = "crateshare-launcher"
+path = "src/launcher.rs"
+
+[dependencies]
+crateshare-store.workspace = true
+flate2.workspace = true
+home.workspace = true
+rustc-stable-hash.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+toml = { workspace = true, features = ["std", "parse", "serde"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+filetime.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

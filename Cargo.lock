@@ -379,7 +379,6 @@ dependencies = [
  "cargo-credential-macos-keychain",
  "cargo-credential-wincred",
  "cargo-platform 0.3.3",
- "cargo-rust-store",
  "cargo-test-support",
  "cargo-util",
  "cargo-util-schemas",
@@ -388,6 +387,7 @@ dependencies = [
  "clap_complete",
  "color-print",
  "crates-io",
+ "crateshare-store",
  "curl",
  "curl-sys",
  "filetime",
@@ -520,36 +520,6 @@ checksum = "dd0061da739915fae12ea00e16397555ed4371a6bb285431aab930f61b0aa4ba"
 dependencies = [
  "serde",
  "serde_core",
-]
-
-[[package]]
-name = "cargo-rust-store"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "filetime",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "cargo-rust-tools"
-version = "0.1.0"
-dependencies = [
- "cargo-rust-store",
- "filetime",
- "flate2",
- "home 0.5.12",
- "libc",
- "rustc-stable-hash",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "tar",
- "tempfile",
- "toml",
 ]
 
 [[package]]
@@ -868,6 +838,36 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "url",
+]
+
+[[package]]
+name = "crateshare-store"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "filetime",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "crateshare-tools"
+version = "0.1.0"
+dependencies = [
+ "crateshare-store",
+ "filetime",
+ "flate2",
+ "home 0.5.12",
+ "libc",
+ "rustc-stable-hash",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tar",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]

@@ -5,13 +5,13 @@
 //! checkouts and, on a hit, clones the stored outputs into the build
 //! directory and replays what rustc printed, instead of running it. On a
 //! miss rustc runs as usual and [`Started::finish`] stores the outputs. See
-//! the `cargo-rust-store` crate for the rules that keep this correct.
+//! the `crateshare-store` crate for the rules that keep this correct.
 //!
-//! The store is found from the `[cargo-rust]` table of the configuration
+//! The store is found from the `[crateshare]` table of the configuration
 //! (`store = "<dir>"`, relative to the directory holding `.cargo/`), else in
-//! the repository's common git directory, `.git/cargo-rust`, so every
-//! worktree of a repository shares one. `CARGO_RUST=0` or
-//! `cargo-rust.enabled = false` turns it off.
+//! the repository's common git directory, `.git/crateshare`, so every
+//! worktree of a repository shares one. `CRATESHARE=0` or
+//! `crateshare.enabled = false` turns it off.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -25,14 +25,14 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use crate::util::data_structures::{HashMap, HashSet};
-use cargo_rust_store::{
+use cargo_util::{ProcessBuilder, paths};
+use crateshare_store::{
     CheckoutUse, ContentIndex, Entry, Input, Key, KeyHasher, Kind, Manifest, Origin, Provenance,
     Roots, Snapshot, Stat, Store, UnitLock, UnitRecord, Units, UnitsLock, git_common_dir, git_dirs,
     hash_bytes, hash_file_with, now_nanos, read_file, resolve_default_store, same_volume,
     volume_of,
     warm::{Journal, WarmUnit},
 };
-use cargo_util::{ProcessBuilder, paths};
 use filetime::FileTime;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
@@ -54,7 +54,7 @@ mod script;
 mod seed;
 pub use script::{ScriptPlan, exec_script};
 
-/// Parallel frontend thread setting for `[cargo-rust]`: `true` picks up to 8
+/// Parallel frontend thread setting for `[crateshare]`: `true` picks up to 8
 /// threads (`min(cores, 8)`), `false` or `1` disables it, or an explicit count.
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -63,7 +63,7 @@ enum ParallelFrontend {
     Threads(usize),
 }
 
-/// The `[cargo-rust]` configuration table.
+/// The `[crateshare]` configuration table.
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 struct Config {
@@ -102,7 +102,7 @@ struct Config {
     /// during `cargo check`, `cargo clippy`, `cargo doc`, and `rust-analyzer`
     /// by compiling shareable external dependencies in `Build` mode (on by
     /// default; set `check-reuse-build = false` or
-    /// `CARGO_RUST_CHECK_REUSE_BUILD=0` to check them as `.rmeta` only).
+    /// `CRATESHARE_CHECK_REUSE_BUILD=0` to check them as `.rmeta` only).
     check_reuse_build: Option<bool>,
     /// Avoid embedding `.rmeta` inside `.rlib` (`-Zembed-metadata=no`), saving
     /// ~30% disk and I/O; enabled on stable rustc 1.95+ via per-crate
@@ -120,10 +120,10 @@ struct Config {
     /// Use the Cranelift codegen backend for local host crates in `dev`-root
     /// profiles on nightly rustc when `rustc_codegen_cranelift` is installed.
     cranelift: Option<bool>,
-    /// Read by `cargo rust gc`; named here so Cargo does not warn about it.
+    /// Read by `cargo crateshare gc`; named here so Cargo does not warn about it.
     #[allow(dead_code, reason = "read by the gc tool")]
     max_size: Option<serde::de::IgnoredAny>,
-    /// Read by `cargo rust gc`, as `max_size`.
+    /// Read by `cargo crateshare gc`, as `max_size`.
     #[allow(dead_code, reason = "read by the gc tool")]
     max_unused: Option<serde::de::IgnoredAny>,
 }
@@ -135,7 +135,7 @@ impl Config {
 
     fn use_check_reuse_build(&self, gctx: &GlobalContext) -> bool {
         if gctx
-            .get_env_os("CARGO_RUST_CHECK_REUSE_BUILD")
+            .get_env_os("CRATESHARE_CHECK_REUSE_BUILD")
             .is_some_and(|v| v == "0")
         {
             return false;
@@ -170,11 +170,11 @@ impl Config {
     }
 }
 
-/// Active `[cargo-rust]` configuration when cargo-rust is enabled for this
-/// Cargo invocation (honors `CARGO_RUST=0`, test sandbox isolation, and
-/// `cargo-rust.enabled = false`).
+/// Active `[crateshare]` configuration when crateshare is enabled for this
+/// Cargo invocation (honors `CRATESHARE=0`, test sandbox isolation, and
+/// `crateshare.enabled = false`).
 fn active_config(gctx: &GlobalContext) -> Option<Config> {
-    let switch = gctx.get_env_os("CARGO_RUST");
+    let switch = gctx.get_env_os("CRATESHARE");
     if switch.as_ref().is_some_and(|v| *v == "0") {
         return None;
     }
@@ -182,7 +182,7 @@ fn active_config(gctx: &GlobalContext) -> Option<Config> {
         return None;
     }
     let config = gctx
-        .get::<Option<Config>>(["cargo-rust"])
+        .get::<Option<Config>>(["crateshare"])
         .ok()
         .flatten()
         .unwrap_or_default();
@@ -203,7 +203,7 @@ fn has_configured_bootstrap(gctx: &GlobalContext) -> bool {
         .is_some_and(|env| env.contains_key("RUSTC_BOOTSTRAP"))
 }
 
-/// Whether cargo-rust should enable `-Zembed-metadata=no` for `rustc` to avoid
+/// Whether crateshare should enable `-Zembed-metadata=no` for `rustc` to avoid
 /// duplicating `.rmeta` inside `.rlib`. Further narrowed by
 /// [`reconcile_no_embed_metadata`] once profile, extra args, and unit flags are
 /// known, keeping artifact planning and rustc invocations in sync.
@@ -274,7 +274,7 @@ pub fn external_build_sig(
     kind.fingerprint_hash().hash(&mut ph);
     let profile_kind_hash = Hasher::finish(&ph);
 
-    let mut h = KeyHasher::new("cargo-rust built-dep");
+    let mut h = KeyHasher::new("crateshare built-dep");
     h.str(pkg_id.name().as_str());
     h.str(&pkg_id.version().to_string());
     h.str(&pkg_id.source_id().as_url().to_string());
@@ -465,7 +465,7 @@ pub fn check_fallback_plan(
         .bcx
         .target_data
         .info(unit.kind)
-        .cargo_rust_no_embed_metadata()
+        .crateshare_no_embed_metadata()
         && unit.benefits_from_no_embed_metadata();
     let nightly = matches!(
         build_runner.bcx.rustc().version.pre.as_str(),
@@ -509,7 +509,7 @@ pub fn open_check_reuse_store(
     Store::open_existing(&store_dir).ok().flatten()
 }
 
-/// Finalizes cargo-rust's automatic `-Zembed-metadata=no` before artifact
+/// Finalizes crateshare's automatic `-Zembed-metadata=no` before artifact
 /// outputs, `--extern` args, fingerprints, or `rustc` commands are computed.
 /// Disables it on private profiles (e.g. `dist`), on non-dev profiles when
 /// enabled only implicitly via `fast-dev`, or whenever any unit carries user
@@ -523,7 +523,7 @@ pub fn reconcile_no_embed_metadata(
 ) {
     let gctx = ws.gctx();
     let Some(config) = active_config(gctx) else {
-        target_data.disable_cargo_rust_no_embed_metadata();
+        target_data.disable_crateshare_no_embed_metadata();
         return;
     };
     let is_private = is_private_profile(&config, profiles);
@@ -555,7 +555,7 @@ pub fn reconcile_no_embed_metadata(
         || has_user_unstable
         || has_configured_bootstrap(gctx)
     {
-        target_data.disable_cargo_rust_no_embed_metadata();
+        target_data.disable_crateshare_no_embed_metadata();
     }
 }
 
@@ -648,7 +648,7 @@ fn env_flags_incompatible_with_cranelift(gctx: &GlobalContext, host: &str) -> bo
     flags_incompatible_with_cranelift(&flags)
 }
 
-/// Disables cargo-rust's automatic Cranelift backend when resolved target
+/// Disables crateshare's automatic Cranelift backend when resolved target
 /// rustflags (including `[target.'cfg(...)']` tables) or `cargo rustc` extra
 /// arguments request LTO, bitcode, or coverage incompatible with Cranelift.
 pub fn reconcile_cranelift(
@@ -665,7 +665,7 @@ pub fn reconcile_cranelift(
     }
 }
 
-/// Profile-level optimizations configured under `[cargo-rust]`.
+/// Profile-level optimizations configured under `[crateshare]`.
 pub struct ProfileOpts {
     /// Use `line-tables-only` for workspace members and `debug = false` for
     /// dependencies in `dev`-root profiles unless explicitly overridden.
@@ -675,7 +675,7 @@ pub struct ProfileOpts {
     pub cranelift: bool,
 }
 
-/// Returns profile-level options from `[cargo-rust]` for `rustc`.
+/// Returns profile-level options from `[crateshare]` for `rustc`.
 pub fn profile_opts(gctx: &GlobalContext, rustc: &crate::util::Rustc) -> ProfileOpts {
     let Some(config) = active_config(gctx) else {
         return ProfileOpts {
@@ -775,7 +775,7 @@ pub struct Session {
     provenance: Provenance,
     report: Mutex<Report>,
     /// Where each unit of the build directory came from, see
-    /// [`cargo_rust_store::UnitRecord`].
+    /// [`crateshare_store::UnitRecord`].
     units: Mutex<Units>,
     units_path: PathBuf,
     /// This build's log of restored units, see [`Session::record`].
@@ -783,16 +783,16 @@ pub struct Session {
     /// Lazily started background workers for hashing and publishing compiled
     /// units off Cargo's critical path.
     bg: Mutex<BgState>,
-    /// The `cargo-rust` tool, run once a day to clean the store, and after
+    /// The `crateshare` tool, run once a day to clean the store, and after
     /// builds that restored units to warm their incremental caches.
     gc_tool: Option<PathBuf>,
     /// Where restored units to warm are listed, when they are warmed, see
-    /// [`cargo_rust_store::warm`].
+    /// [`crateshare_store::warm`].
     warm_dir: Option<PathBuf>,
     /// Starting incremental caches from other checkouts', when on and
     /// rustc allows it.
     seed: Option<seed::Seed>,
-    /// `cargo-rust.keep-for-undo`.
+    /// `crateshare.keep-for-undo`.
     keep_for_undo: bool,
     /// Threads for rustc's parallel frontend (`-Zthreads=N`, `<= 1` disables).
     parallel_frontend: usize,
@@ -811,7 +811,7 @@ pub struct Session {
 }
 
 /// What happened to the units of a build, written to
-/// `<build-dir>/cargo-rust/last-build.json`.
+/// `<build-dir>/crateshare/last-build.json`.
 #[derive(Default, Serialize)]
 struct Report {
     restored: u32,
@@ -821,7 +821,7 @@ struct Report {
     /// When the build ended, in seconds since the epoch.
     finished_at: u64,
     /// The units compiled, and build scripts run, here rather than
-    /// restored, and why; see `cargo rust why`.
+    /// restored, and why; see `cargo crateshare why`.
     compiled: Vec<Compiled>,
 }
 
@@ -846,7 +846,7 @@ struct Sketch {
 }
 
 /// The file in a unit's directory holding its [`Sketch`].
-const SKETCH: &str = "cargo-rust-key.json";
+const SKETCH: &str = "crateshare-key.json";
 
 /// The crate an artifact file name is of: `libbar-0123abcd.rmeta` is `bar`.
 fn crate_of(file: &str) -> &str {
@@ -865,7 +865,7 @@ fn listed(names: &[String]) -> String {
     }
 }
 
-/// How a unit is named in `cargo rust why`.
+/// How a unit is named in `cargo crateshare why`.
 fn label(unit: &Unit) -> String {
     format!(
         "{} {} ({})",
@@ -894,7 +894,7 @@ impl BackgroundPool {
         for i in 0..count {
             let rx = Arc::clone(&rx);
             if let Ok(handle) = thread::Builder::new()
-                .name(format!("cargo-rust-pub-{i}"))
+                .name(format!("crateshare-pub-{i}"))
                 .spawn(move || {
                     loop {
                         let job = rx.lock().unwrap().recv();
@@ -996,7 +996,7 @@ impl Session {
         let session = match Session::new(build_runner, &build) {
             Ok(session) => session.map(Arc::new),
             Err(e) => {
-                let msg = format!("cargo-rust: not sharing build units: {e:#}");
+                let msg = format!("crateshare: not sharing build units: {e:#}");
                 build_runner.bcx.gctx.shell().warn(msg)?;
                 None
             }
@@ -1031,7 +1031,7 @@ impl Session {
         let same_volume = same_volume(&store_dir, build);
         if !same_volume {
             gctx.shell().warn(format!(
-                "cargo-rust: not sharing build units: the store `{}` is on another volume than \
+                "crateshare: not sharing build units: the store `{}` is on another volume than \
                  the build directory `{}`",
                 store_dir.display(),
                 build.display()
@@ -1041,7 +1041,7 @@ impl Session {
         let store = match Store::open(&store_dir) {
             Ok(s) => s,
             Err(e) => {
-                debug!("cargo-rust: cannot open store {}: {e}", store_dir.display());
+                debug!("crateshare: cannot open store {}: {e}", store_dir.display());
                 return Ok(None);
             }
         };
@@ -1070,11 +1070,11 @@ impl Session {
                 .collect()
         });
         private_profiles.sort();
-        let private_dir = build.join("cargo-rust");
+        let private_dir = build.join("crateshare");
         paths::create_dir_all(&private_dir)?;
         let gc_tool = Some(
             home.join("bin")
-                .join(format!("cargo-rust{}", std::env::consts::EXE_SUFFIX)),
+                .join(format!("cargo-crateshare{}", std::env::consts::EXE_SUFFIX)),
         )
         .filter(|p| p.is_file());
         // Windows 上 warm 被强杀后，它起的 rustc 不再拿着构建锁：先只在 Unix 上预热
@@ -1308,7 +1308,7 @@ impl Session {
                     io::Write::write_all(&mut file, &line)
                 });
             if let Err(e) = logged {
-                debug!("cargo-rust: cannot log a restored unit: {e}");
+                debug!("crateshare: cannot log a restored unit: {e}");
                 return false;
             }
         }
@@ -1339,7 +1339,7 @@ impl Session {
             .fetch_add(bytes, portable_atomic::Ordering::Relaxed);
     }
 
-    /// Starts `cargo rust gc --auto` in the background, at most once an
+    /// Starts `cargo crateshare gc --auto` in the background, at most once an
     /// hour, or sooner once the builds since the last one stored more than
     /// half of what the entries no build directory uses may take.
     fn start_gc(&self, replaced: bool) {
@@ -1393,11 +1393,11 @@ impl Session {
             .stderr(std::process::Stdio::null())
             .spawn();
         if let Err(e) = started {
-            debug!("cargo-rust: cannot start cleaning the store: {e}");
+            debug!("crateshare: cannot start cleaning the store: {e}");
         }
     }
 
-    /// Starts `cargo rust warm` in the background when restored units are
+    /// Starts `cargo crateshare warm` in the background when restored units are
     /// listed to warm, by this build or by one that stopped warming.
     fn start_warm(&self) {
         let listed = self.warm_listed.load(std::sync::atomic::Ordering::Relaxed)
@@ -1419,7 +1419,7 @@ impl Session {
             .stderr(std::process::Stdio::null())
             .spawn();
         if let Err(e) = started {
-            debug!("cargo-rust: cannot start warming incremental caches: {e}");
+            debug!("crateshare: cannot start warming incremental caches: {e}");
         }
     }
 }
@@ -1432,7 +1432,7 @@ impl Drop for Session {
         }
         let index = self.index.get_mut().unwrap();
         if let Err(e) = index.save(&self.index_path, &|_| false) {
-            debug!("cargo-rust: cannot save the content index: {e}");
+            debug!("crateshare: cannot save the content index: {e}");
         }
         // 只写这次构建的记录，在锁里并进别的档位、目标同时写的
         let mine = std::mem::take(self.units.get_mut().unwrap());
@@ -1470,13 +1470,13 @@ impl Drop for Session {
                 .store
                 .register(&used, self.keep_for_undo)
                 .unwrap_or_else(|e| {
-                    debug!("cargo-rust: cannot register the build directory: {e}");
+                    debug!("crateshare: cannot register the build directory: {e}");
                     false
                 }))
         });
         match saved {
             Ok(replaced) => self.start_gc(replaced),
-            Err(e) => debug!("cargo-rust: cannot save the unit records: {e}"),
+            Err(e) => debug!("crateshare: cannot save the unit records: {e}"),
         }
         self.start_warm();
         let report = self.report.get_mut().unwrap();
@@ -1496,7 +1496,7 @@ impl Drop for Session {
 /// prepared when its rustc invocation is.
 pub struct UnitShare {
     session: Arc<Session>,
-    /// The unit, as `cargo rust why` names it.
+    /// The unit, as `cargo crateshare why` names it.
     label: String,
     out_dir: PathBuf,
     /// Output files expected from rustc, relative to `out_dir`.
@@ -1509,7 +1509,7 @@ pub struct UnitShare {
     /// Whether the outputs name their own path: a dynamic library records
     /// it as its install name on macOS, which programs linking it load it by.
     names_itself: bool,
-    /// Whether cargo-rust itself injected `-Zembed-metadata=no` on this unit.
+    /// Whether crateshare itself injected `-Zembed-metadata=no` on this unit.
     own_no_embed_metadata: bool,
     /// Signature for recording confirmed external `rlib` `Build` entries so
     /// subsequent `check`/`clippy`/`doc` runs reuse them without affecting
@@ -1620,7 +1620,7 @@ impl UnitShare {
             .bcx
             .target_data
             .info(unit.kind)
-            .cargo_rust_no_embed_metadata()
+            .crateshare_no_embed_metadata()
             && unit.benefits_from_no_embed_metadata();
         let built_dep_sig = (!unit.pkg.package_id().source_id().is_path()
             && !unit.is_std
@@ -1907,7 +1907,7 @@ impl UnitShare {
         let mut sketch = Sketch::default();
         let roots = &session.roots;
         let norm = |s: &OsStr| -> Option<String> { Some(roots.normalize(s.to_str()?)) };
-        let mut h = KeyHasher::new("cargo-rust unit");
+        let mut h = KeyHasher::new("crateshare unit");
         h.str(&session.rustc_version);
         let mut toolchain = KeyHasher::new("toolchain");
         toolchain.str(&session.rustc_version);
@@ -2267,13 +2267,13 @@ impl UnitShare {
             match self.restore_entry(&entry) {
                 Ok(replay) => {
                     session.count(|r| r.restored += 1);
-                    debug!("cargo-rust: restored {}", entry.dir.display());
+                    debug!("crateshare: restored {}", entry.dir.display());
                     self.list_warm(&entry, rustc);
                     return Ok(replay);
                 }
                 Err(e) => {
                     // 换下一个条目；都不行就照常编译，rustc 会覆盖恢复了一半的文件
-                    debug!("cargo-rust: cannot restore {}: {e}", entry.dir.display());
+                    debug!("crateshare: cannot restore {}: {e}", entry.dir.display());
                     miss.get_or_insert_with(|| "the stored build cannot be restored".to_owned());
                 }
             }
@@ -2283,7 +2283,7 @@ impl UnitShare {
 
     /// Lists a unit just restored from `entry` to be compiled again in the
     /// background, when rustc compiles it incrementally: it comes without
-    /// its incremental cache, see [`cargo_rust_store::warm`].
+    /// its incremental cache, see [`crateshare_store::warm`].
     #[tracing::instrument(skip_all)]
     fn list_warm(&self, entry: &Entry, rustc: &ProcessBuilder) {
         let session = &self.session;
@@ -2331,14 +2331,14 @@ impl UnitShare {
             return;
         };
         // 指向库内 shared-incremental 桶的单元绝不排入后台 warm 队列：既无需预热，
-        // 也彻底杜绝旧版 v3 `cargo-rust warm` 无租约写入 v4 共享桶的跨版本竞态
+        // 也彻底杜绝旧版 v3 `cargo-crateshare warm` 无租约写入 v4 共享桶的跨版本竞态
         let inc_path = Path::new(incremental);
         if inc_path.starts_with(
             session
                 .store
                 .root()
-                .join(cargo_rust_store::incremental::SHARED),
-        ) || cargo_rust_store::incremental::shared_store_root_of(inc_path).is_some()
+                .join(crateshare_store::incremental::SHARED),
+        ) || crateshare_store::incremental::shared_store_root_of(inc_path).is_some()
         {
             return;
         }
@@ -2417,7 +2417,7 @@ impl UnitShare {
             Ok(()) => session
                 .warm_listed
                 .store(true, std::sync::atomic::Ordering::Relaxed),
-            Err(e) => debug!("cargo-rust: cannot list {name} to warm: {e}"),
+            Err(e) => debug!("crateshare: cannot list {name} to warm: {e}"),
         }
     }
 
@@ -2443,7 +2443,7 @@ impl UnitShare {
             };
             if !same {
                 debug!(
-                    "cargo-rust: {} differs from {}",
+                    "crateshare: {} differs from {}",
                     path.display(),
                     entry.dir.display()
                 );
@@ -2536,23 +2536,23 @@ fn restored_key(entry: &Entry, name: &str, hex: &str, dst: &Path) -> io::Result<
     Ok((key, hashed_at))
 }
 
-/// Puts back the outputs a killed `cargo rust warm` left aside in one of
+/// Puts back the outputs a killed `cargo crateshare warm` left aside in one of
 /// the profile directories `dirs` of this build, see
-/// [`cargo_rust_store::warm`]. Called holding the locks of those
+/// [`crateshare_store::warm`]. Called holding the locks of those
 /// directories, so no `warm` is between moving outputs aside and putting
 /// them back there, and before the units restored from a store that is gone
 /// are forgotten, so that those put back are forgotten too. Those of another
 /// profile are left to its builds, or to the next `warm`. When they can be
 /// neither put back nor removed, [`check_warm`] stops the build.
 fn recover_warm(build: &Path, dirs: &[String]) {
-    let path = build.join("cargo-rust").join("warm-journal");
+    let path = build.join("crateshare").join("warm-journal");
     let journal = match Journal::read(&path) {
         Ok(Some(journal)) => journal,
         Ok(None) => return,
         // 读不出就不知道挪开了什么：不能往下判新鲜
         Err(e) => {
             *WARM_LEFT.lock().unwrap() = Some(format!(
-                "cargo-rust: cannot read `{}`, the journal of a background `cargo rust warm`: \
+                "crateshare: cannot read `{}`, the journal of a background `cargo crateshare warm`: \
                  {e}; remove the build directory and build again",
                 path.display()
             ));
@@ -2569,8 +2569,8 @@ fn recover_warm(build: &Path, dirs: &[String]) {
     // 放不回去就把这个单元的输出全删掉，让它重编
     if !journal.recover(&path) && !journal.discard(&path) {
         *WARM_LEFT.lock().unwrap() = Some(format!(
-            "cargo-rust: cannot put back, nor remove, the outputs a background \
-             `cargo rust warm` moved aside in `{}`; remove that directory and build again",
+            "crateshare: cannot put back, nor remove, the outputs a background \
+             `cargo crateshare warm` moved aside in `{}`; remove that directory and build again",
             journal.out_dir.display()
         ));
     }
@@ -2697,7 +2697,7 @@ impl LooseObjects {
 }
 
 /// Marks the directory of `unit` used by this build, fresh or not:
-/// `cargo rust gc` removes the unit directories of a build directory that
+/// `cargo crateshare gc` removes the unit directories of a build directory that
 /// no build used for a while.
 pub fn mark_used(build_runner: &BuildRunner<'_, '_>, unit: &Unit) {
     // 不经过 Session：没有单元要编的构建里没人一直拿着它，每次取都会新建再落盘
@@ -2781,7 +2781,7 @@ impl Runner<'_> {
 #[cfg(unix)]
 fn attach_lease_to_cmd(
     cmd: &ProcessBuilder,
-    lease: &cargo_rust_store::incremental::SharedIncLease,
+    lease: &crateshare_store::incremental::SharedIncLease,
 ) -> Option<ProcessBuilder> {
     let fds = lease.try_clone_fds().ok()?;
     let mut leased = cmd.clone();
@@ -2792,7 +2792,7 @@ fn attach_lease_to_cmd(
 #[cfg(not(unix))]
 fn attach_lease_to_cmd(
     _cmd: &ProcessBuilder,
-    _lease: &cargo_rust_store::incremental::SharedIncLease,
+    _lease: &crateshare_store::incremental::SharedIncLease,
 ) -> Option<ProcessBuilder> {
     None
 }
@@ -2819,7 +2819,7 @@ fn exec_with_shared_incremental(
     emit_stdout: &mut dyn FnMut(&str) -> CargoResult<()>,
     emit_stderr: &mut dyn FnMut(&str) -> CargoResult<()>,
 ) -> CargoResult<()> {
-    let leased = cargo_rust_store::incremental::lock_shared_bucket_shared(store_root, shared_dir)
+    let leased = crateshare_store::incremental::lock_shared_bucket_shared(store_root, shared_dir)
         .ok()
         .and_then(|lease| attach_lease_to_cmd(cmd, &lease).map(|c| (lease, c)));
     let Some((lease, leased_cmd)) = leased else {
@@ -2855,12 +2855,12 @@ fn exec_with_shared_incremental(
         match seed::clear_crate_cache(store_root, shared_dir, crate_name) {
             seed::ClearResult::Cleared => {
                 debug!(
-                    "cargo-rust: cleared shared incremental cache for `{crate_name}` \
+                    "crateshare: cleared shared incremental cache for `{crate_name}` \
                      after compiler failure; retrying once"
                 );
                 out_lines.clear();
                 err_lines.clear();
-                let retry_leased = cargo_rust_store::incremental::lock_shared_bucket_shared(
+                let retry_leased = crateshare_store::incremental::lock_shared_bucket_shared(
                     store_root, shared_dir,
                 )
                 .ok()
@@ -2889,7 +2889,7 @@ fn exec_with_shared_incremental(
             }
             seed::ClearResult::Busy => {
                 debug!(
-                    "cargo-rust: shared incremental bucket busy while healing \
+                    "crateshare: shared incremental bucket busy while healing \
                      `{crate_name}`; retrying in private incremental dir"
                 );
                 out_lines.clear();
@@ -3043,7 +3043,7 @@ impl Started {
                 session.count(|r| *r.not_published.entry(reason).or_default() += 1);
             }
             Err(e) => {
-                debug!("cargo-rust: cannot store a unit: {e}");
+                debug!("crateshare: cannot store a unit: {e}");
                 session.count(|r| *r.not_published.entry("error").or_default() += 1);
             }
         }
@@ -3135,7 +3135,7 @@ impl Started {
             return Ok(Err("inputs changed while compiling"));
         }
         if let Some(path) = self.snapshot.changed() {
-            debug!("cargo-rust: {} changed while compiling", path.display());
+            debug!("crateshare: {} changed while compiling", path.display());
             return Ok(Err("inputs changed while compiling"));
         }
 
@@ -3237,7 +3237,7 @@ impl PreparedPublish {
             }
             Ok(Err(reason)) => reason,
             Err(e) => {
-                debug!("cargo-rust: cannot store a unit: {e}");
+                debug!("crateshare: cannot store a unit: {e}");
                 "error"
             }
         };
@@ -3330,7 +3330,7 @@ impl PreparedPublish {
 
         let lines = |v: Vec<String>| v.into_iter().map(|l| roots.normalize(&l)).collect();
         let manifest = Manifest {
-            format: cargo_rust_store::FORMAT,
+            format: crateshare_store::FORMAT,
             pre_key: self.pre_key.to_hex(),
             inputs: self.inputs,
             env: self.env,
@@ -3351,7 +3351,7 @@ impl PreparedPublish {
         {
             let _ = session.store.record_built_dep(sig, &rel);
         }
-        debug!("cargo-rust: stored {} (new: {new})", dir.display());
+        debug!("crateshare: stored {} (new: {new})", dir.display());
         let record = UnitRecord {
             outputs,
             deps: self.deps,
@@ -3423,16 +3423,16 @@ fn configured_store(
     build_dir: &Path,
     honor_off: bool,
 ) -> CargoResult<Option<(PathBuf, Config)>> {
-    let switch = gctx.get_env_os("CARGO_RUST");
+    let switch = gctx.get_env_os("CRATESHARE");
     if honor_off && switch.as_ref().is_some_and(|v| *v == "0") {
         return Ok(None);
     }
-    // Cargo 自己的测试沙箱里默认不共享，测试要共享时设 `CARGO_RUST=1`
+    // Cargo 自己的测试沙箱里默认不共享，测试要共享时设 `CRATESHARE=1`
     if gctx.get_env_os("__CARGO_TEST_ROOT").is_some() && switch.is_none_or(|v| v != "1") {
         return Ok(None);
     }
     let config = gctx
-        .get::<Option<Config>>(["cargo-rust"])?
+        .get::<Option<Config>>(["crateshare"])?
         .unwrap_or_default();
     if config.enabled == Some(false) {
         return Ok(None);
@@ -3484,7 +3484,7 @@ fn checkout_root(bcx: &BuildContext<'_, '_>) -> Option<PathBuf> {
 /// package outside the workspace in full, so a sibling repository gets
 /// other metadata in every checkout, and so does everything depending on
 /// it. With a store configured, the checkout root is used instead; this
-/// depends on the configuration only, not on `CARGO_RUST=0`, so every
+/// depends on the configuration only, not on `CRATESHARE=0`, so every
 /// command of a checkout agrees.
 ///
 /// Called before cargo checks which units are fresh, so it also makes
@@ -3537,7 +3537,7 @@ fn merge_log(log: &Path, units: &mut Units) -> Option<bool> {
 }
 
 /// Removes the outputs of the units of this build directory restored from a
-/// store that is gone (emptied by `cargo rust clear`, of an older format, or
+/// store that is gone (emptied by `cargo crateshare clear`, of an older format, or
 /// no longer configured), so cargo restores them again or compiles them.
 /// Units recorded before origins were, that came from a store, are treated
 /// alike. Only the units of the profile and targets of this build are
@@ -3546,7 +3546,7 @@ fn merge_log(log: &Path, units: &mut Units) -> Option<bool> {
 /// next build, and is used as it is, with a warning.
 fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
     let build = bcx.ws.build_dir().into_path_unlocked();
-    let private = build.join("cargo-rust");
+    let private = build.join("crateshare");
     let path = private.join("units.json");
     // 中断的构建留下的恢复日志（见 `Session::record`）也要看
     let logs: Vec<PathBuf> = fs::read_dir(&private)
@@ -3616,7 +3616,7 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
             if !stale {
                 return true;
             }
-            debug!("cargo-rust: forgetting {rel}, restored from a store that is gone");
+            debug!("crateshare: forgetting {rel}, restored from a store that is gone");
             let mut removed = true;
             for (name, _) in &record.outputs {
                 match fs::remove_file(build.join(rel).join(name)) {
@@ -3653,7 +3653,7 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
     });
     if !unread.is_empty() {
         let _ = bcx.gctx.shell().warn(format!(
-            "cargo-rust: cannot read all of the restore log `{}`; the units on the lines that \
+            "crateshare: cannot read all of the restore log `{}`; the units on the lines that \
              cannot be read may not be rebuilt when their store is emptied",
             unread[0]
         ));
@@ -3661,12 +3661,12 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
     let msg = match kept {
         Ok(kept) if kept.is_empty() => return,
         Ok(kept) => format!(
-            "cargo-rust: cannot remove the outputs of {} units restored from a store that is \
+            "crateshare: cannot remove the outputs of {} units restored from a store that is \
              gone, they are used as they are (first: `{}`)",
             kept.len(),
             kept[0]
         ),
-        Err(e) => format!("cargo-rust: cannot check the units restored from a store: {e}"),
+        Err(e) => format!("crateshare: cannot check the units restored from a store: {e}"),
     };
     let _ = bcx.gctx.shell().warn(msg);
 }
@@ -3692,8 +3692,8 @@ pub fn note_after_clean(ws: &Workspace<'_>, gctx: &GlobalContext) -> CargoResult
         return Ok(());
     }
     gctx.shell().note(format!(
-        "units shared with other checkouts were kept in `{}`; build with `CARGO_RUST=0` \
-         to compile every unit here, or empty the store with `cargo rust clear`",
+        "units shared with other checkouts were kept in `{}`; build with `CRATESHARE=0` \
+         to compile every unit here, or empty the store with `cargo crateshare clear`",
         dir.display()
     ))
 }
@@ -3758,7 +3758,7 @@ mod tests {
         let local = dir.path().join("local-inc");
         fs::create_dir_all(&store).unwrap();
         fs::create_dir_all(&local).unwrap();
-        let shared = cargo_rust_store::incremental::ensure_shared_dir(
+        let shared = crateshare_store::incremental::ensure_shared_dir(
             &store,
             "rustc1",
             Path::new("debug/incremental"),
@@ -3844,7 +3844,7 @@ mod tests {
 
         // 4. 并发进程持有共享桶租约时遇 ICE：不删共享目录，自动切到私有增量目录重试 1 次
         let peer_lease =
-            cargo_rust_store::incremental::lock_shared_bucket_shared(&store, &shared).unwrap();
+            crateshare_store::incremental::lock_shared_bucket_shared(&store, &shared).unwrap();
         let mut calls = 0usize;
         let mut retry_used_local = false;
         let res = exec_with_shared_incremental(

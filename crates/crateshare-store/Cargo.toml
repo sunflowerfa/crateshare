@@ -1,0 +1,24 @@
+[package]
+name = "crateshare-store"
+version = "0.1.0"
+rust-version = "1.98"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Content-keyed store of compiled build units shared by the checkouts of a project."
+publish = false
+
+[dependencies]
+blake3 = { workspace = true, features = ["rayon"] }
+filetime.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -67,7 +67,7 @@ pub struct Profiles {
     /// The host target for rustc being used by this `Profiles`.
     rustc_host: InternedString,
     /// Optional default dev codegen backend (Cranelift) when enabled via
-    /// `[cargo-rust]`.
+    /// `[crateshare]`.
     default_dev_codegen_backend: Option<InternedString>,
 }
 
@@ -403,7 +403,7 @@ impl Profiles {
         self.requested_profile
     }
 
-    /// Disables cargo-rust's automatic Cranelift backend for this build (e.g.
+    /// Disables crateshare's automatic Cranelift backend for this build (e.g.
     /// when resolved target rustflags or `cargo rustc` extra args request
     /// coverage or LTO incompatible with Cranelift).
     pub fn disable_default_dev_codegen_backend(&mut self) {
@@ -479,7 +479,7 @@ struct ProfileMaker {
     /// always set this since they need to declare the `inherits` value.
     toml: Option<TomlProfile>,
     /// Reduced default debuginfo (`line-tables-only` for members, none for
-    /// dependencies) when `[cargo-rust] lean-dev` / `fast-dev` is enabled.
+    /// dependencies) when `[crateshare] lean-dev` / `fast-dev` is enabled.
     lean_dev: bool,
 }
 

@@ -1,10 +1,10 @@
-# cargo-rust
+# crateshare
 
 English · [简体中文](README.zh-CN.md) · [日本語](README.ja.md)
 
 **Cargo that builds each crate once for all the checkouts of a project.**
 
-cargo-rust is a fork of [Cargo](https://github.com/rust-lang/cargo),
+crateshare is a fork of [Cargo](https://github.com/rust-lang/cargo),
 maintained independently. It is not an official Rust project and is not
 affiliated with the Rust Project or the Cargo team. It follows every stable
 release of Cargo (see [Following Cargo](#following-cargo)); everything Cargo
@@ -12,7 +12,7 @@ does stays as it is, and what the fork adds is described below.
 
 Git worktrees, clones, the copies a team of coding agents works in: with
 Cargo, each of them builds everything from scratch and keeps its own copy of
-every artifact. cargo-rust adds a store of built units shared by those
+every artifact. crateshare adds a store of built units shared by those
 checkouts. A checkout compiles only what no other checkout compiled from the
 same inputs; the rest is restored as clones of the stored files, which take
 no space of their own (APFS, Btrfs, XFS).
@@ -21,12 +21,12 @@ Projects need no changes. Each checkout keeps its own `target` directory,
 `--target-dir` and the toolchain stay as they are, and it runs on stable
 Rust 1.95 or later.
 
-![Five worktrees of the same commit: build time and disk](crates/cargo-rust-tools/bench/results/worktrees.svg)
+![Five worktrees of the same commit: build time and disk](crates/crateshare-tools/bench/results/worktrees.svg)
 
 ## What it optimizes
 
 Measured figures are from the benchmark in [Results](#results). "Default"
-is what a fresh install does; every switch goes in `[cargo-rust]` of a
+is what a fresh install does; every switch goes in `[crateshare]` of a
 `.cargo/config.toml`.
 
 | Optimization | What it does | What it gets you | Default |
@@ -37,7 +37,7 @@ is what a fresh install does; every switch goes in `[cargo-rust]` of a
 | **Background warming** (`warm-incremental`) | Where incremental caches are not shared, compiles the restored crates again in the background, at low priority, so the checkout gets its own cache | The first edit after warming compiles incrementally: 54 s → 6.8 s in a 22-crate workspace | on when caches are not shared; not on Windows yet |
 | **Undo and going back to a branch** | Restores the versions other checkouts still use; `keep-for-undo` also keeps this checkout's previous builds | Undoing two edits: 12.0 s → 3.2 s; 1.2 s with `keep-for-undo`, for about 3.5 GB more | on; `keep-for-undo` off |
 | **`check`, `clippy`, `doc` reuse `build`** (`check-reuse-build`) | Third-party libraries already built by `cargo build` serve `cargo check`, `cargo clippy`, `cargo doc` and rust-analyzer | Dependencies are not checked a second time | on |
-| **One store for all projects** | Every project on the volume of `$CARGO_HOME` shares `$CARGO_HOME/cargo-rust/store` | A dependency built with the same flags is built once for all projects | on |
+| **One store for all projects** | Every project on the volume of `$CARGO_HOME` shares `$CARGO_HOME/crateshare/store` | A dependency built with the same flags is built once for all projects | on |
 | **Concurrent builds compile once** | When several checkouts need the same unit at the same time, one compiles it and the others restore it | Agents building in parallel do not compile the same unit several times | on |
 | **Lean debug info** (`lean-dev`) | In `dev` profiles: line tables for workspace members, no debug info for dependencies; an explicit `debug` setting wins | Smaller dev builds, less to write, link and store | on, through `fast-dev`; `dev` profiles only |
 | **No duplicate metadata** (`no-embed-metadata`) | In `dev` profiles, a `.rlib` no longer embeds a second copy of its `.rmeta` | Less disk and I/O for every library | on, through `fast-dev`; `dev` profiles only |
@@ -58,19 +58,21 @@ the same machine. Disk is the free space the volume lost, so clones count
 once.
 
 - **Cargo**: stock 1.100.0.
-- **cargo-rust, stable only**: stable rustc options and the profile's own
+- **crateshare, stable only**: stable rustc options and the profile's own
   debug info, as with `fast-dev = false`.
-- **cargo-rust, shared + lean**: `share-incremental` and lean debug info
+- **crateshare, shared + lean**: `share-incremental` and lean debug info
   (line tables for workspace crates, none for dependencies). Both are on by
-  default since `v1.100.0-cr.5`.
+  default now.
 
-These runs used cargo-rust `2cd73f020`. Since then, checkouts use the shared
-incremental caches in the store directly instead of copies of them, and
-`fast-dev` became the default; the benchmark has not been run again.
+These runs used an earlier development build. Since then, checkouts use the
+shared incremental caches in the store directly instead of copies of them,
+and `fast-dev` became the default; this benchmark has not been run again.
+The [next one](#a-larger-workspace-current-code) was measured with the
+current code.
 
 Five fresh worktrees of the same commit, built one after another:
 
-| Worktree | Cargo | cargo-rust, stable only | cargo-rust, shared + lean |
+| Worktree | Cargo | crateshare, stable only | crateshare, shared + lean |
 |---|---:|---:|---:|
 | 1 | 90.5 s | 81.0 s | 83.2 s |
 | 2 | 90.1 s | 16.5 s | 9.9 s |
@@ -80,11 +82,11 @@ Five fresh worktrees of the same commit, built one after another:
 | **Total** | **449.8 s** | **152.1 s** | **122.3 s** |
 | **Disk** | **43.1 GB** | **17.1 GB** | **7.7 GB** |
 
-![Time to build each worktree](crates/cargo-rust-tools/bench/results/builds.svg)
+![Time to build each worktree](crates/crateshare-tools/bench/results/builds.svg)
 
 Then, working in them (edits are the median of three runs):
 
-| Step | Cargo | cargo-rust, stable only | cargo-rust, shared + lean |
+| Step | Cargo | crateshare, stable only | crateshare, shared + lean |
 |---|---:|---:|---:|
 | Edit a crate (`nsh-core`) | 12.0 s | 11.2 s | 11.8 s |
 | Edit it again | 11.9 s | 11.0 s | 11.6 s |
@@ -97,14 +99,14 @@ Then, working in them (edits are the median of three runs):
 | Disk, six worktrees, after all of it | 51.6 GB | 25.2 GB | 16.2 GB |
 | The same once cleaned | 51.6 GB | 25.2 GB | 10.2 GB |
 
-![Edit, undo, and a new worktree](crates/cargo-rust-tools/bench/results/edits.svg)
+![Edit, undo, and a new worktree](crates/crateshare-tools/bench/results/edits.svg)
 
 Where the numbers come from:
 
-- **Later worktrees.** cargo-rust restores the 761 other units, build script
+- **Later worktrees.** crateshare restores the 761 other units, build script
   runs and the C code they compile included. `nsh-cli` embeds its own path
   (`env!("CARGO_MANIFEST_DIR")`), so every worktree compiles it, with both
-  Cargo and cargo-rust. A project whose crates do not embed their own path
+  Cargo and crateshare. A project whose crates do not embed their own path
   restores everything.
 - **The first edit in a new worktree.** rustc reuses an incremental cache only
   when its command line is the one that made it, and the stable way to keep
@@ -125,11 +127,36 @@ Where the numbers come from:
   the same unit, one compiles it and the other restores it.
 - **Disk.** Every version of a unit is stored once and cloned into each
   checkout that uses it. The cleaned figure for "shared + lean" is after
-  `cargo rust gc` took back the incremental caches idle for ten minutes.
+  `cargo crateshare gc` took back the incremental caches idle for ten minutes.
+
+### A larger workspace, current code
+
+A workspace of 50 packages and 354 dependencies, built with a `release`
+profile that keeps incremental compilation on, so `lean-dev` and
+`no-embed-metadata` (which only apply to `dev`) are not in play. The same
+machine, the current code with its defaults against stock Cargo 1.100.0, one
+run each. The new checkout was built once the store held the commit and the
+machine was idle.
+
+| Step | Cargo | crateshare |
+|---|---:|---:|
+| A new checkout, first build | 107.4 s | 1.2 s |
+| Edit the main crate right after | 17.1 s | 28.8 s |
+| Edit it again | 16.0 s | 16.7 s |
+| Undo the edits | 18.0 s | 0.5 s |
+| New checkout and first edit, together | 124.5 s | 30.0 s |
+| `cargo clippy` of the main crate in a new checkout | 25.9 s | 27.2 s |
+
+The first edit in a new checkout takes longer than with Cargo: it compiles
+against the incremental cache another checkout left in the store, which saved
+less here than in the benchmark above; why is not known yet. Later edits take
+as long as with Cargo. After an upgrade that changes the store's format, the
+first new checkout also compiles what the existing checkout did not need to
+rebuild (67.4 s here).
 
 ## Compared with Cargo
 
-| | Cargo | cargo-rust |
+| | Cargo | crateshare |
 |---|---|---|
 | A new worktree of a commit built elsewhere | builds everything | restores it; compiles what embeds its own path |
 | Your crates | built per worktree | shared, crates with a build script too |
@@ -145,54 +172,55 @@ Where the numbers come from:
 | Object files rustc leaves on macOS | pile up | removed beside libraries; beside programs, all but the last compilation's |
 | Cleaning | none | automatic, capped at 50 GiB, with low-disk protection; keeps what active checkouts use |
 | Concurrent builds | each compiles everything | one compiles a unit, the others restore it |
-| What was compiled, and why | — | `cargo rust why` |
-| Space taken by each checkout | — | `cargo rust usage` |
+| What was compiled, and why | — | `cargo crateshare why` |
+| Space taken by each checkout | — | `cargo crateshare usage` |
 | Updates | rustup | daily, from this repository's releases, SSH-signed; can be pinned or turned off |
 | Upstream | — | follows each stable release of Cargo, with Cargo's test suite as the gate |
 
 ## Install
 
-From a [release](https://github.com/sunflowerfa/cargo-rust/releases)
+From a [release](https://github.com/sunflowerfa/crateshare/releases)
 (macOS arm64, Linux x86_64, Windows x86_64), unpack the archive for your
 platform and run
 
 ```sh
-./cargo-rust install --from .
+./cargo-crateshare install --from .
 ```
 
 or build it:
 
 ```sh
-cargo build --release -p cargo -p cargo-rust-tools
-target/release/cargo-rust install --from target/release
+cargo build --release -p cargo -p crateshare-tools
+target/release/cargo-crateshare install --from target/release
 ```
 
 `install` moves the rustup `cargo` proxy aside (it renames it: the proxy is
 rustup itself) and puts a launcher in its place. The launcher picks the
 toolchain as rustup does (`cargo +toolchain`, `RUSTUP_TOOLCHAIN`,
-`rust-toolchain.toml`) and runs cargo-rust with that toolchain's rustc;
+`rust-toolchain.toml`) and runs crateshare with that toolchain's rustc;
 toolchains older than Rust 1.95 run their own Cargo. Since `rustup self
 update` would put its proxy back, `install` turns rustup's self-update off
 and, on macOS and Linux, installs a guard (a LaunchAgent or a systemd user
 path unit, triggered when `$CARGO_HOME/bin` changes; `--no-guard` skips it)
-that puts the launcher back. `cargo rust uninstall` removes the guard and
-puts everything back.
+that puts the launcher back. `cargo crateshare uninstall` removes the guard and
+puts everything back. A release names itself in `cargo -V`:
+`cargo 1.100.0 (…) (crateshare v1.100.0-cs.1)`.
 
-`cargo rust update` installs the latest release once its SSH signature and
-checksums verify. cargo-rust also checks once a day by itself, in the
-background. `CARGO_RUST_UPDATE=0`, or in `[cargo-rust]` of
+`cargo crateshare update` installs the latest release once its SSH signature and
+checksums verify. crateshare also checks once a day by itself, in the
+background. `CRATESHARE_UPDATE=0`, or in `[crateshare]` of
 `$CARGO_HOME/config.toml` `update = false` or a release tag
-(`update = "v1.100.0-cr.5"`), turns that off or pins it.
+(`update = "v1.100.0-cs.1"`), turns that off or pins it.
 
 ## Use
 
 Nothing to change in projects. On the volume of `$CARGO_HOME`, every project
-shares `$CARGO_HOME/cargo-rust/store`; on another volume a git repository
-uses `.git/cargo-rust`. To share between several repositories on another
+shares `$CARGO_HOME/crateshare/store`; on another volume a git repository
+uses `.git/crateshare`. To share between several repositories on another
 volume, name a store in a `.cargo/config.toml` above them:
 
 ```toml
-[cargo-rust]
+[crateshare]
 store = "/path/on/the/same/volume"
 build-scripts = ["my-sys"]   # your packages whose build script runs are shared
 max-size = "40GB"            # cap of the store, 50 GiB by default
@@ -200,17 +228,17 @@ max-size = "40GB"            # cap of the store, 50 GiB by default
 
 | | |
 |---|---|
-| `cargo rust status` | the release installed, the guard, and the store used here |
-| `cargo rust why` | what the last build compiled instead of restoring, and why |
-| `cargo rust usage` | the size of the store and of each checkout using it |
-| `cargo rust sources <program>` | where the units linked into a program were built |
-| `cargo rust gc` | clean the store now (it also runs by itself); `-n` shows what it would remove |
-| `CARGO_RUST=0 cargo …` | build without the store |
-| `CARGO_RUST=stock cargo …` | run the toolchain's own Cargo |
+| `cargo crateshare status` | the release installed, the guard, and the store used here |
+| `cargo crateshare why` | what the last build compiled instead of restoring, and why |
+| `cargo crateshare usage` | the size of the store and of each checkout using it |
+| `cargo crateshare sources <program>` | where the units linked into a program were built |
+| `cargo crateshare gc` | clean the store now (it also runs by itself); `-n` shows what it would remove |
+| `CRATESHARE=0 cargo …` | build without the store |
+| `CRATESHARE=stock cargo …` | run the toolchain's own Cargo |
 
 Every option, the rules for build scripts, cleaning and incremental caches,
 and the full list of limits are in
-[crates/cargo-rust-tools/README.md](crates/cargo-rust-tools/README.md).
+[crates/crateshare-tools/README.md](crates/crateshare-tools/README.md).
 
 ### Several agents on one machine
 
@@ -221,7 +249,7 @@ with 16 GB, three concurrent clean builds of Cargo took 9.6% less time with
 
 ## How it works
 
-Before running rustc for a unit, cargo-rust keys it by its rustc invocation
+Before running rustc for a unit, crateshare keys it by its rustc invocation
 with the checkout's paths taken out, the content of its sources and of the
 artifacts of its dependencies, its environment and the toolchain. When the
 store holds a build with that key, it checks every input rustc reported for
@@ -232,14 +260,14 @@ are written relative (`--remap-path-prefix`, and `-ffile-prefix-map` for C
 compiled by build scripts); a unit whose outputs still name the checkout is
 only restored there. Build script runs are stored the same way, with what
 they printed and wrote to `OUT_DIR`. The store and its keys are in
-[crates/cargo-rust-store](crates/cargo-rust-store).
+[crates/crateshare-store](crates/crateshare-store).
 
 ## Following Cargo
 
-cargo-rust is Cargo with its additions in files of their own; the files of
+crateshare is Cargo with its additions in files of their own; the files of
 Cargo it changes differ by a few dozen lines. A scheduled workflow merges
 each stable release of Cargo (`rust-1.N.0`) once it is out, runs Cargo's
-test suite and cargo-rust's, and releases when they pass. Once a week it
+test suite and crateshare's, and releases when they pass. Once a week it
 tries Cargo's `master`, to see the conflicts coming. History is merged,
 never rewritten.
 
@@ -256,12 +284,12 @@ never rewritten.
 - The store must be on the volume of the build directories; otherwise
   sharing is turned off with a warning.
 
-See [all of them](crates/cargo-rust-tools/README.md#limits).
+See [all of them](crates/crateshare-tools/README.md#limits).
 
 ## License
 
 As Cargo: MIT or Apache-2.0, see [LICENSE-MIT](LICENSE-MIT),
 [LICENSE-APACHE](LICENSE-APACHE) and
-[LICENSE-THIRD-PARTY](LICENSE-THIRD-PARTY). cargo-rust is a fork of
+[LICENSE-THIRD-PARTY](LICENSE-THIRD-PARTY). crateshare is a fork of
 [rust-lang/cargo](https://github.com/rust-lang/cargo); for Cargo itself, see
 [The Cargo Book](https://doc.rust-lang.org/cargo/).

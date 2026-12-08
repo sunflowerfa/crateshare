@@ -1,0 +1,106 @@
+# Keeps crateshare on the current stable Cargo: once a day, merges the
+# release branch of the current stable Rust (`rust-1.N.0`) when it is new,
+# runs Cargo's whole test suite and crateshare's, and when all pass pushes the
+# merge to `main` (a fast-forward) and tags a release. Once a week it also
+# tries Cargo's `master`, only to list the conflicts the next release will
+# bring; nothing is pushed.
+#
+# Pushing commits of Cargo that change its workflows takes a token allowed to
+# change workflows, which the token of a workflow never is: the secret
+# CRATESHARE_PUSH_TOKEN (contents and workflows, read and write, on this
+# repository). Without it the merge is tested but only pushed when it changes
+# no workflow.
+
+name: crateshare follows Cargo
+on:
+  schedule:
+    - cron: "17 3 * * *"
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Cargo branch or tag to merge (default the current stable release branch)
+        required: false
+
+concurrency:
+  group: crateshare-follow
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  stable:
+    name: Merge the stable release of Cargo
+    if: github.event.schedule != '41 3 * * 1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.CRATESHARE_PUSH_TOKEN || github.token }}
+      - name: Merge
+        id: merge
+        run: |
+          ref="${{ github.event.inputs.ref }}"
+          [ -n "$ref" ] || ref=$(ci/crateshare/stable.sh)
+          git config user.name "crateshare"
+          git config user.email "crateshare@users.noreply.github.com"
+          out=$(ci/crateshare/sync.sh "$ref")
+          echo "$out"
+          case "$out" in
+            "already merged"*) echo "new=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "new=true" >> "$GITHUB_OUTPUT" ;;
+          esac
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - name: Toolchain
+        if: steps.merge.outputs.new == 'true'
+        run: |
+          rustup toolchain install stable --profile minimal -c clippy,rustfmt
+          rustup default stable
+      - name: Build
+        if: steps.merge.outputs.new == 'true'
+        run: cargo build -p cargo -p crateshare-tools
+      - name: crateshare tests
+        if: steps.merge.outputs.new == 'true'
+        run: cargo test -p crateshare-store -p crateshare-tools
+      - name: Cargo's test suite, with crateshare's
+        if: steps.merge.outputs.new == 'true'
+        env:
+          CARGO_TEST_DISABLE_NIGHTLY: 1
+        run: cargo test --test testsuite
+      - name: Push and release
+        if: steps.merge.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWN_TOKEN: ${{ secrets.CRATESHARE_PUSH_TOKEN != '' }}
+        run: |
+          # 只快进：main 在这期间动过就失败，下次再跑
+          git push origin HEAD:main
+          ref="${{ steps.merge.outputs.ref }}"
+          version=${ref#rust-}
+          n=$(git tag -l "v$version-cs.*" | wc -l)
+          tag="v$version-cs.$((n + 1))"
+          git tag "$tag"
+          git push origin "$tag"
+          # 工作流自己的令牌推的标签不触发别的工作流，要直接起发布
+          if [ "$OWN_TOKEN" != true ]; then
+            gh workflow run crateshare-release.yml -f tag="$tag"
+          fi
+
+  master:
+    name: Try Cargo's master
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '41 3 * * 1'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          fetch-depth: 0
+      - name: List conflicts
+        run: ci/crateshare/sync.sh master --check

@@ -365,7 +365,7 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     // NOTE: if you add any profile flags, be sure to update
     // `Profiles::get_profile_run_custom_build` so that those flags get
     // carried over.
-    // cargo-rust: lets the checkouts of a project share the run, see `rust_share`;
+    // crateshare: lets the checkouts of a project share the run, see `rust_share`;
     // planned below, only when the run is to happen.
     let share = super::rust_share::ScriptPlan::default();
     let share_planned = share.clone();

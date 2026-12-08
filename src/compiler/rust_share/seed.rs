@@ -1,4 +1,4 @@
-//! Shared incremental caches (`cargo-rust.share-incremental`, off by default).
+//! Shared incremental caches (`crateshare.share-incremental`, off by default).
 //!
 //! rustc keeps an incremental cache only when its command line is the one
 //! that made it, and `--remap-path-prefix` names the checkout. With the
@@ -20,12 +20,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cargo_rust_store::Store;
-use cargo_rust_store::incremental::{
+use cargo_util::ProcessBuilder;
+use crateshare_store::Store;
+use crateshare_store::incremental::{
     ensure_shared_dir, safe_remove_tree, try_lock_shared_bucket_exclusive, unknown_unit,
     verify_shared_bucket,
 };
-use cargo_util::ProcessBuilder;
 use tracing::debug;
 
 /// What sharing incremental caches directly across checkouts needs in a build.
@@ -84,7 +84,7 @@ impl Seed {
             ws_root: ws_root.to_path_buf(),
             build: build.to_path_buf(),
             store_root: store.root().to_path_buf(),
-            starts: format!("{}/{key}", cargo_rust_store::incremental::SHARED),
+            starts: format!("{}/{key}", crateshare_store::incremental::SHARED),
             rustc_key: key,
             rustc: rustc.to_path_buf(),
             nightly,
@@ -106,7 +106,7 @@ impl Seed {
         // 两周内哪个 crate 的本地缓存都不早收
         let unknown = || {
             let mut units = self.units.lock().unwrap();
-            units.insert(unknown_unit(cargo_rust_store::incremental::now()), false);
+            units.insert(unknown_unit(crateshare_store::incremental::now()), false);
             None
         };
         if rustc.get_program() != self.rustc.as_os_str() {
@@ -120,7 +120,7 @@ impl Seed {
         let bootstrap_ok = !self.user_bootstrap
             && match rustc.get_env("RUSTC_BOOTSTRAP") {
                 None => true,
-                // 仅当本单元确实由 cargo-rust 开启了 no-embed-metadata 时，才允许
+                // 仅当本单元确实由 crateshare 开启了 no-embed-metadata 时，才允许
                 // 已存在的单 crate RUSTC_BOOTSTRAP
                 Some(v) => own_no_embed_metadata && v == crate_name.as_str(),
             };
@@ -186,15 +186,15 @@ impl Seed {
         // 说不清的单元按构建结束的时候记：两周从它的缓存写完时算
         let unknown = units
             .keys()
-            .filter(|u| u.starts_with(cargo_rust_store::incremental::UNKNOWN))
+            .filter(|u| u.starts_with(crateshare_store::incremental::UNKNOWN))
             .cloned()
             .collect::<Vec<_>>();
         if !unknown.is_empty() {
             units.retain(|u, _| !unknown.contains(u));
-            units.insert(unknown_unit(cargo_rust_store::incremental::now()), false);
+            units.insert(unknown_unit(crateshare_store::incremental::now()), false);
         }
-        if let Err(e) = cargo_rust_store::incremental::update_started(&self.build, &units) {
-            debug!("cargo-rust: cannot record the caches started elsewhere: {e}");
+        if let Err(e) = crateshare_store::incremental::update_started(&self.build, &units) {
+            debug!("crateshare: cannot record the caches started elsewhere: {e}");
         }
     }
 
@@ -327,7 +327,7 @@ pub(super) fn clear_crate_cache(
             continue;
         }
         let n = NEXT.fetch_add(1, portable_atomic::Ordering::Relaxed);
-        let gone = shared_dir.join(format!(".cargo-rust-gone-{}-{n}", std::process::id()));
+        let gone = shared_dir.join(format!(".crateshare-gone-{}-{n}", std::process::id()));
         if fs::rename(&path, &gone).is_ok() {
             let _ = safe_remove_tree(&gone);
             removed = true;
@@ -392,11 +392,11 @@ pub(super) fn has_any_unstable_or_argfile<S: AsRef<str>>(args: &[S]) -> bool {
 }
 
 /// Whether `rustc` has no `@argfile` and no `-Z` options other than the exact
-/// ones cargo-rust itself injected on this unit (`own_no_embed_metadata`
+/// ones crateshare itself injected on this unit (`own_no_embed_metadata`
 /// allows one `embed-metadata=no` plus at most one `allow-features=`;
 /// `own_shared_inc` allows one `remap-cwd-prefix=.` plus at most one
 /// `allow-features=`). User-supplied `-Zembed-metadata=no` when
-/// `own_no_embed_metadata` is false is rejected so cargo-rust never injects
+/// `own_no_embed_metadata` is false is rejected so crateshare never injects
 /// `RUSTC_BOOTSTRAP` to unlock user unstable flags.
 pub(super) fn has_only_own_unstable_args(
     rustc: &ProcessBuilder,
@@ -468,7 +468,7 @@ fn expanded_args(rustc: &ProcessBuilder) -> Option<Vec<String>> {
     Some(args)
 }
 
-/// The line of [`cargo_rust_store::incremental::started`] for `crate_name`
+/// The line of [`crateshare_store::incremental::started`] for `crate_name`
 /// compiled with the incremental directory `dir` of `build`.
 fn started_line(build: &Path, dir: &Path, crate_name: &str) -> Option<String> {
     let rel = dir.strip_prefix(build).ok()?.to_str()?;
@@ -502,7 +502,7 @@ const PROBE_SOURCE: &str = "pub fn probe_a(x: u32) -> u32 { x.wrapping_mul(3) }\
 
 /// Names a rustc, by its version and path, in the store.
 fn rustc_key(rustc: &Path, version: &str) -> String {
-    let mut key = cargo_rust_store::KeyHasher::new("cargo-rust rustc")
+    let mut key = crateshare_store::KeyHasher::new("crateshare rustc")
         .str(version)
         .str(&rustc.to_string_lossy())
         .finish()
@@ -528,7 +528,7 @@ fn keeps_caches_made_elsewhere(store: &Path, rustc: &Path, key: &str) -> bool {
         .join("tmp")
         .join(format!("probe-{}-{nanos}", std::process::id()));
     let kept = probe(&work, rustc).unwrap_or_else(|e| {
-        debug!("cargo-rust: cannot try sharing incremental caches: {e}");
+        debug!("crateshare: cannot try sharing incremental caches: {e}");
         false
     });
     let _ = fs::remove_dir_all(&work);
@@ -537,7 +537,7 @@ fn keeps_caches_made_elsewhere(store: &Path, rustc: &Path, key: &str) -> bool {
         .and_then(|()| fs::write(&tmp, if kept { "yes\n" } else { "no\n" }))
         .and_then(|()| fs::rename(&tmp, &answer));
     if let Err(e) = written {
-        debug!("cargo-rust: cannot keep whether incremental caches are shared: {e}");
+        debug!("crateshare: cannot keep whether incremental caches are shared: {e}");
     }
     kept
 }
@@ -551,8 +551,8 @@ fn probe(work: &Path, rustc: &Path) -> io::Result<bool> {
         fs::write(dir.join("lib.rs"), PROBE_SOURCE)?;
         let status = Command::new(rustc)
             .current_dir(dir)
-            .env("RUSTC_BOOTSTRAP", "cargo_rust_probe")
-            .args(["--crate-name", "cargo_rust_probe", "--crate-type", "lib"])
+            .env("RUSTC_BOOTSTRAP", "crateshare_probe")
+            .args(["--crate-name", "crateshare_probe", "--crate-type", "lib"])
             .args([
                 "--edition",
                 "2021",

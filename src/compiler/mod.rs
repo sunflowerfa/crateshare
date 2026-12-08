@@ -195,7 +195,7 @@ fn compile<'gctx>(
     if !build_runner.compiled.insert(unit.clone()) {
         return Ok(());
     }
-    // cargo-rust: marks the unit's directory used, see `rust_share`.
+    // crateshare: marks the unit's directory used, see `rust_share`.
     rust_share::mark_used(build_runner, unit);
 
     let lock = if build_runner.bcx.gctx.cli_unstable().fine_grain_locking {
@@ -242,7 +242,7 @@ fn compile<'gctx>(
                     let work = rustdoc(build_runner, unit)?;
                     work.then(link_targets(build_runner, unit, false)?)
                 } else {
-                    // cargo-rust: 在 link_targets 完成硬链接后再采集产物 Stat 并排入后台入库，
+                    // crateshare: 在 link_targets 完成硬链接后再采集产物 Stat 并排入后台入库，
                     // 避免 Linux 上 link() 更新源 inode 的 ctime 触发误报 output changed while storing
                     let deferred_finish: Arc<
                         std::sync::Mutex<Option<(rust_share::Started, PathBuf)>>,
@@ -356,7 +356,7 @@ fn rustc(
         };
     let rustc_dep_info_loc = root.join(dep_info_name);
     let dep_info_loc = fingerprint::dep_info_loc(build_runner, unit);
-    // cargo-rust: lets the checkouts of a project share the unit, see `rust_share`.
+    // crateshare: lets the checkouts of a project share the unit, see `rust_share`.
     let force = exec.force_rebuild(unit);
     let share = rust_share::UnitShare::plan(
         build_runner,
@@ -1416,14 +1416,14 @@ fn build_base_args(
         if unit.benefits_from_no_embed_metadata() {
             cmd.arg("--emit=dep-info,metadata,link");
             cmd.args(&["-Z", "embed-metadata=no"]);
-            // cargo-rust: 稳定版 rustc 经单 crate RUSTC_BOOTSTRAP + 空特性名单安全启用
+            // crateshare: 稳定版 rustc 经单 crate RUSTC_BOOTSTRAP + 空特性名单安全启用
             let rustc_nightly = matches!(bcx.rustc().version.pre.as_str(), "dev" | "nightly");
-            let cargo_rust_enabled = build_runner
+            let crateshare_enabled = build_runner
                 .bcx
                 .target_data
                 .info(unit.kind)
-                .cargo_rust_no_embed_metadata();
-            if !rustc_nightly && cargo_rust_enabled {
+                .crateshare_no_embed_metadata();
+            if !rustc_nightly && crateshare_enabled {
                 cmd.args(&["-Z", "allow-features="]);
                 cmd.env("RUSTC_BOOTSTRAP", unit.target.crate_name());
             }

@@ -1,0 +1,124 @@
+# Builds crateshare for each platform at a tag `v<rust version>-cs.<n>` and
+# publishes a release: one archive per platform, `SHA256SUMS`, and
+# `SHA256SUMS.sig`, an SSH signature of the sums (namespace
+# `crateshare-release`) that `cargo crateshare update` checks against the key built
+# into it. The private key is the secret CRATESHARE_SIGNING_KEY.
+
+name: crateshare release
+on:
+  push:
+    tags:
+      - "v*-cs.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to release
+        required: true
+
+concurrency:
+  group: crateshare-release
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          ref: ${{ env.TAG }}
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+      - name: Build
+        env:
+          CRATESHARE_RELEASE: ${{ env.TAG }}
+          # `cargo -V` 末尾标出这是 crateshare 的哪个发布：上游原有的版本说明字段
+          CFG_VER_DESCRIPTION: crateshare ${{ env.TAG }}
+        # 和 Rust 发行版里的 Cargo 一样静态链接 OpenSSL、curl、libgit2：
+        # 不然会链接 runner 上 Homebrew 装的库，别的机器上启动不了
+        run: cargo build --release --locked -p cargo -p crateshare-tools --features cargo/all-static --target ${{ matrix.target }}
+      - name: Check the libraries linked
+        shell: bash
+        run: |
+          for p in cargo cargo-crateshare crateshare-launcher; do
+            bin="target/${{ matrix.target }}/release/$p"
+            case "${{ runner.os }}" in
+              macOS)
+                otool -L "$bin"
+                if otool -L "$bin" | tail -n +2 | grep -vE '^\s*(/usr/lib/|/System/Library/)'; then
+                  echo "::error::$p links a library outside the system"; exit 1
+                fi
+                ;;
+              Linux)
+                ldd "$bin"
+                if ldd "$bin" | grep -E 'libssl|libcrypto|libcurl|libgit2|libssh2'; then
+                  echo "::error::$p links a library that is not on every system"; exit 1
+                fi
+                ;;
+            esac
+          done
+      - name: Package
+        run: |
+          name="crateshare-$TAG-${{ matrix.target }}"
+          exe=""
+          [ "${{ runner.os }}" = Windows ] && exe=".exe"
+          mkdir -p "dist/$name"
+          for p in cargo cargo-crateshare crateshare-launcher; do
+            cp "target/${{ matrix.target }}/release/$p$exe" "dist/$name/"
+          done
+          cp README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  publish:
+    name: Sign and publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Sign
+        env:
+          KEY: ${{ secrets.CRATESHARE_SIGNING_KEY }}
+        run: |
+          [ -n "$KEY" ] || { echo "the secret CRATESHARE_SIGNING_KEY is not set"; exit 1; }
+          cd dist
+          sha256sum -- *.tar.gz > SHA256SUMS
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/key"
+          ssh-keygen -Y sign -q -f "$RUNNER_TEMP/key" -n crateshare-release SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          gh release create "$TAG" --repo "${{ github.repository }}" \
+            --title "crateshare $TAG" \
+            --notes "crateshare $TAG. Update an install with \`cargo crateshare update\`; SHA256SUMS.sig signs the digests of the archives." \
+            -- *.tar.gz SHA256SUMS SHA256SUMS.sig

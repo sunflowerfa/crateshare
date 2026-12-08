@@ -73,7 +73,7 @@ struct State<'a, 'gctx> {
     /// Existing store consulted during `cargo check` / `cargo doc` to upgrade
     /// external `rlib`-only dependencies to `Build` mode only when a confirmed
     /// `Build` entry is already present (keeping cold checks in `Check` mode).
-    check_reuse_store: Option<cargo_rust_store::Store>,
+    check_reuse_store: Option<crateshare_store::Store>,
     /// Memoized shareability results for external dependency subgraphs.
     shareable: RefCell<HashMap<(PackageId, UnitFor, CompileKind), bool>>,
 }
@@ -694,7 +694,7 @@ fn compute_deps_doc(
         let dep_kind = unit.kind.for_target(dep_lib);
         // Rustdoc only needs rmeta files for regular dependencies.
         // However, for plugins/proc macros (and shareable external deps when
-        // cargo-rust check reuse is enabled), deps should be built like normal.
+        // crateshare check reuse is enabled), deps should be built like normal.
         let mode = check_or_build_mode(state, unit.mode, dep_pkg, dep_lib, dep_unit_for, dep_kind);
         let lib_unit_dep = new_unit_dep(
             state,
@@ -1292,9 +1292,9 @@ impl<'a, 'gctx> State<'a, 'gctx> {
         }
         // 只有共享库中已存在该外部库的确认 Build 条目时才升为 Build；冷缺失（含
         // `#[link(kind = "static")]` 缺少本地 .a 或未编过的跨平台依赖）一律保留原版 Check
-        let profile = self
-            .profiles
-            .get_profile(pkg_id, self.ws.is_member(pkg), false, unit_for, kind);
+        let profile =
+            self.profiles
+                .get_profile(pkg_id, self.ws.is_member(pkg), false, unit_for, kind);
         let features_for = unit_for.map_to_features_for(IS_NO_ARTIFACT_DEP);
         let features = self.activated_features(pkg_id, features_for);
         let rustflags = &self.target_data.info(kind).rustflags;
