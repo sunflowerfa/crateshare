@@ -1226,9 +1226,12 @@ mod tests {
     #[test]
     fn resolves_build_dir_matching_cargo_precedence_and_templates() {
         let tmp = tempfile::tempdir().unwrap();
-        let ws = tmp.path().join("ws");
+        // Cargo 按解析过链接的当前目录找工作区：临时目录带链接时（macOS 默认的 /var/folders），
+        // 期望值也要用解析后的路径
+        let root = tmp.path().canonicalize().unwrap();
+        let ws = root.join("ws");
         let sub = ws.join("crates/app");
-        let home = tmp.path().join("cargo-home");
+        let home = root.join("cargo-home");
         fs::create_dir_all(sub.join("src")).unwrap();
         fs::write(
             ws.join("Cargo.toml"),
@@ -1294,14 +1297,14 @@ mod tests {
         assert_eq!(default_res, ws.join("target"));
         #[cfg(unix)]
         {
-            let ext_target = tmp.path().join("external-target");
+            let ext_target = root.join("external-target");
             fs::create_dir_all(&ext_target).unwrap();
             std::os::unix::fs::symlink(&ext_target, ws.join("target")).unwrap();
             assert!(crateshare_store::same_volume(&default_res, &ext_target));
         }
 
         // 4. 嵌套独立工作区（外层 [workspace] exclude 了内层）：必须选内层根及其 target，绝不爬到外层
-        let outer = tmp.path().join("outer");
+        let outer = root.join("outer");
         let inner = outer.join("inner");
         let inner_pkg = inner.join("pkg");
         fs::create_dir_all(inner_pkg.join("src")).unwrap();
@@ -1420,7 +1423,7 @@ mod tests {
         );
 
         // 7. 同目录同时存在 .cargo/config 与 .cargo/config.toml 时，严格与 Cargo 一致只读 .cargo/config
-        let cfg_proj = tmp.path().join("cfg_precedence");
+        let cfg_proj = root.join("cfg_precedence");
         fs::create_dir_all(cfg_proj.join("src")).unwrap();
         fs::create_dir_all(cfg_proj.join(".cargo")).unwrap();
         fs::write(
@@ -1453,7 +1456,7 @@ mod tests {
         }
 
         // 8. 配置含 `include` 时显式检出，防止清库漏读被包含的 store/build-dir
-        let inc_proj = tmp.path().join("inc_proj");
+        let inc_proj = root.join("inc_proj");
         fs::create_dir_all(inc_proj.join(".cargo")).unwrap();
         fs::write(
             inc_proj.join(".cargo/config.toml"),
