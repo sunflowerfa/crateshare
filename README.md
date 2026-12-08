@@ -4,6 +4,12 @@ English · [简体中文](README.zh-CN.md) · [日本語](README.ja.md)
 
 **Cargo that builds each crate once for all the checkouts of a project.**
 
+cargo-rust is a fork of [Cargo](https://github.com/rust-lang/cargo),
+maintained independently. It is not an official Rust project and is not
+affiliated with the Rust Project or the Cargo team. It follows every stable
+release of Cargo (see [Following Cargo](#following-cargo)); everything Cargo
+does stays as it is, and what the fork adds is described below.
+
 Git worktrees, clones, the copies a team of coding agents works in: with
 Cargo, each of them builds everything from scratch and keeps its own copy of
 every artifact. cargo-rust adds a store of built units shared by those

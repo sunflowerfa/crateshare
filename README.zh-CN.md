@@ -4,6 +4,8 @@
 
 **同一个项目的所有副本，每个 crate 只编一次的 Cargo。**
 
+cargo-rust 是 [Cargo](https://github.com/rust-lang/cargo) 的分支（fork），独立维护。它不是 Rust 官方项目，与 Rust 项目和 Cargo 团队没有关联。它跟进 Cargo 的每个稳定版（见[跟随上游 Cargo](#跟随上游-cargo)），Cargo 原有的功能和行为不变，分支新增的部分见下文。
+
 git worktree、克隆、一组编程代理各自干活的副本：用 Cargo 时，每个副本都从头编一遍，每份产物各存一份。cargo-rust 加了一个各副本共用的编译结果库（store）。一个副本只编别的副本没用同样输入编过的部分，其余从库里恢复；恢复用的是文件克隆，不额外占硬盘（APFS、Btrfs、XFS）。
 
 项目不用改。每个副本照旧有自己的 `target` 目录，`--target-dir` 和工具链都不变，稳定版 Rust 1.95 及以上即可使用。
