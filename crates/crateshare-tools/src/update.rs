@@ -256,7 +256,7 @@ fn verify(dir: &Path, key: &str) -> Result<()> {
     )
     .map_err(|e| format!("cannot write `{}`: {e}", signers.display()))?;
     let sums = fs::File::open(dir.join("SHA256SUMS")).map_err(|e| e.to_string())?;
-    let out = Command::new("ssh-keygen")
+    let out = ssh_keygen()
         .args(["-Y", "verify", "-I", NAMESPACE, "-n", NAMESPACE, "-f"])
         .arg(&signers)
         .arg("-s")
@@ -289,6 +289,21 @@ fn sha256(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// `ssh-keygen`, started on Windows without a console: OpenSSH for Windows
+/// reads a passphrase it wants from the console, not from standard input,
+/// and would wait for one forever; without a console it fails instead.
+fn ssh_keygen() -> Command {
+    #[allow(unused_mut, reason = "set on Windows only")]
+    let mut cmd = Command::new("ssh-keygen");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
 }
 
 #[cfg(test)]
@@ -334,7 +349,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         let keygen = |name: &str| {
-            ok(Command::new("ssh-keygen")
+            ok(super::ssh_keygen()
                 .args(["-q", "-t", "ed25519", "-N", "", "-f"])
                 .arg(d.join(name)))
         };
@@ -351,7 +366,7 @@ mod tests {
         };
         fs::write(d.join("SHA256SUMS"), "ab12  a.tar.gz\n").unwrap();
         let sign = |name: &str| {
-            assert!(ok(Command::new("ssh-keygen")
+            assert!(ok(super::ssh_keygen()
                 .args(["-Y", "sign", "-q", "-n", NAMESPACE, "-f"])
                 .arg(d.join(name))
                 .arg(d.join("SHA256SUMS"))));
@@ -365,7 +380,7 @@ mod tests {
         // 别的用途的签名也不认
         fs::write(d.join("SHA256SUMS"), "ab12  a.tar.gz\n").unwrap();
         let _ = fs::remove_file(d.join("SHA256SUMS.sig"));
-        assert!(ok(Command::new("ssh-keygen")
+        assert!(ok(super::ssh_keygen()
             .args(["-Y", "sign", "-q", "-n", "file", "-f"])
             .arg(d.join("signer"))
             .arg(d.join("SHA256SUMS"))));
