@@ -238,11 +238,12 @@ mod tests {
                 "{stdout}{}",
                 String::from_utf8_lossy(&out.stderr)
             );
+            // libtest 先打出「test 名字 ... 」不换行，子进程的输出接在同一行后面
             let pid: u32 = stdout
-                .lines()
-                .find_map(|l| l.strip_prefix("PID="))
+                .split("PID=")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
                 .expect("the child names the process it left running")
-                .trim()
                 .parse()
                 .unwrap();
             // 子测试进程没结束它就退出了：作业对象的最后一个句柄随之关闭，它应被结束
