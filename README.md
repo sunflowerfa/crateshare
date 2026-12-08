@@ -58,14 +58,14 @@ in use. `cargo crateshare uninstall` puts the rustup `cargo` back.
 |---|---|---|---|
 | Release | arm64 | x86_64 | x86_64 |
 | Restores take no extra disk on | APFS | Btrfs, XFS; full copies on ext4 | full copies on NTFS; ReFS not tried |
-| Shared incremental caches | yes | yes | no |
-| Background warming | yes | yes | not yet |
+| Shared incremental caches | yes | yes | yes |
+| Background warming | yes | yes | yes |
 | Tests | Cargo's test suite and crateshare's | the same, in CI | crateshare's, in CI |
 | Measured | the benchmarks below | not yet | not yet |
 
 On Windows, and on Linux without Btrfs or XFS, a new checkout still restores
-instead of compiling, but each restore is a full copy, and the first edit in
-a new checkout on Windows compiles the crates it touches in full.
+instead of compiling, but each restore is a full copy: it saves time, not
+disk.
 
 ## How it works
 
@@ -92,7 +92,7 @@ restored there. The store and its keys are in
 |---|---|---|
 | **Shared unit store** | A new worktree of a commit built elsewhere restores instead of compiling | on |
 | **Shared build script runs** | Build scripts, and the C code they compile, run once, not once per checkout | on for registry and git packages; your packages when listed |
-| **Shared incremental caches** | The first edit in a new worktree compiles incrementally | on (`fast-dev`), Unix, rustc 1.100+ |
+| **Shared incremental caches** | The first edit in a new worktree compiles incrementally | on (`fast-dev`), rustc 1.100+ |
 | **Background warming** | Where caches cannot be shared, a restored crate gets its own cache in the background | when caches are not shared |
 | **Undo, and going back to a branch** | Restores the versions other checkouts still use | on |
 | **`check` / `clippy` / `doc` reuse `build`** | Dependencies already built are not checked again | on |
@@ -153,16 +153,17 @@ machine was idle.
 | Step | Cargo | crateshare |
 |---|---:|---:|
 | A new checkout, first build | 107.4 s | **1.2 s** |
-| Edit the main crate right after | **17.1 s** | 28.8 s |
+| Edit the main crate right after | 17.1 s | **5.0 s** |
 | Edit it again | **16.0 s** | 16.7 s |
 | Undo the edits | 18.0 s | **0.5 s** |
-| New checkout and first edit, together | 124.5 s | **30.0 s** |
+| New checkout and first edit, together | 124.5 s | **6.2 s** |
 | `cargo clippy` of the main crate in a new checkout | **25.9 s** | 27.2 s |
 
-The first edit in a new checkout takes longer than with Cargo: it compiles
-against the incremental cache another checkout left in the store, which saved
-less here than in the nsh benchmark; why is not known yet. Later edits take
-as long as with Cargo. After an upgrade that changes the store's format, the
+The root of this workspace is below the root of the checkout, with path
+dependencies beside it. In the first round, incremental caches were not shared
+in such a layout, and the first edit took 28.8 s, longer than with Cargo. They
+are shared now: that row was measured again after the fix, and the total uses
+the new number. Later edits take as long as with Cargo. After an upgrade that changes the store's format, the
 first new checkout also compiles what the existing checkout did not need to
 rebuild (67.4 s here).
 
@@ -317,12 +318,13 @@ that puts the launcher back. A release names itself in `cargo -V`:
 `cargo 1.100.0 (…) (crateshare v1.100.0-cs.1)`.
 
 `cargo crateshare update` installs the latest release once its SSH signature
-and checksums verify. crateshare also checks once a day by itself, in the
+and checksums verify; crateshare checks the signature itself, without OpenSSH. crateshare also checks once a day by itself, in the
 background. `CRATESHARE_UPDATE=0`, or in `[crateshare]` of
 `$CARGO_HOME/config.toml` `update = false` or a release tag
 (`update = "v1.100.0-cs.1"`), turns that off or pins it.
 
-To check a download yourself (OpenSSH 8.1 or later):
+To check a download yourself (OpenSSH 8.1 or later; the OpenSSH 9.5p1 that
+comes with Windows does not return from `-Y verify`):
 
 ```sh
 tag=v1.100.0-cs.1
@@ -361,10 +363,9 @@ never rewritten.
 ## Limits
 
 - A crate that embeds its own path compiles in every checkout.
-- Shared incremental caches need Unix and a rustc that keeps them (1.100
-  does, 1.95 does not). Elsewhere a restored crate has no incremental cache
-  in the checkout until background warming made one, and Windows does not
-  warm yet.
+- Shared incremental caches need a rustc that keeps them (1.100 does, 1.95
+  does not). Otherwise a restored crate has no incremental cache in the
+  checkout until background warming made one.
 - Build scripts of your own packages run in every checkout unless listed in
   `build-scripts`. What a script reads without declaring it is not verified,
   so list a package only after reading its script.

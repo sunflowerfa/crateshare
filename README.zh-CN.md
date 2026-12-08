@@ -46,12 +46,12 @@ crateshare-$tag-$target/cargo-crateshare install --from crateshare-$tag-$target
 |---|---|---|---|
 | 发布包 | arm64 | x86_64 | x86_64 |
 | 恢复不额外占硬盘的文件系统 | APFS | Btrfs、XFS；ext4 上是整份复制 | NTFS 上是整份复制；ReFS 未试 |
-| 共享增量缓存 | 支持 | 支持 | 不支持 |
-| 后台预热 | 支持 | 支持 | 暂不支持 |
+| 共享增量缓存 | 支持 | 支持 | 支持 |
+| 后台预热 | 支持 | 支持 | 支持 |
 | 测试 | Cargo 测试集和 crateshare 的测试 | 同左，在 CI 里跑 | crateshare 的测试，在 CI 里跑 |
 | 实测 | 见下文实测 | 尚未实测 | 尚未实测 |
 
-在 Windows 上，以及没有 Btrfs、XFS 的 Linux 上，新副本照样恢复而不用重编，但每次恢复都是整份复制；Windows 上新副本里第一次改代码，涉及的 crate 要整编。
+在 Windows 上，以及没有 Btrfs、XFS 的 Linux 上，新副本照样恢复而不用重编，但每次恢复都是整份复制：省时间，不省硬盘。
 
 ## 工作原理
 
@@ -68,7 +68,7 @@ crateshare-$tag-$target/cargo-crateshare install --from crateshare-$tag-$target
 |---|---|---|
 | **共享编译结果库** | 别处编过的提交，新开 worktree 直接恢复，不用重编 | 开 |
 | **共享构建脚本的运行结果** | 构建脚本和它编的 C 代码只跑一次，不再每个副本各跑一次 | 注册表和 git 依赖默认开；自己的包列出才开 |
-| **共享增量缓存** | 新 worktree 里第一次改代码就走增量编译 | 开（`fast-dev`），限 Unix、rustc 1.100+ |
+| **共享增量缓存** | 新 worktree 里第一次改代码就走增量编译 | 开（`fast-dev`），rustc 1.100+ |
 | **后台预热** | 缓存没法共享时，后台给恢复来的 crate 生成本副本的缓存 | 缓存不共享时开 |
 | **撤销、切回旧分支** | 别的副本还在用的版本直接恢复 | 开 |
 | **`check` / `clippy` / `doc` 复用 `build`** | 编过的依赖不再检查一遍 | 开 |
@@ -120,13 +120,13 @@ crateshare-$tag-$target/cargo-crateshare install --from crateshare-$tag-$target
 | 操作 | Cargo | crateshare |
 |---|---:|---:|
 | 新副本首次构建 | 107.4 秒 | **1.2 秒** |
-| 建好马上改主 crate | **17.1 秒** | 28.8 秒 |
+| 建好马上改主 crate | 17.1 秒 | **5.0 秒** |
 | 再改一次 | **16.0 秒** | 16.7 秒 |
 | 撤销改动 | 18.0 秒 | **0.5 秒** |
-| 新副本加第一次改代码，合计 | 124.5 秒 | **30.0 秒** |
+| 新副本加第一次改代码，合计 | 124.5 秒 | **6.2 秒** |
 | 新副本里对主 crate 跑 `cargo clippy` | **25.9 秒** | 27.2 秒 |
 
-新副本里第一次改代码比 Cargo 慢：它用别的副本留在库里的增量缓存来编，这里省下的比 nsh 基准少，原因还没查清。之后再改，和 Cargo 一样快。升级后如果库的格式变了，第一个新副本还要编现有副本不需要重编的那部分（这里是 67.4 秒）。
+这个工作区的根在副本根之下，旁边还有路径依赖。第一轮测时，这种布局不共享增量缓存，建好马上改主 crate 要 28.8 秒，比 Cargo 慢。现在这种布局也共享，这一行是修好后单独复测的，合计一行用的是复测的数字。之后再改，和 Cargo 一样快。升级后如果库的格式变了，第一个新副本还要编现有副本不需要重编的那部分（这里是 67.4 秒）。
 
 <details>
 <summary><b>nsh 基准的逐项数字</b></summary>
@@ -232,9 +232,9 @@ max-size = "40GB"            # 库的上限，默认 50 GiB
 
 `install` 把 rustup 的 `cargo` 代理挪到一边（只改名：这个代理就是 rustup 本身），在原位置放一个启动器。启动器按 rustup 的规则选工具链（`cargo +toolchain`、`RUSTUP_TOOLCHAIN`、`rust-toolchain.toml`），再用那个工具链的 rustc 运行 crateshare；Rust 1.95 以前的工具链运行它自带的 Cargo。`rustup self update` 会把代理放回去，所以 `install` 会关掉 rustup 的自动自更新，并在 macOS 和 Linux 上装一个守护（LaunchAgent 或 systemd 用户路径单元，`$CARGO_HOME/bin` 有变化时触发；`--no-guard` 可跳过），把启动器放回原位。发布版会在 `cargo -V` 里注明自己：`cargo 1.100.0 (…) (crateshare v1.100.0-cs.1)`。
 
-`cargo crateshare update` 在 SSH 签名和校验和都通过后安装最新发布。crateshare 每天也会在后台自己查一次。`CRATESHARE_UPDATE=0`，或在 `$CARGO_HOME/config.toml` 的 `[crateshare]` 里写 `update = false` 或某个版本号（`update = "v1.100.0-cs.1"`），可以关掉或固定版本。
+`cargo crateshare update` 在 SSH 签名和校验和都通过后安装最新发布；签名由 crateshare 自己校验，不需要 OpenSSH。crateshare 每天也会在后台自己查一次。`CRATESHARE_UPDATE=0`，或在 `$CARGO_HOME/config.toml` 的 `[crateshare]` 里写 `update = false` 或某个版本号（`update = "v1.100.0-cs.1"`），可以关掉或固定版本。
 
-自己校验下载的包（需要 OpenSSH 8.1 及以上）：
+自己校验下载的包（需要 OpenSSH 8.1 及以上；Windows 自带的 OpenSSH 9.5p1 执行 `-Y verify` 不返回）：
 
 ```sh
 tag=v1.100.0-cs.1
@@ -265,7 +265,7 @@ crateshare 就是 Cargo，新增的代码放在单独的文件里；改到的 Ca
 ## 限制
 
 - 把自己路径编进产物的 crate，每个副本都要编。
-- 共享增量缓存要求 Unix，且 rustc 认这样的缓存（1.100 认，1.95 不认）。其他情况下，恢复来的 crate 要等后台预热完才在本副本有增量缓存；Windows 上暂不预热。
+- 共享增量缓存要求 rustc 认这样的缓存（1.100 认，1.95 不认）。不认时，恢复来的 crate 要等后台预热完才在本副本有增量缓存。
 - 自己包的构建脚本，没列进 `build-scripts` 的每个副本都跑。脚本没声明就读的东西不在核对范围内，所以读过脚本再把包列进去。
 - 库必须和构建目录在同一个卷上，否则关闭共享并给出警告。
 
