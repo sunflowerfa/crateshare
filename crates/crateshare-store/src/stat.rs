@@ -17,8 +17,9 @@ pub struct Stat {
     pub size: u64,
     /// Nanoseconds since the Unix epoch.
     pub mtime: i128,
-    /// Nanoseconds since the Unix epoch; the inode change time on Unix,
-    /// where any change to the file or its metadata moves it.
+    /// Nanoseconds since the Unix epoch; the inode change time on Unix, the
+    /// change time on Windows: any change to the file or its metadata moves
+    /// it.
     pub ctime: i128,
     pub kind: Kind,
 }
@@ -34,14 +35,56 @@ pub enum Kind {
 impl Stat {
     /// Follows symbolic links.
     pub fn of(path: &Path) -> io::Result<Stat> {
-        Ok(Stat::from_metadata(&path.metadata()?))
+        Stat::query(path, true)
     }
 
     /// Describes a symbolic link itself rather than its target.
     pub fn of_link(path: &Path) -> io::Result<Stat> {
-        Ok(Stat::from_metadata(&path.symlink_metadata()?))
+        Stat::query(path, false)
     }
 
+    #[cfg(not(windows))]
+    fn query(path: &Path, follow: bool) -> io::Result<Stat> {
+        let m = if follow {
+            path.metadata()?
+        } else {
+            path.symlink_metadata()?
+        };
+        Ok(Stat::from_metadata(&m))
+    }
+
+    /// Reads the volume serial number, file index and change time too,
+    /// which the metadata of the standard library does not tell on stable
+    /// Rust: without the file index, a file replaced by another of the same
+    /// size within one tick of the clock would look unchanged.
+    #[cfg(windows)]
+    fn query(path: &Path, follow: bool) -> io::Result<Stat> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        // 只要读属性的权限：不受别的进程打开方式的共享限制；目录要带 BACKUP_SEMANTICS 才打得开
+        let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+        if !follow {
+            flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+        }
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(flags)
+            .open(path)?;
+        let mut stat = Stat::from_metadata(&file.metadata()?);
+        if let Some((dev, ino, ctime)) = identity(&file) {
+            stat.dev = dev;
+            stat.ino = ino;
+            stat.ctime = ctime;
+        }
+        Ok(stat)
+    }
+
+    /// Without the device and inode on Windows, and with the write time as
+    /// the change time there: [`Stat::of`] tells them.
     pub fn from_metadata(m: &Metadata) -> Stat {
         let kind = if m.file_type().is_symlink() {
             Kind::Symlink
@@ -76,11 +119,42 @@ fn platform(m: &Metadata) -> (u64, u64, i128, i128) {
     )
 }
 
-// 稳定版的 Windows 元数据拿不到文件编号和变更时间：只能靠大小和写入时间，内容索引因此会多重读一些
 #[cfg(not(unix))]
 fn platform(m: &Metadata) -> (u64, u64, i128, i128) {
     let mtime = m.modified().map(nanos).unwrap_or(0);
     (0, 0, mtime, mtime)
+}
+
+/// The volume serial number, file index and change time of an open file.
+#[cfg(windows)]
+fn identity(file: &std::fs::File) -> Option<(u64, u64, i128)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    let handle = file.as_raw_handle();
+    // SAFETY: Win32 calls on an open handle, writing into locals of the sizes given.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(handle, &mut info) == 0 {
+            return None;
+        }
+        let mut basic: FILE_BASIC_INFO = std::mem::zeroed();
+        let ok = GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        );
+        if ok == 0 {
+            return None;
+        }
+        let ino = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        // FILETIME 以 1601 年起的 100 纳秒为单位
+        let ctime = (i128::from(basic.ChangeTime) - 116_444_736_000_000_000) * 100;
+        Some((u64::from(info.dwVolumeSerialNumber), ino, ctime))
+    }
 }
 
 /// Nanoseconds since the Unix epoch.
