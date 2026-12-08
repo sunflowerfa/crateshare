@@ -57,4 +57,9 @@ pub use volume::{
 /// version 3 stores predate direct shared incremental caches coordinated by
 /// the store-level `shared-incremental.lock` (so older v3 tools cannot clear
 /// an active v4 shared incremental cache).
+///
+/// Raise it too when the keys of units change: entries under the old keys
+/// are never restored again, and only those of an older version are cleared
+/// at once by gc instead of filling the store until they age out. Version 4
+/// holds keys of v1.100.0-cs.1 and of later versions.
 pub const FORMAT: u32 = 4;

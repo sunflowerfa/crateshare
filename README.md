@@ -168,9 +168,10 @@ takes about 1 s longer than with Cargo and the second about 0.5 s; once the
 checkout has been used for a while, an edit takes about 0.2 s longer (16.4 s
 against 16.2 s, the median of five edits alternating between two checkouts
 already built). With an empty store (the first use, or after an upgrade that
-changes the store's format) there is nothing to restore: the first checkout
-builds everything and stores it, the second takes 18.9 s, and only the
-checkouts after that take the 1.1 s above.
+changes the keys, so that no entry matches) there is nothing to restore: the
+first checkout builds everything and stores it, and every checkout from the
+second on restores everything (three new checkouts in turn on an empty store,
+median of three rounds: 87.9 s, 1.6 s and 1.2 s).
 
 <details>
 <summary><b>The nsh benchmark, step by step</b></summary>
