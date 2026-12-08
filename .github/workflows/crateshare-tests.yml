@@ -1,5 +1,5 @@
-# crateshare 在 Linux 与 Windows 上的测试：macOS 在本机跑，这里补另两个平台。
-# Linux 跑 Cargo 的整套测试集（含 crateshare 的），Windows 整套太慢，只跑 crateshare 自己的部分
+# crateshare 在三个平台上的测试：Linux 跑 Cargo 的整套测试集（含 crateshare 的），Windows 整套太慢，
+# 只跑 crateshare 自己的部分（macOS 在本机跑）；三个平台都跑一次效果测试（ci/crateshare/e2e.py）
 name: crateshare tests
 
 on:
@@ -48,3 +48,26 @@ jobs:
         run: cargo test -p crateshare-store -p crateshare-tools
       - name: Cargo's test suite ${{ matrix.suite && format('(only {0})', matrix.suite) || '' }}
         run: cargo test --test testsuite ${{ matrix.suite }}
+
+  effect:
+    name: Effect on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Build
+        run: cargo build --release -p cargo -p crateshare-tools
+      # 新副本恢复、改一行、预热：和原版 Cargo 各量一次，结果写进运行摘要
+      - name: Measure
+        run: |
+          py=python3
+          [ "$RUNNER_OS" = Windows ] && py=python
+          "$py" ci/crateshare/e2e.py target/release "$RUNNER_TEMP/e2e"
