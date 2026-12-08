@@ -26,7 +26,7 @@ inputs, and restores the rest as file clones that take no space of their own
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/readme/stats-en-dark.svg">
-  <img alt="New checkout, first build: 1.2 s instead of 107.4 s. Disk for five worktrees: 7.7 GB instead of 43.1 GB. Undo an edit: 0.5 s instead of 18.0 s." src=".github/readme/stats-en-light.svg" width="100%">
+  <img alt="New checkout, first build: 1.1 s instead of 79.8 s. Disk for five worktrees: 7.7 GB instead of 43.1 GB. Undo an edit: 0.3 s instead of 15.5 s." src=".github/readme/stats-en-light.svg" width="100%">
 </picture>
 
 > [!NOTE]
@@ -146,26 +146,31 @@ store.
 A workspace of 50 packages and 354 dependencies, built with a `release`
 profile that keeps incremental compilation on, so `lean-dev` and
 `no-embed-metadata` (which only apply to `dev`) are not in play. The same
-machine, the current code with its defaults against stock Cargo 1.100.0, one
-run each. The new checkout was built once the store held the commit and the
-machine was idle.
+machine, the current code with its defaults against stock Cargo 1.100.1, the
+median of three runs. The new checkouts were built once the store held the
+commit and no background work was left running.
 
 | Step | Cargo | crateshare |
 |---|---:|---:|
-| A new checkout, first build | 107.4 s | **1.2 s** |
-| Edit the main crate right after | **17.1 s** | 28.8 s |
-| Edit it again | **16.0 s** | 16.7 s |
-| Undo the edits | 18.0 s | **0.5 s** |
-| New checkout and first edit, together | 124.5 s | **30.0 s** |
-| `cargo clippy` of the main crate in a new checkout | **25.9 s** | 27.2 s |
+| First build with an empty store | **79.8 s** | 87.4 s |
+| A new checkout, first build | 79.8 s | **1.1 s** |
+| Edit the main crate right after | **16.0 s** | 17.1 s |
+| Edit it again | **15.4 s** | 15.9 s |
+| Undo the edits | 15.5 s | **0.3 s** |
+| New checkout and first edit, together | 95.9 s | **18.2 s** |
+| `cargo clippy` of the main crate in a new checkout | 25.3 s | **25.1 s** |
+| The same, once another checkout has run `cargo clippy` | 25.3 s | **17.6 s** |
 
 The root of this workspace is below the root of the checkout, with path
-dependencies beside it. When this was measured, incremental caches were not
-shared in such a layout, so the first edit took longer than with Cargo. They
-are shared now; this table is updated once it is measured again under the same
-conditions. Later edits take as long as with Cargo. After an upgrade that changes the store's format, the
-first new checkout also compiles what the existing checkout did not need to
-rebuild (67.4 s here).
+dependencies beside it; the crates of the workspace share incremental caches
+in such a layout too. Right after a new checkout is restored, the first edit
+takes about 1 s longer than with Cargo and the second about 0.5 s; once the
+checkout has been used for a while, an edit takes about 0.2 s longer (16.4 s
+against 16.2 s, the median of five edits alternating between two checkouts
+already built). With an empty store (the first use, or after an upgrade that
+changes the store's format) there is nothing to restore: the first checkout
+builds everything and stores it, the second takes 18.9 s, and only the
+checkouts after that take the 1.1 s above.
 
 <details>
 <summary><b>The nsh benchmark, step by step</b></summary>

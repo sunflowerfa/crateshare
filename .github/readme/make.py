@@ -40,11 +40,11 @@ MONO = 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace'
 
 TEXT = {
     "en": dict(
-        s1_label="New checkout, first build", s1_value="1.2 s", s1_vs="Cargo: 107.4 s",
+        s1_label="New checkout, first build", s1_value="1.1 s", s1_vs="Cargo: 79.8 s",
         s1_ctx="50-package workspace, a commit built elsewhere",
         s2_label="Disk for five worktrees", s2_value="7.7 GB", s2_vs="Cargo: 43.1 GB",
         s2_ctx="nsh, 762 units, dev profile",
-        s3_label="Undo an edit", s3_value="0.5 s", s3_vs="Cargo: 18.0 s",
+        s3_label="Undo an edit", s3_value="0.3 s", s3_vs="Cargo: 15.5 s",
         s3_ctx="50-package workspace, release profile",
         f_checkouts="Your checkouts", f_target="its own target/, unchanged",
         f_name="crateshare", f_sub="runs as cargo, in its place",
@@ -61,11 +61,11 @@ TEXT = {
         sec="s", gb="GB",
     ),
     "zh": dict(
-        s1_label="新副本首次构建", s1_value="1.2 秒", s1_vs="Cargo：107.4 秒",
+        s1_label="新副本首次构建", s1_value="1.1 秒", s1_vs="Cargo：79.8 秒",
         s1_ctx="50 个包的工作区，该提交已在别处编过",
         s2_label="5 个 worktree 的硬盘占用", s2_value="7.7 GB", s2_vs="Cargo：43.1 GB",
         s2_ctx="nsh，762 个编译单元，dev 档",
-        s3_label="撤销一处改动", s3_value="0.5 秒", s3_vs="Cargo：18.0 秒",
+        s3_label="撤销一处改动", s3_value="0.3 秒", s3_vs="Cargo：15.5 秒",
         s3_ctx="50 个包的工作区，release 档",
         f_checkouts="你的各个副本", f_target="各自的 target/，照旧不变",
         f_name="crateshare", f_sub="作为 cargo 运行，直接替换",
@@ -82,11 +82,11 @@ TEXT = {
         sec="秒", gb="GB",
     ),
     "ja": dict(
-        s1_label="新しいチェックアウトの初回ビルド", s1_value="1.2 秒", s1_vs="Cargo：107.4 秒",
+        s1_label="新しいチェックアウトの初回ビルド", s1_value="1.1 秒", s1_vs="Cargo：79.8 秒",
         s1_ctx="50 パッケージ、他所でビルド済みのコミット",
         s2_label="5 つの worktree のディスク", s2_value="7.7 GB", s2_vs="Cargo：43.1 GB",
         s2_ctx="nsh、762 ユニット、dev プロファイル",
-        s3_label="編集を元に戻す", s3_value="0.5 秒", s3_vs="Cargo：18.0 秒",
+        s3_label="編集を元に戻す", s3_value="0.3 秒", s3_vs="Cargo：15.5 秒",
         s3_ctx="50 パッケージ、release プロファイル",
         f_checkouts="各チェックアウト", f_target="それぞれの target/ はそのまま",
         f_name="crateshare", f_sub="cargo として、その場所で動作",
@@ -210,9 +210,9 @@ def stats(lang, c):
     W, H, gap = 1200, 214, 24
     cw = (W - 2 * gap) / 3
     rows = [
-        (t["s1_label"], t["s1_value"], t["s1_vs"], t["s1_ctx"], 1.2 / 107.4),
+        (t["s1_label"], t["s1_value"], t["s1_vs"], t["s1_ctx"], 1.14 / 79.84),
         (t["s2_label"], t["s2_value"], t["s2_vs"], t["s2_ctx"], 7.72 / 43.07),
-        (t["s3_label"], t["s3_value"], t["s3_vs"], t["s3_ctx"], 0.5 / 18.0),
+        (t["s3_label"], t["s3_value"], t["s3_vs"], t["s3_ctx"], 0.25 / 15.51),
     ]
     b = []
     for i, (label, value, vs, ctx, ratio) in enumerate(rows):
