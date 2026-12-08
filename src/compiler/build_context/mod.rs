@@ -110,6 +110,14 @@ impl<'a, 'gctx> BuildContext<'a, 'gctx> {
         unit_to_index: HashMap<Unit, UnitIndex>,
         scrape_units: Vec<Unit>,
     ) -> CargoResult<BuildContext<'a, 'gctx>> {
+        let mut target_data = target_data;
+        crate::compiler::rust_share::reconcile_no_embed_metadata(
+            ws,
+            &profiles,
+            &extra_compiler_args,
+            &unit_graph,
+            &mut target_data,
+        );
         let all_kinds = unit_graph
             .keys()
             .map(|u| u.kind)

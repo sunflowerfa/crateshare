@@ -1,0 +1,48 @@
+# Cargo: run of 2026-12-08 04:2x. cargo-rust 2cd73f020 with stable options only ("ours", as `fast-dev = false`
+# does now): run of 2026-12-08 12:4x; cargo-rust with share-incremental and lean debug info ("share-lean"): run of
+# 2026-12-08 12:2x. Same machine, same commit of nsh, same rustc; one run each. Produced by worktrees.sh.
+machine 14 cores, toolchain rustc 1.100.0 (0ef1bc386 2026-11-09)
+project https://github.com/longbridge/nsh 33b1b50071eba6cfe17570d799d7dfd1b6d8d364, package nsh-cli
+A stock worktree 1 build 90.5s disk 8.61GB
+A stock worktree 2 build 90.1s disk 17.22GB
+A stock worktree 3 build 90.0s disk 25.84GB
+A stock worktree 4 build 89.7s disk 34.46GB
+A stock worktree 5 build 89.5s disk 43.07GB
+A stock total 449.8s disk 43.07GB
+F stock two worktrees editing the same crate at once 19.0s and 19.1s, both done in 19.1s
+B stock edit 12.0s again 11.9s undo 12.0s (runs: 16.2 11.9 12.0 / 11.9 11.9 12.2 / 12.0 12.1 12.0)
+D stock nothing-to-do 0.4s
+C stock new worktree build 87.7s, edit right away 11.9s
+C stock same worktree, edit after background work ended 11.6s
+E stock disk, all worktrees 51.56GB
+A ours worktree 1 build 81.0s disk 7.63GB
+A ours worktree 2 build 16.5s disk 8.46GB
+A ours worktree 3 build 17.3s disk 9.57GB
+A ours worktree 4 build 17.8s disk 10.96GB
+A ours worktree 5 build 19.5s disk 13.14GB
+A ours total 152.1s disk 17.1GB
+F ours two worktrees editing the same crate at once 16.6s and 16.1s, both done in 16.7s
+B ours edit 11.2s again 11.0s undo 3.2s (runs: 15.3 11.1 11.2 / 11.1 11.0 11.0 / 3.2 3.2 3.2)
+D ours nothing-to-do 0.4s
+C ours new worktree build 18.2s, edit right away 43.8s
+C ours same worktree, edit after background work ended 10.9s
+E ours disk, all worktrees 25.21GB
+A share-lean worktree 1 build 83.2s disk 5.23GB
+A share-lean worktree 2 build 9.9s disk 5.82GB
+A share-lean worktree 3 build 9.7s disk 6.45GB
+A share-lean worktree 4 build 9.7s disk 7.09GB
+A share-lean worktree 5 build 9.8s disk 7.72GB
+A share-lean total 122.3s disk 7.72GB
+F share-lean two worktrees editing the same crate at once 18.4s and 18.4s, both done in 18.4s
+B share-lean edit 11.8s again 11.6s undo 3.2s (runs: 15.8 11.8 11.5 / 11.7 11.6 11.2 / 3.4 3.2 3.2)
+D share-lean nothing-to-do 0.4s
+C share-lean new worktree build 10.7s, edit right away 13.7s
+C share-lean same worktree, edit after background work ended 12.4s
+E share-lean disk, all worktrees 16.24GB
+# G: the disk of all six worktrees once each cleaned, from E minus what clone-aware sizes of its directories lost:
+# Cargo does not clean; cargo-rust: "cargo rust gc" ran 11 minutes after the last build, with nothing left to free
+# (what edits replaced went right after their builds); share-lean: the same, freeing 6.0 GB (incremental caches
+# idle for ten minutes, one kept in the store for each crate).
+G stock disk after cleaning 51.56GB
+G ours disk after cleaning 25.2GB
+G share-lean disk after cleaning 10.2GB

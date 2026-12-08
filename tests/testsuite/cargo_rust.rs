@@ -4,8 +4,11 @@
 //! store configured in `.cargo/config.toml` above both.
 
 use std::fs;
+use std::path::Path;
 
 use crate::prelude::*;
+use crate::utils::cargo_exe;
+use cargo_test_support::registry::Package;
 use cargo_test_support::{Execs, Project, ProjectBuilder, paths, project_in};
 
 const MANIFEST: &str = r#"
@@ -444,6 +447,158 @@ fn build_script_runs_are_shared() {
     assert_eq!(run(&b, "debug"), "generated\n");
 }
 
+/// Two checkouts of `foo`, depending on the registry package `baz` whose
+/// build script is `script`, and `[cargo-rust]` set to `config`.
+fn registry_checkouts(script: &str, config: &str) -> (Project, Project) {
+    Package::new("baz", "1.0.0")
+        .file("build.rs", script)
+        .file(
+            "src/lib.rs",
+            r#"include!(concat!(env!("OUT_DIR"), "/n.rs"));"#,
+        )
+        .publish();
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        format!("[cargo-rust]\nstore = \"store\"\n{config}"),
+    )
+    .unwrap();
+    let make = |dir: &str| {
+        project_in(dir)
+            .file(
+                "Cargo.toml",
+                r#"
+                    [package]
+                    name = "foo"
+                    version = "0.1.0"
+                    edition = "2021"
+
+                    [dependencies]
+                    baz = "1.0"
+                "#,
+            )
+            .file("src/main.rs", r#"fn main() { println!("{}", baz::N); }"#)
+            .build()
+    };
+    (make("a"), make("b"))
+}
+
+const WRITES_N: &str = r#"
+    fn main() {
+        let out = std::env::var("OUT_DIR").unwrap();
+        std::fs::write(format!("{out}/n.rs"), "pub const N: u32 = 7;").unwrap();
+    }
+"#;
+
+#[cargo_test]
+fn build_script_runs_of_registry_packages_are_shared() {
+    // 注册表包不会变：脚本什么都没声明时，整个包就是它的输入；不用列进白名单
+    let (a, b) = registry_checkouts(WRITES_N, "");
+    shared(&a, "build -v")
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+    shared(&b, "build -v")
+        .with_stderr_does_not_contain("[RUNNING] `[..]/build_script_build`")
+        .run();
+    assert_eq!(run(&b, "debug"), "7\n");
+}
+
+#[cargo_test]
+fn build_script_runs_can_be_kept_unshared() {
+    let (a, b) = registry_checkouts(WRITES_N, "unshared-build-scripts = [\"baz\"]\n");
+    shared(&a, "build -v").run();
+    shared(&b, "build -v")
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+    let why = fs::read_to_string(b.root().join("target/cargo-rust/last-build.json")).unwrap();
+    assert!(why.contains("unshared-build-scripts"), "{why}");
+}
+
+#[cargo_test]
+fn build_script_runs_naming_paths_now_gone_run_again() {
+    // 脚本探到的系统库目录后来没了（系统库升级）：不恢复，重跑再探
+    let lib = paths::root().join("system-lib");
+    fs::create_dir_all(&lib).unwrap();
+    let script = format!(
+        r#"
+        fn main() {{
+            let out = std::env::var("OUT_DIR").unwrap();
+            std::fs::write(format!("{{out}}/n.rs"), "pub const N: u32 = 7;").unwrap();
+            println!("cargo::rustc-link-search=native={}");
+        }}
+        "#,
+        lib.display()
+    );
+    let (a, b) = registry_checkouts(&script, "");
+    shared(&a, "build -v").run();
+    fs::remove_dir(&lib).unwrap();
+    shared(&b, "build -v")
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+    let why = fs::read_to_string(b.root().join("target/cargo-rust/last-build.json")).unwrap();
+    assert!(why.contains("system-lib"), "{why}");
+}
+
+/// A build script compiling a C file it writes into `OUT_DIR` with the
+/// flags `cc` would read, as some `-sys` crates do; the object names the
+/// file by its path in `OUT_DIR`, in this checkout.
+#[cfg(unix)]
+const COMPILES_C: &str = r#"
+    fn main() {
+        let out = std::env::var("OUT_DIR").unwrap();
+        let target = std::env::var("TARGET").unwrap().replace('-', "_");
+        let flags = std::env::var(format!("CFLAGS_{target}")).unwrap_or_default();
+        if std::env::var("BAZ_REJECT_MAP").is_ok() && flags.contains("file-prefix-map") {
+            // 失败前写一半、报个错：重跑时这些都不能留下
+            std::fs::write(format!("{out}/partial"), "").unwrap();
+            println!("cargo::error=rejected the prefix map");
+            std::process::exit(1);
+        }
+        assert!(!std::path::Path::new(&format!("{out}/partial")).exists());
+        let c = format!("{out}/x.c");
+        std::fs::write(&c, "const char *where(void) { return __FILE__; }\n").unwrap();
+        let ok = std::process::Command::new("cc")
+            .args(flags.split_whitespace())
+            .args(["-g", "-c", &c, "-o", &format!("{out}/x.o")])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        std::fs::write(format!("{out}/n.rs"), "pub const N: u32 = 7;").unwrap();
+    }
+"#;
+
+#[cfg(unix)]
+#[cargo_test]
+fn objects_compiled_in_out_dir_do_not_name_the_checkout() {
+    let (a, b) = registry_checkouts(COMPILES_C, "");
+    shared(&a, "build -v")
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+    let (_, published) = report(&a);
+    assert!(published >= 3, "{published}");
+    shared(&b, "build -v")
+        .with_stderr_does_not_contain("[RUNNING] `[..]/build_script_build`")
+        .run();
+    assert_eq!(run(&b, "debug"), "7\n");
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn build_scripts_failing_with_the_prefix_map_run_again_without() {
+    let (a, b) = registry_checkouts(COMPILES_C, "");
+    shared(&a, "build -v").env("BAZ_REJECT_MAP", "1").run();
+    // 不带映射重跑成功了，但这次运行不入库
+    let text = fs::read_to_string(a.root().join("target/cargo-rust/last-build.json")).unwrap();
+    assert!(text.contains("failed with the file prefix map"), "{text}");
+    shared(&b, "build -v")
+        .env("BAZ_REJECT_MAP", "1")
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+    assert_eq!(run(&b, "debug"), "7\n");
+}
+
 #[cargo_test]
 fn build_script_runs_verify_declared_directories() {
     let (a, b) = script_checkouts(
@@ -729,11 +884,114 @@ fn logging_tool() -> std::path::PathBuf {
     log
 }
 
+/// The registrations of the build directories using the store in `root`.
+fn registrations(root: &Path) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for store in fs::read_dir(root.join("store")).unwrap().flatten() {
+        let Ok(files) = fs::read_dir(store.path().join("checkouts")) else {
+            continue;
+        };
+        for f in files.flatten() {
+            out.push(serde_json::from_slice(&fs::read(f.path()).unwrap()).unwrap());
+        }
+    }
+    out
+}
+
 #[cfg(unix)]
+#[cargo_test]
+fn versions_edits_went_through_are_cleaned_after_the_build() {
+    let (a, _b) = checkouts(&[]);
+    fs::write(
+        paths::root().join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\nkeep-for-undo = true\n",
+    )
+    .unwrap();
+    let log = logging_tool();
+    shared(&a, "build").run();
+    a.change_file("bar/src/lib.rs", &BAR.replace("hello", "hello 1"));
+    shared(&a, "build").run();
+    a.change_file("bar/src/lib.rs", &BAR.replace("hello", "hello 2"));
+    shared(&a, "build").run();
+    // 改了两次：原来的版本是这一轮的起点，第一次改的是上一代，都留着撤销用，不清
+    assert!(
+        !fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("--after-build")
+    );
+    a.change_file("bar/src/lib.rs", &BAR.replace("hello", "hello 3"));
+    shared(&a, "build").run();
+    // 第三次改：第一次改的版本换下了，记下来并在构建后起一次只清库的 gc
+    let reg = registrations(&paths::root());
+    assert_eq!(reg.len(), 1);
+    let replaced = reg[0]["replaced"].as_object().unwrap();
+    assert_eq!(replaced.len(), 2);
+    // 工具在后台起，日志稍后才写
+    let started = std::time::Instant::now();
+    while !fs::read_to_string(&log)
+        .unwrap_or_default()
+        .contains("gc --auto --after-build --store")
+    {
+        assert!(
+            started.elapsed().as_secs() < 30,
+            "no gc started after the build"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        fs::read_dir(paths::root().join("store"))
+            .unwrap()
+            .flatten()
+            .any(|s| s.path().join("gc-again").exists())
+    );
+    // 改回第一次的内容：恢复出来的条目不再算换下的
+    a.change_file("bar/src/lib.rs", &BAR.replace("hello", "hello 1"));
+    shared(&a, "build").run();
+    let reg = registrations(&paths::root());
+    let replaced = reg[0]["replaced"].as_object().unwrap();
+    assert!(
+        replaced
+            .keys()
+            .all(|e| !reg[0]["entries"].as_array().unwrap().iter().any(|u| u == e))
+    );
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn by_default_what_an_edit_replaced_goes_after_the_build() {
+    let (a, _b) = checkouts(&[]);
+    let log = logging_tool();
+    shared(&a, "build").run();
+    a.change_file("bar/src/lib.rs", &BAR.replace("hello", "hello 1"));
+    shared(&a, "build").run();
+    // 不为撤销留：改一次，原来的版本就换下了，构建后起一次只清库的 gc
+    let reg = registrations(&paths::root());
+    assert!(reg[0]["previous"].as_array().unwrap().is_empty());
+    assert!(reg[0]["base"].as_array().unwrap().is_empty());
+    assert_eq!(reg[0]["replaced"].as_object().unwrap().len(), 2);
+    let started = std::time::Instant::now();
+    while !fs::read_to_string(&log)
+        .unwrap_or_default()
+        .contains("gc --auto --after-build --store")
+    {
+        assert!(
+            started.elapsed().as_secs() < 30,
+            "no gc started after the build"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[cfg(unix)]
 #[cargo_test]
 fn restored_incremental_units_are_warmed() {
     let (a, b) = checkouts(&[]);
+    // 显式关闭共享增量，验证退回私有增量缓存时的后台预热（warm）路径
+    fs::write(
+        paths::root().join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\nshare-incremental = false\n",
+    )
+    .unwrap();
     let log = logging_tool();
     // 测试环境默认关增量编译
     let incremental = |p: &Project, args: &str| {
@@ -749,6 +1007,7 @@ fn restored_incremental_units_are_warmed() {
     let warm = b.root().join("target/cargo-rust/warm");
     let listed: Vec<_> = fs::read_dir(&warm).unwrap().flatten().collect();
     assert_eq!(listed.len(), 2);
+    let (mut names, mut outputs) = (Vec::new(), Vec::new());
     for file in &listed {
         let unit: serde_json::Value =
             serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
@@ -760,6 +1019,11 @@ fn restored_incremental_units_are_warmed() {
             .collect();
         assert!(args.contains(&"--out-dir"));
         assert!(args.iter().any(|a| a.starts_with("incremental=")));
+        let at = args.iter().position(|a| *a == "--crate-name").unwrap();
+        names.push(args[at + 1].to_owned());
+        for output in unit["outputs"].as_array().unwrap() {
+            outputs.push(output[0].as_str().unwrap().to_owned());
+        }
         assert!(!unit["outputs"].as_array().unwrap().is_empty());
         assert!(
             unit["lock"]
@@ -779,10 +1043,23 @@ fn restored_incremental_units_are_warmed() {
     }
     assert!(text.contains(&started), "{text}");
 
+    // 副本里已经有这个 crate 的增量缓存时（撤销、切分支后恢复的）不列出
+    let incremental_dir = b.root().join("target/debug/incremental");
+    for name in &names {
+        fs::create_dir_all(incremental_dir.join(format!("{name}-0test/s-0test"))).unwrap();
+    }
+    fs::remove_dir_all(&warm).unwrap();
+    for output in &outputs {
+        fs::remove_file(output).unwrap();
+    }
+    incremental(&b, "build").run();
+    assert_eq!(report(&b), (2, 0));
+    assert!(fs::read_dir(&warm).map_or(true, |mut d| d.next().is_none()));
+
     // 不预热时不列出
     fs::write(
         paths::root().join(".cargo/config.toml"),
-        "[cargo-rust]\nstore = \"store\"\nwarm-incremental = false\n",
+        "[cargo-rust]\nstore = \"store\"\nshare-incremental = false\nwarm-incremental = false\n",
     )
     .unwrap();
     incremental(&b, "clean").run();
@@ -792,13 +1069,529 @@ fn restored_incremental_units_are_warmed() {
 }
 
 #[cargo_test]
+fn units_are_restored_whichever_installation_of_cargo_builds() {
+    // 同一个 cargo 装在两处（两个 CARGO_HOME、换过安装位置）：rustc 拿到的 CARGO 不同
+    let cargo_at = |dir: &str| {
+        let path = paths::root()
+            .join(dir)
+            .join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::hard_link(cargo_exe(), &path).unwrap();
+        path
+    };
+    let (one, two) = (cargo_at("one"), cargo_at("two"));
+    let build = |p: &Project, cargo: &Path| {
+        p.process(cargo).arg("build").env("CARGO_RUST", "1").run();
+    };
+    let (a, b) = checkouts(&[]);
+    build(&a, &one);
+    build(&b, &two);
+    assert_eq!(report(&b), (2, 0));
+
+    // 读了它的 crate 不恢复
+    let main = r#"fn main() { println!("{}", env!("CARGO")); }"#;
+    fs::write(a.root().join("src/main.rs"), main).unwrap();
+    fs::write(b.root().join("src/main.rs"), main).unwrap();
+    build(&a, &one);
+    build(&b, &two);
+    assert_eq!(report(&b), (0, 1));
+    assert_eq!(run(&b, "debug").trim(), two.to_str().unwrap());
+}
+
+/// The finished incremental sessions under `dir`, by crate directory.
+fn incremental_sessions(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for c in fs::read_dir(dir).into_iter().flatten().flatten() {
+        for s in fs::read_dir(c.path()).into_iter().flatten().flatten() {
+            let name = s.file_name().into_string().unwrap();
+            if name.starts_with("s-") && !name.ends_with(".lock") && !name.ends_with("-working") {
+                out.push(format!("{}/{name}", c.file_name().to_string_lossy()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn incremental_caches_start_from_another_checkout() {
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\nshare-incremental = true\n",
+    )
+    .unwrap();
+    let (a, b) = (checkout("a", &[]), checkout("b", &[]));
+    let incremental = |p: &Project, args: &str| {
+        let mut e = shared(p, args);
+        e.env("CARGO_INCREMENTAL", "1");
+        e
+    };
+    incremental(&a, "build").run();
+    assert_eq!(report(&a), (0, 2));
+    incremental(&b, "build").run();
+    // 两个副本直接共用库里的共享增量目录，不在各自 target 里复制多份，也不用预热
+    assert_eq!(report(&b), (2, 0));
+    let reg = registrations(&root);
+    let starts = reg[0]["starts_at"].as_str().unwrap().to_owned();
+    let store_root = fs::read_dir(root.join("store"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.join("checkouts").is_dir())
+        .unwrap();
+    let shared_inc = store_root.join(&starts).join("debug%2Fincremental");
+    assert_eq!(incremental_sessions(&shared_inc).len(), 2);
+    assert!(incremental_sessions(&a.root().join("target/debug/incremental")).is_empty());
+    assert!(incremental_sessions(&b.root().join("target/debug/incremental")).is_empty());
+    let warm = b.root().join("target/cargo-rust/warm");
+    assert!(fs::read_dir(&warm).map_or(true, |mut d| d.next().is_none()));
+
+    // 改了照常编，各改各的
+    b.change_file(
+        "src/main.rs",
+        r#"fn main() { println!("{} from b", bar::greet()); }"#,
+    );
+    incremental(&b, "build").run();
+    assert_eq!(run(&b, "debug"), "hello from b\n");
+    assert_eq!(run(&a, "debug"), "hello\n");
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn incremental_caches_start_from_those_kept_in_the_store() {
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\nshare-incremental = true\n",
+    )
+    .unwrap();
+    let (a, b) = (checkout("a", &[]), checkout("b", &[]));
+    shared(&a, "build").env("CARGO_INCREMENTAL", "1").run();
+    let reg = registrations(&root);
+    let starts = reg[0]["starts_at"].as_str().unwrap().to_owned();
+    let store_root = fs::read_dir(root.join("store"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.join("checkouts").is_dir())
+        .unwrap();
+    let shared_inc = store_root.join(&starts).join("debug%2Fincremental");
+    assert_eq!(incremental_sessions(&shared_inc).len(), 2);
+    // 删掉 a 的整个构建目录后，共享增量缓存仍在库里，b 照常复用
+    fs::rename(a.root().join("target"), a.root().join("target-gone")).unwrap();
+    shared(&b, "build").env("CARGO_INCREMENTAL", "1").run();
+    assert_eq!(report(&b), (2, 0));
+    assert_eq!(incremental_sessions(&shared_inc).len(), 2);
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn corrupted_shared_incremental_cache_heals_automatically() {
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\nshare-incremental = true\n",
+    )
+    .unwrap();
+    let a = checkout("a", &[]);
+    shared(&a, "build").env("CARGO_INCREMENTAL", "1").run();
+    let reg = registrations(&root);
+    let starts = reg[0]["starts_at"].as_str().unwrap().to_owned();
+    let store_root = fs::read_dir(root.join("store"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.join("checkouts").is_dir())
+        .unwrap();
+    let shared_inc = store_root.join(&starts).join("debug%2Fincremental");
+    // 故意写坏共享增量目录里所有会话的 dep-graph.bin
+    let mut corrupted = 0;
+    for c in fs::read_dir(&shared_inc).unwrap().flatten() {
+        for s in fs::read_dir(c.path()).unwrap().flatten() {
+            let dg = s.path().join("dep-graph.bin");
+            if dg.is_file() {
+                fs::write(&dg, b"corrupted-incremental-graph-bytes").unwrap();
+                corrupted += 1;
+            }
+        }
+    }
+    assert!(corrupted >= 2);
+    a.change_file("bar/src/lib.rs", &BAR.replace("hello", "healed"));
+    shared(&a, "build").env("CARGO_INCREMENTAL", "1").run();
+    assert_eq!(run(&a, "debug"), "healed\n");
+}
+
+#[cargo_test]
+fn fast_dev_enables_no_embed_metadata_parallel_frontend_and_lean_dev() {
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\nfast-dev = true\n",
+    )
+    .unwrap();
+    let (a, b) = (checkout("a", &[]), checkout("b", &[]));
+    let mut cmd_a = shared(&a, "build -v");
+    cmd_a
+        .env("CARGO_INCREMENTAL", "1")
+        .with_stderr_contains("[..]-Z embed-metadata=no[..]")
+        .with_stderr_contains("[..]-C debuginfo=line-tables-only[..]")
+        .with_stderr_does_not_contain("[..]-Zthreads=[..]");
+    #[cfg(unix)]
+    cmd_a.with_stderr_contains("[..]-Zremap-cwd-prefix=.[..]");
+    cmd_a.run();
+    assert_eq!(report(&a), (0, 2));
+    // 第二个副本照常 100% 恢复（同时恢复 .rlib 与 .rmeta）
+    shared(&b, "build").env("CARGO_INCREMENTAL", "1").run();
+    assert_eq!(report(&b), (2, 0));
+    assert_eq!(run(&b, "debug"), "hello\n");
+
+    // 显式开启 parallel-frontend 时注入 -Zthreads=N
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\nfast-dev = true\nparallel-frontend = 2\n",
+    )
+    .unwrap();
+    let c = checkout("c", &[]);
+    shared(&c, "build -v")
+        .env("CARGO_INCREMENTAL", "1")
+        .with_stderr_contains("[..]-Zthreads=2[..]")
+        .run();
+
+    // 稳定版上即使开了 fast-dev，crate 仍然不能开任何不稳定特性门（用 1.100 仍存在的 portable_simd）
+    let version = std::process::Command::new("rustc")
+        .arg("-vV")
+        .output()
+        .unwrap();
+    let release = String::from_utf8_lossy(&version.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("release: ").map(str::to_owned))
+        .unwrap();
+    if !release.contains("-nightly") && !release.contains("-dev") {
+        b.change_file(
+            "bar/src/lib.rs",
+            "#![feature(portable_simd)]\npub fn greet() -> &'static str { \"x\" }\n",
+        );
+        shared(&b, "build")
+            .env("CARGO_INCREMENTAL", "1")
+            .with_status(101)
+            .with_stderr_contains("[..]E0725[..]")
+            .run();
+    }
+}
+
+#[cargo_test]
+fn no_embed_metadata_respects_env_bootstrap_user_z_flags_and_dist_profile() {
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+
+    // 1. [env] 中显式设置 RUSTC_BOOTSTRAP = "-1" 时，绝不覆盖它且不注入 -Z embed-metadata=no
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\nfast-dev = true\n\n[env]\nRUSTC_BOOTSTRAP = \"-1\"\n",
+    )
+    .unwrap();
+    let a = checkout("a", &[]);
+    shared(&a, "build -v")
+        .with_stderr_does_not_contain("[..]-Z embed-metadata=no[..]")
+        .with_stderr_does_not_contain("[..]-Zremap-cwd-prefix=.[..]")
+        .run();
+
+    // 2. fast-dev 在 dist（私有发布档）和 release 下不注入 -Z embed-metadata=no
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\nfast-dev = true\n",
+    )
+    .unwrap();
+    let b = checkout("b", &[]);
+    shared(&b, "build -v --profile dist")
+        .with_stderr_does_not_contain("[..]-Z embed-metadata=no[..]")
+        .run();
+    shared(&b, "build -v --release")
+        .with_stderr_does_not_contain("[..]-Z embed-metadata=no[..]")
+        .run();
+
+    // 2b. private-profiles = ["test"] 必须按请求的 profile 名匹配（不能只看 dev/debug）
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\nfast-dev = true\nprivate-profiles = [\"test\"]\n",
+    )
+    .unwrap();
+    let d = checkout("d", &[]);
+    shared(&d, "test --no-run -v")
+        .with_stderr_does_not_contain("[..]-Z embed-metadata=no[..]")
+        .run();
+
+    // 3. 用户传 RUSTFLAGS 或 cargo rustc -- -Zallow-features=portable_simd / -Zembed-metadata=no 时，
+    //    稳定版绝不通过 cargo-rust 的 RUSTC_BOOTSTRAP 放行它
+    let version = std::process::Command::new("rustc")
+        .arg("-vV")
+        .output()
+        .unwrap();
+    let release = String::from_utf8_lossy(&version.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("release: ").map(str::to_owned))
+        .unwrap();
+    if !release.contains("-nightly") && !release.contains("-dev") {
+        fs::write(
+            root.join(".cargo/config.toml"),
+            "[cargo-rust]\nstore = \"store\"\nfast-dev = true\n",
+        )
+        .unwrap();
+        let c = checkout("c", &[]);
+        shared(&c, "rustc -p bar -- -Zembed-metadata=no")
+            .env("CARGO_INCREMENTAL", "1")
+            .with_status(101)
+            .with_stderr_contains("[..]-Z[..]")
+            .run();
+        c.change_file(
+            "bar/src/lib.rs",
+            "#![feature(portable_simd)]\npub fn greet() -> &'static str { \"x\" }\n",
+        );
+        shared(&c, "build")
+            .env("RUSTFLAGS", "-Zallow-features=portable_simd")
+            .with_status(101)
+            .with_stderr_does_not_contain("[..]-Z embed-metadata=no[..]")
+            .run();
+        shared(&c, "rustc -p bar -- -Zallow-features=portable_simd")
+            .with_status(101)
+            .with_stderr_does_not_contain("[..]-Z embed-metadata=no[..]")
+            .run();
+    }
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn incremental_caches_are_not_started_elsewhere_when_rustc_bootstrap_is_set() {
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\nshare-incremental = true\n",
+    )
+    .unwrap();
+    let (a, b) = (checkout("a", &[]), checkout("b", &[]));
+    logging_tool();
+    // 用户自己给了 RUSTC_BOOTSTRAP：不覆盖它，照稳定版的做法来，恢复的 crate 去预热
+    let build = |p: &Project| {
+        shared(p, "build")
+            .env("CARGO_INCREMENTAL", "1")
+            .env("RUSTC_BOOTSTRAP", "-1")
+            .run();
+    };
+    build(&a);
+    build(&b);
+    assert_eq!(report(&b), (2, 0));
+    assert!(incremental_sessions(&b.root().join("target/debug/incremental")).is_empty());
+    let warm = b.root().join("target/cargo-rust/warm");
+    assert_eq!(fs::read_dir(&warm).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn incremental_caches_are_not_started_elsewhere_with_argument_files() {
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\nshare-incremental = true\n",
+    )
+    .unwrap();
+    // 参数文件里的选项 cargo 看不到，可能有 -Z：不启用
+    fs::write(
+        root.join("flags.txt"),
+        "--cfg\nfrom_a_file\n-Cmetadata=from_a_file\n",
+    )
+    .unwrap();
+    let flags = format!("@{}", root.join("flags.txt").display());
+    let (a, b) = (checkout("a", &[]), checkout("b", &[]));
+    logging_tool();
+    let build = |p: &Project| {
+        shared(p, "build")
+            .env("CARGO_INCREMENTAL", "1")
+            .env("RUSTFLAGS", &flags)
+            .run();
+    };
+    build(&a);
+    build(&b);
+    assert_eq!(report(&b), (2, 0));
+    assert!(incremental_sessions(&b.root().join("target/debug/incremental")).is_empty());
+    // 这些单元记作没从别处起步，键里带上参数文件里的 metadata：gc 不会早收它们的缓存
+    let started =
+        fs::read_to_string(b.root().join("target/cargo-rust/started-incremental")).unwrap();
+    assert!(!started.is_empty(), "{started}");
+    for line in started.lines() {
+        assert!(
+            line.ends_with("\t0") && line.contains("from_a_file"),
+            "{started}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn caches_built_through_a_wrapper_are_kept_two_weeks() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\nshare-incremental = true\n",
+    )
+    .unwrap();
+    let a = checkout("a", &[]);
+    // wrapper 可以改参数，编出来的是哪份缓存说不清：这个构建目录两周内哪个 crate 都不早收
+    logging_tool();
+    let wrapper = root.join("wrapper.sh");
+    fs::write(&wrapper, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    shared(&a, "build")
+        .env("CARGO_INCREMENTAL", "1")
+        .env("RUSTC_WRAPPER", &wrapper)
+        .run();
+    let started =
+        fs::read_to_string(a.root().join("target/cargo-rust/started-incremental")).unwrap();
+    let unknown: Vec<_> = started.lines().filter(|l| l.starts_with("*\t")).collect();
+    assert_eq!(unknown.len(), 1, "{started}");
+    assert!(unknown[0].ends_with("\t0"), "{started}");
+}
+
+#[cargo_test]
+fn feature_gates_stay_closed_when_incremental_caches_are_shared() {
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\nshare-incremental = true\n",
+    )
+    .unwrap();
+    let a = checkout(
+        "a",
+        &[(
+            "bar/src/lib.rs",
+            "#![feature(never_type)]\npub fn bar() {}\n",
+        )],
+    );
+    // 按实际的 rustc 判断：测试开关 CARGO_TEST_DISABLE_NIGHTLY 不改变 rustc 收不收特性门
+    let version = std::process::Command::new("rustc")
+        .arg("-vV")
+        .output()
+        .unwrap();
+    let release = String::from_utf8_lossy(&version.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("release: ").map(str::to_owned))
+        .unwrap();
+    if release.contains("-nightly") || release.contains("-dev") {
+        // nightly 上不加空名单，特性门照常可用
+        shared(&a, "build").env("CARGO_INCREMENTAL", "1").run();
+    } else {
+        shared(&a, "build")
+            .env("CARGO_INCREMENTAL", "1")
+            .with_status(101)
+            .with_stderr_contains("[..]never_type[..]")
+            .run();
+    }
+}
+
+/// The object files left beside the library `bar` in `p`.
+#[cfg(target_os = "macos")]
+fn loose_objects(p: &Project) -> usize {
+    let build = p.root().join("target/debug/build/bar");
+    let mut n = 0;
+    for unit in fs::read_dir(build).unwrap().flatten() {
+        let Ok(out) = fs::read_dir(unit.path().join("out")) else {
+            continue;
+        };
+        n += out
+            .flatten()
+            .filter(|f| f.file_name().to_string_lossy().ends_with(".rcgu.o"))
+            .count();
+    }
+    n
+}
+
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn objects_left_beside_libraries_go() {
+    let (a, b) = checkouts(&[]);
+    // 不经共享库时 rustc 照常把目标文件留在 rlib 旁边
+    a.cargo("build").env("CARGO_RUST", "0").run();
+    assert!(loose_objects(&a) > 0);
+    shared(&b, "build").run();
+    assert_eq!(loose_objects(&b), 0);
+    // 程序链接的是 rlib 里的那份
+    shared(&b, "run").with_stdout_data("hello\n").run();
+}
+
+/// The compilations whose object files are beside the program `foo` in
+/// `p`, by the session they name.
+#[cfg(target_os = "macos")]
+fn object_sessions(p: &Project) -> std::collections::BTreeSet<String> {
+    let mut sessions = std::collections::BTreeSet::new();
+    for unit in fs::read_dir(p.root().join("target/debug/build/foo"))
+        .unwrap()
+        .flatten()
+    {
+        let Ok(out) = fs::read_dir(unit.path().join("out")) else {
+            continue;
+        };
+        for f in out.flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            if let Some(rest) = name.strip_suffix(".rcgu.o") {
+                sessions.insert(rest.rsplit('.').next().unwrap_or("").to_owned());
+            }
+        }
+    }
+    sessions
+}
+
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn objects_of_earlier_compilations_of_a_program_go() {
+    let (a, b) = checkouts(&[]);
+    let main2 = r#"fn main() { println!("{}!", bar::greet()); }"#;
+    // 增量编译时每次编译的目标文件各带自己的会话名，照常会越积越多
+    let plain = |p: &Project| {
+        let mut e = p.cargo("build");
+        e.env("CARGO_RUST", "0").env("CARGO_INCREMENTAL", "1");
+        e
+    };
+    plain(&a).run();
+    a.change_file("src/main.rs", main2);
+    plain(&a).run();
+    assert_eq!(object_sessions(&a).len(), 2);
+    let build = |p: &Project| {
+        let mut e = shared(p, "build");
+        e.env("CARGO_INCREMENTAL", "1");
+        e
+    };
+    build(&b).run();
+    b.change_file("src/main.rs", main2);
+    build(&b).run();
+    // 只留最后一次编译的：程序的调试信息指向它们
+    assert_eq!(object_sessions(&b).len(), 1);
+    shared(&b, "run")
+        .env("CARGO_INCREMENTAL", "1")
+        .with_stdout_data("hello!\n")
+        .run();
+}
+
+#[cargo_test]
 fn all_keys_of_the_table_are_known() {
     let root = paths::root();
     fs::create_dir_all(root.join(".cargo")).unwrap();
     fs::write(
         root.join(".cargo/config.toml"),
         "[cargo-rust]\nstore = \"store\"\nmax-size = \"1GB\"\nwarm-incremental = false\n\
-         private-profiles = [\"dist\"]\nbuild-scripts = []\n",
+         private-profiles = [\"dist\"]\nbuild-scripts = []\nunshared-build-scripts = []\n\
+         max-unused = \"1GB\"\nshare-incremental = false\nkeep-for-undo = false\n\
+         fast-dev = false\nno-embed-metadata = false\nparallel-frontend = false\n\
+         lean-dev = false\ncranelift = false\ncheck-reuse-build = false\n",
     )
     .unwrap();
     let a = checkout("a", &[]);
@@ -989,5 +1782,562 @@ fn outputs_a_killed_warm_left_that_cannot_be_put_back_stop_the_build() {
     fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).unwrap();
     shared(&b, "build").run();
     assert_ne!(fs::read(out.join(&rlib)).unwrap(), b"half");
+    assert_eq!(run(&b, "debug"), "hello\n");
+}
+
+#[cargo_test]
+fn outputs_a_killed_warm_left_from_a_store_now_gone_are_rebuilt() {
+    let (a, b) = checkouts(&[]);
+    shared(&a, "build").run();
+    shared(&b, "build").run();
+    let build = b.root().join("target/debug/build/bar");
+    let out = fs::read_dir(&build)
+        .unwrap()
+        .map(|e| e.unwrap().path().join("out"))
+        .find(|o| {
+            fs::read_dir(o).is_ok_and(|mut l| {
+                l.any(|f| f.unwrap().file_name().to_string_lossy().ends_with(".rlib"))
+            })
+        })
+        .unwrap();
+    let mut names = Vec::new();
+    for f in fs::read_dir(&out).unwrap() {
+        let name = f.unwrap().file_name().into_string().unwrap();
+        fs::rename(out.join(&name), out.join(format!("{name}.cargo-rust-warm"))).unwrap();
+        names.push(name);
+    }
+    let lock = b.root().join("target/debug/.cargo-build-lock");
+    fs::write(
+        b.root().join("target/cargo-rust/warm-journal"),
+        format!(
+            "{}\n{}\n{}\n",
+            lock.display(),
+            out.display(),
+            names.join("\n")
+        ),
+    )
+    .unwrap();
+    // 预热中断后共享库被清空：放回来的是旧库的产物，要和其他旧库产物一样重编
+    let root = paths::root();
+    fs::rename(root.join("store"), root.join("store-cleared")).unwrap();
+    shared(&b, "build")
+        .with_stderr_contains("[COMPILING] bar v0.1.0 ([..])")
+        .run();
+    assert_eq!(run(&b, "debug"), "hello\n");
+}
+
+#[cargo_test]
+fn zero_config_cross_project_default_store_shares_registry_deps() {
+    // 完全不写 .cargo/config.toml、不建 git 仓库：两个独立项目自动共用
+    // $CARGO_HOME/cargo-rust/store，且默认即享 fast-dev 加速
+    Package::new("shared_dep", "0.1.0")
+        .file("src/lib.rs", "pub fn val() -> u32 { 42 }")
+        .publish();
+    let proj_a = project_in("proj_a")
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "proj_a"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            shared_dep = "0.1.0"
+            "#,
+        )
+        .file("src/main.rs", "fn main() { println!(\"{}\", shared_dep::val()); }")
+        .build();
+    let proj_b = project_in("proj_b")
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "proj_b"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            shared_dep = "0.1.0"
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            "fn main() { println!(\"b:{}\", shared_dep::val()); }",
+        )
+        .build();
+
+    shared(&proj_a, "build -v")
+        .env("CARGO_INCREMENTAL", "1")
+        .with_stderr_contains("[..]-Z embed-metadata=no[..]")
+        .with_stderr_contains("[..]-C debuginfo=line-tables-only[..]")
+        .run();
+    assert_eq!(report(&proj_a), (0, 2));
+    assert!(paths::home().join(".cargo/cargo-rust/store").is_dir());
+
+    // 独立项目 B 零配置直接恢复 registry 依赖 shared_dep，只编自己的 proj_b
+    shared(&proj_b, "build").env("CARGO_INCREMENTAL", "1").run();
+    assert_eq!(report(&proj_b), (1, 1));
+    let out = std::process::Command::new(proj_b.root().join("target/debug/proj_b"))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "b:42\n");
+
+    // 显式 fast-dev = false 时切回保守模式（不注 -Z embed-metadata=no 与 line-tables-only）
+    let proj_c = project_in("proj_c")
+        .file(
+            ".cargo/config.toml",
+            "[cargo-rust]\nfast-dev = false\n",
+        )
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "proj_c"
+            version = "0.1.0"
+            edition = "2021"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    shared(&proj_c, "build -v")
+        .env("CARGO_INCREMENTAL", "1")
+        .with_stderr_does_not_contain("[..]-Z embed-metadata=no[..]")
+        .with_stderr_does_not_contain("[..]-C debuginfo=line-tables-only[..]")
+        .run();
+}
+
+#[cargo_test]
+fn check_and_doc_reuse_build_external_dependencies() {
+    Package::new("ext_leaf", "0.1.0")
+        .file("src/lib.rs", "pub fn leaf() -> u32 { 7 }")
+        .publish();
+    Package::new("ext_mid", "0.1.0")
+        .dep("ext_leaf", "0.1.0")
+        .file("src/lib.rs", "pub fn mid() -> u32 { ext_leaf::leaf() + 1 }")
+        .publish();
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[cargo-rust]\nstore = \"store\"\n",
+    )
+    .unwrap();
+    let manifest = r#"
+        [package]
+        name = "app"
+        version = "0.1.0"
+        edition = "2021"
+        [dependencies]
+        ext_mid = "0.1.0"
+    "#;
+    let a = project_in("chk_a")
+        .file("Cargo.toml", manifest)
+        .file("src/lib.rs", "pub fn run() -> u32 { ext_mid::mid() }")
+        .build();
+    let b = project_in("chk_b")
+        .file("Cargo.toml", manifest)
+        .file("src/lib.rs", "pub fn run() -> u32 { ext_mid::mid() + 10 }")
+        .build();
+
+    // 1. 先 build 一次，随后同一副本里的 check、doc --no-deps 与带依赖的完整 cargo doc
+    //    绝不再重编外部依赖，且完整 doc 下 rustdoc 的 -C metadata 与 Build 产出的 .rmeta 一致
+    shared(&a, "build").run();
+    shared(&a, "check")
+        .with_stderr_does_not_contain("[CHECKING] ext_leaf")
+        .with_stderr_does_not_contain("[CHECKING] ext_mid")
+        .with_stderr_does_not_contain("[COMPILING] ext_leaf")
+        .with_stderr_does_not_contain("[COMPILING] ext_mid")
+        .run();
+    shared(&a, "doc --no-deps")
+        .with_stderr_does_not_contain("[CHECKING] ext_leaf")
+        .with_stderr_does_not_contain("[CHECKING] ext_mid")
+        .with_stderr_does_not_contain("[COMPILING] ext_leaf")
+        .with_stderr_does_not_contain("[COMPILING] ext_mid")
+        .run();
+    shared(&a, "doc")
+        .with_stderr_does_not_contain("[CHECKING] ext_leaf")
+        .with_stderr_does_not_contain("[CHECKING] ext_mid")
+        .with_stderr_does_not_contain("[COMPILING] ext_leaf")
+        .with_stderr_does_not_contain("[COMPILING] ext_mid")
+        .run();
+    assert!(a.root().join("target/doc/app/fn.run.html").is_file());
+    assert!(a.root().join("target/doc/ext_mid/fn.mid.html").is_file());
+
+    // 2. 全新副本 B（本地代码不同）直接跑 cargo check：2 个外部依赖全部从 build 产物恢复，只 check 本地 app
+    shared(&b, "check").run();
+    assert_eq!(report(&b), (2, 1));
+
+    // 2b. 模拟 cargo clippy（设置 RUSTC_WORKSPACE_WRAPPER）：第三方依赖仍复用 build 产物
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ws_wrapper = root.join("clippy-sim.sh");
+        fs::write(&ws_wrapper, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+        fs::set_permissions(&ws_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let d = project_in("chk_clippy")
+            .file("Cargo.toml", manifest)
+            .file("src/lib.rs", "pub fn run() -> u32 { ext_mid::mid() + 20 }")
+            .build();
+        shared(&d, "check")
+            .env("RUSTC_WORKSPACE_WRAPPER", &ws_wrapper)
+            .with_stderr_does_not_contain("[CHECKING] ext_leaf")
+            .with_stderr_does_not_contain("[CHECKING] ext_mid")
+            .run();
+        assert_eq!(report(&d).0, 2);
+    }
+
+    // 3. 关闭开关时，外部依赖按原版 Cargo 以 Check 模式运行（不复用 Build 产物）
+    let c = project_in("chk_c")
+        .file("Cargo.toml", manifest)
+        .file("src/lib.rs", "pub fn run() -> u32 { ext_mid::mid() }")
+        .build();
+    shared(&c, "check")
+        .env("CARGO_RUST_CHECK_REUSE_BUILD", "0")
+        .with_stderr_contains("[CHECKING] ext_leaf [..]")
+        .with_stderr_contains("[CHECKING] ext_mid [..]")
+        .run();
+
+    // 4. [patch.crates-io] 将传递依赖替换为本地路径包时，不强行提升为 Build
+    let patched = project_in("chk_patched")
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            ext_mid = "0.1.0"
+            [patch.crates-io]
+            ext_leaf = { path = "local_leaf" }
+            "#,
+        )
+        .file("src/lib.rs", "pub fn run() -> u32 { ext_mid::mid() }")
+        .file(
+            "local_leaf/Cargo.toml",
+            r#"
+            [package]
+            name = "ext_leaf"
+            version = "0.1.0"
+            edition = "2021"
+            "#,
+        )
+        .file("local_leaf/src/lib.rs", "pub fn leaf() -> u32 { 9 }")
+        .build();
+    shared(&patched, "check")
+        .with_stderr_contains("[CHECKING] ext_leaf [..]")
+        .with_stderr_contains("[CHECKING] ext_mid [..]")
+        .run();
+
+    // 5. 外部依赖声明 crate-type = ["rlib", "cdylib"] 时，冷 cargo check 绝不升为 Build
+    //    （避免在缺少目标链接器的交叉检查环境中因链接 cdylib 失败）
+    Package::new("ext_cdylib", "0.1.0")
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "ext_cdylib"
+            version = "0.1.0"
+            edition = "2021"
+            [lib]
+            crate-type = ["rlib", "cdylib"]
+            "#,
+        )
+        .file("src/lib.rs", "pub fn c() -> u32 { 3 }")
+        .publish();
+    let cdylib_app = project_in("chk_cdylib")
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            ext_cdylib = "0.1.0"
+            "#,
+        )
+        .file("src/lib.rs", "pub fn f() -> u32 { ext_cdylib::c() }")
+        .build();
+    shared(&cdylib_app, "check")
+        .with_stderr_contains("[CHECKING] ext_cdylib [..]")
+        .with_stderr_does_not_contain("[COMPILING] ext_cdylib [..]")
+        .run();
+
+    // 6. 外部纯 rlib 若声明 #[link(kind = "static")] 且缺少本地 .a，冷 cargo check
+    //    必须保留原版 metadata-only Check 路径而不升为 Build 报错
+    Package::new("ext_static_link", "0.1.0")
+        .file(
+            "src/lib.rs",
+            r#"
+            #[link(name = "nonexistent_cargo_rust_static_lib", kind = "static")]
+            unsafe extern "C" {
+                pub fn missing_native_fn() -> u32;
+            }
+            pub fn call_sig() -> unsafe extern "C" fn() -> u32 {
+                missing_native_fn
+            }
+            "#,
+        )
+        .publish();
+    let static_app = project_in("chk_static_link")
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "app"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            ext_static_link = "0.1.0"
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn f() -> unsafe extern \"C\" fn() -> u32 { ext_static_link::call_sig() }",
+        )
+        .build();
+    shared(&static_app, "check")
+        .with_stderr_contains("[CHECKING] ext_static_link [..]")
+        .with_stderr_does_not_contain("[COMPILING] ext_static_link [..]")
+        .run();
+
+    // 7. built-deps 命中但执行期完整键未命中（例如 build.rs 切换 SDK 目录导致缺失静态库 .a）时，
+    //    cargo check / doc 必须原地降级回 metadata-only Check 而不失败，且不能污染后续 cargo build
+    {
+        let sdk_good = root.join("sdk_good");
+        let sdk_bad = root.join("sdk_bad");
+        fs::create_dir_all(&sdk_good).unwrap();
+        fs::create_dir_all(&sdk_bad).unwrap();
+        let sdk_src = root.join("sdkdemo.rs");
+        fs::write(
+            &sdk_src,
+            "#[unsafe(no_mangle)] pub extern \"C\" fn sdkdemo_val() -> u32 { 77 }\n",
+        )
+        .unwrap();
+        let status = std::process::Command::new("rustc")
+            .args(["--crate-type=staticlib", "--crate-name=sdkdemo", "--out-dir"])
+            .arg(&sdk_good)
+            .arg(&sdk_src)
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to compile staticlib sdkdemo");
+
+        Package::new("ext_sdk", "0.1.0")
+            .file(
+                "build.rs",
+                r#"
+                fn main() {
+                    println!("cargo:rerun-if-env-changed=DEMO_SDK_DIR");
+                    if let Ok(dir) = std::env::var("DEMO_SDK_DIR") {
+                        println!("cargo:rustc-link-search=native={dir}");
+                    }
+                }
+                "#,
+            )
+            .file(
+                "src/lib.rs",
+                r#"
+                #[link(name = "sdkdemo", kind = "static")]
+                unsafe extern "C" {
+                    pub fn sdkdemo_val() -> u32;
+                }
+                pub fn value() -> u32 {
+                    unsafe { sdkdemo_val() }
+                }
+                "#,
+            )
+            .publish();
+
+        let sdk_manifest = r#"
+            [package]
+            name = "sdk_app"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            ext_sdk = "0.1.0"
+        "#;
+        let sdk_app = project_in("chk_sdk_a")
+            .file("Cargo.toml", sdk_manifest)
+            .file("src/main.rs", "fn main() { println!(\"{}\", ext_sdk::value()); }")
+            .build();
+        let sdk_app_b = project_in("chk_sdk_b")
+            .file("Cargo.toml", sdk_manifest)
+            .file("src/main.rs", "fn main() { println!(\"{}\", ext_sdk::value() + 1); }")
+            .build();
+
+        // 先用有效 SDK 目录完成 build，写入共享库与 built-deps 索引
+        shared(&sdk_app, "build").env("DEMO_SDK_DIR", &sdk_good).run();
+        let out = std::process::Command::new(sdk_app.bin("sdk_app"))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "77\n");
+
+        // 切到缺少 libsdkdemo.a 的空 SDK 目录跑 check / doc：虽然 built-deps 命中，
+        // 执行期完整键未命中应原地降级为 metadata-only Check 并成功
+        shared(&sdk_app, "check")
+            .env("DEMO_SDK_DIR", &sdk_bad)
+            .run();
+        shared(&sdk_app, "doc --no-deps")
+            .env("DEMO_SDK_DIR", &sdk_bad)
+            .run();
+        shared(&sdk_app_b, "check")
+            .env("DEMO_SDK_DIR", &sdk_bad)
+            .run();
+
+        // 干净副本在空 SDK 目录跑 cargo fix（强制重编禁用共享会话）：
+        // 建图前即排除强制重编，且执行期兜底降级独立于共享会话，绝不尝试打包缺失的 libsdkdemo.a
+        let sdk_app_fix = project_in("chk_sdk_fix")
+            .file("Cargo.toml", sdk_manifest)
+            .file(
+                "src/main.rs",
+                "fn main() { println!(\"{}\", ext_sdk::value() + 2); }",
+            )
+            .build();
+        shared(&sdk_app_fix, "fix --bin sdk_app --allow-no-vcs --allow-dirty")
+            .env("DEMO_SDK_DIR", &sdk_bad)
+            .run();
+        let mut stack = vec![sdk_app_fix.root().join("target")];
+        let mut found_rlib = false;
+        let mut found_rmeta = false;
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with("libext_sdk") && name.ends_with(".rlib") {
+                        found_rlib = true;
+                    }
+                    if name.starts_with("libext_sdk") && name.ends_with(".rmeta") {
+                        found_rmeta = true;
+                    }
+                }
+            }
+        }
+        assert!(found_rmeta, "cargo fix should emit libext_sdk .rmeta");
+        assert!(!found_rlib, "cargo fix must never emit libext_sdk .rlib");
+
+        // 在空 SDK 目录跑真正的 cargo build 必须失败（不能误复用旧 sdk_good 的 .rlib）
+        shared(&sdk_app, "build")
+            .env("DEMO_SDK_DIR", &sdk_bad)
+            .with_status(101)
+            .with_stderr_contains("[ERROR] could not find native static library `sdkdemo`[..]")
+            .run();
+
+        // 切回有效 SDK 目录跑 cargo build 仍可正常恢复并链接运行
+        shared(&sdk_app, "build").env("DEMO_SDK_DIR", &sdk_good).run();
+        let out = std::process::Command::new(sdk_app.bin("sdk_app"))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "77\n");
+    }
+
+    // 8. 共享库里已构建产物被清空后，后续冷 cargo check 自动回退原版 Check 路径
+    fs::remove_dir_all(root.join("store")).unwrap();
+    let cold_after_clear = project_in("chk_after_clear")
+        .file("Cargo.toml", manifest)
+        .file("src/lib.rs", "pub fn run() -> u32 { ext_mid::mid() + 30 }")
+        .build();
+    shared(&cold_after_clear, "check")
+        .with_stderr_contains("[CHECKING] ext_leaf [..]")
+        .with_stderr_contains("[CHECKING] ext_mid [..]")
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn parallel_builds_deduplicate_cold_unit_compilation() {
+    use std::os::unix::fs::PermissionsExt;
+    let (a, b) = checkouts(&[]);
+    let root = paths::root();
+    let count_log = root.join("bar-compiles.log");
+    let started_marker = root.join("bar-started");
+    let wrapper = root.join("slow-wrapper.sh");
+    // 仅在真正编译 bar 时写启动标记、停顿 1.2 秒模拟编译耗时并记数；
+    // 若第二个副本命中单飞锁并从共享库恢复，则 bar 只应被编译 1 次
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             is_bar=0\n\
+             prev=\"\"\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$prev\" = \"--crate-name\" ] && [ \"$arg\" = \"bar\" ]; then\n\
+                 is_bar=1\n\
+               fi\n\
+               prev=\"$arg\"\n\
+             done\n\
+             if [ \"$is_bar\" = \"1\" ]; then\n\
+               echo 1 >> '{}'\n\
+               touch '{}'\n\
+               sleep 1.2\n\
+             fi\n\
+             exec \"$@\"\n",
+            count_log.display(),
+            started_marker.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let a_dir = a.root();
+    let b_dir = b.root();
+    let cargo_bin = cargo_exe();
+    let home = paths::home().join(".cargo");
+    let wrapper_a = wrapper.clone();
+    let cargo_a = cargo_bin.clone();
+    let home_a = home.clone();
+
+    let thread_a = std::thread::spawn(move || {
+        std::process::Command::new(&cargo_a)
+            .arg("build")
+            .current_dir(&a_dir)
+            .env("CARGO_HOME", &home_a)
+            .env("CARGO_RUST", "1")
+            .env("RUSTC_WRAPPER", &wrapper_a)
+            .output()
+            .unwrap()
+    });
+
+    // 等待 A 真正拿到单飞锁并开始编译 bar，再立刻拉起并发构建 B
+    for _ in 0..200 {
+        if started_marker.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(started_marker.exists(), "build A never started compiling bar");
+
+    let out_b = std::process::Command::new(&cargo_bin)
+        .arg("build")
+        .current_dir(&b_dir)
+        .env("CARGO_HOME", &home)
+        .env("CARGO_RUST", "1")
+        .env("RUSTC_WRAPPER", &wrapper)
+        .output()
+        .unwrap();
+    let out_a = thread_a.join().unwrap();
+    assert!(
+        out_a.status.success(),
+        "build A failed: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    assert!(
+        out_b.status.success(),
+        "build B failed: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+
+    let compiles = fs::read_to_string(&count_log).unwrap().lines().count();
+    assert_eq!(compiles, 1, "bar should be compiled only once across concurrent builds");
+    let (restored_b, _published_b) = report(&b);
+    assert!(
+        restored_b >= 1,
+        "build B should restore bar after waiting on the unit lock; report={:?}",
+        report(&b)
+    );
+    assert_eq!(run(&a, "debug"), "hello\n");
     assert_eq!(run(&b, "debug"), "hello\n");
 }

@@ -1,0 +1,2 @@
+# cargo-rust keeps its own README when merging Cargo (ci/cargo-rust/sync.sh)
+README.md merge=ours

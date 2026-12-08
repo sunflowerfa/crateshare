@@ -15,6 +15,8 @@
 //! (for example, with and without tests), so we actually build a dependency
 //! graph of [`Unit`]s, which capture these properties.
 
+use std::cell::RefCell;
+
 use crate::util::data_structures::{HashMap, HashSet};
 
 use tracing::trace;
@@ -23,7 +25,9 @@ use crate::CargoResult;
 use crate::compiler::UserIntent;
 use crate::compiler::artifact::match_artifacts_kind_with_targets;
 use crate::compiler::unit_graph::{UnitDep, UnitGraph};
-use crate::compiler::{CompileKind, CompileMode, CrateType, RustcTargetData, Unit, UnitInterner};
+use crate::compiler::{
+    BuildConfig, CompileKind, CompileMode, CrateType, RustcTargetData, Unit, UnitInterner,
+};
 use crate::ops::resolve_all_features;
 use crate::resolver::features::{FeaturesFor, ResolvedFeatures};
 use crate::resolver::{ForceAllTargets, HasDevUnits, Resolve};
@@ -66,6 +70,12 @@ struct State<'a, 'gctx> {
     /// dependency from a to b was added purely because it was a dev-dependency.
     /// This is used during `connect_run_custom_build_deps`.
     dev_dependency_edges: HashSet<(Unit, Unit)>,
+    /// Existing store consulted during `cargo check` / `cargo doc` to upgrade
+    /// external `rlib`-only dependencies to `Build` mode only when a confirmed
+    /// `Build` entry is already present (keeping cold checks in `Check` mode).
+    check_reuse_store: Option<cargo_rust_store::Store>,
+    /// Memoized shareability results for external dependency subgraphs.
+    shareable: RefCell<HashMap<(PackageId, UnitFor, CompileKind), bool>>,
 }
 
 /// A boolean-like to indicate if a `Unit` is an artifact or not.
@@ -94,7 +104,7 @@ pub fn build_unit_dependencies<'a, 'gctx>(
     roots: &[Unit],
     scrape_units: &[Unit],
     std_roots: &HashMap<CompileKind, Vec<Unit>>,
-    intent: UserIntent,
+    build_config: &'a BuildConfig,
     target_data: &'a RustcTargetData<'gctx>,
     profiles: &'a Profiles,
     interner: &'a UnitInterner,
@@ -119,12 +129,14 @@ pub fn build_unit_dependencies<'a, 'gctx>(
         std_resolve,
         std_features,
         is_std: false,
-        intent,
+        intent: build_config.intent,
         target_data,
         profiles,
         interner,
         scrape_units,
         dev_dependency_edges: HashSet::default(),
+        check_reuse_store: super::rust_share::open_check_reuse_store(ws, profiles, build_config),
+        shareable: RefCell::default(),
     };
 
     let std_unit_deps = calc_deps_of_std(&mut state, std_roots)?;
@@ -322,8 +334,15 @@ fn compute_deps(
             continue;
         };
         let dep_pkg = state.get(dep_pkg_id);
-        let mode = check_or_build_mode(unit.mode, dep_lib);
         let dep_unit_for = unit_for.with_dependency(unit, dep_lib, unit_for.root_compile_kind());
+        let mode = check_or_build_mode(
+            state,
+            unit.mode,
+            dep_pkg,
+            dep_lib,
+            dep_unit_for,
+            unit.kind.for_target(dep_lib),
+        );
 
         let manifest_deps = deps.iter().map(|d| (*d).clone()).collect::<Vec<_>>();
 
@@ -671,10 +690,12 @@ fn compute_deps_doc(
             continue;
         };
         let dep_pkg = state.get(id);
-        // Rustdoc only needs rmeta files for regular dependencies.
-        // However, for plugins/proc macros, deps should be built like normal.
-        let mode = check_or_build_mode(unit.mode, dep_lib);
         let dep_unit_for = unit_for.with_dependency(unit, dep_lib, unit_for.root_compile_kind());
+        let dep_kind = unit.kind.for_target(dep_lib);
+        // Rustdoc only needs rmeta files for regular dependencies.
+        // However, for plugins/proc macros (and shareable external deps when
+        // cargo-rust check reuse is enabled), deps should be built like normal.
+        let mode = check_or_build_mode(state, unit.mode, dep_pkg, dep_lib, dep_unit_for, dep_kind);
         let lib_unit_dep = new_unit_dep(
             state,
             unit,
@@ -682,7 +703,7 @@ fn compute_deps_doc(
             dep_lib,
             None, // not checking unused deps
             dep_unit_for,
-            unit.kind.for_target(dep_lib),
+            dep_kind,
             mode,
             IS_NO_ARTIFACT_DEP,
         )?;
@@ -770,8 +791,9 @@ fn maybe_lib(
         .iter()
         .find(|t| t.is_linkable())
         .map(|t| {
-            let mode = check_or_build_mode(unit.mode, t);
             let dep_unit_for = unit_for.with_dependency(unit, t, unit_for.root_compile_kind());
+            let dep_kind = unit.kind.for_target(t);
+            let mode = check_or_build_mode(state, unit.mode, &unit.pkg, t, dep_unit_for, dep_kind);
             new_unit_dep(
                 state,
                 unit,
@@ -779,7 +801,7 @@ fn maybe_lib(
                 t,
                 None,
                 dep_unit_for,
-                unit.kind.for_target(t),
+                dep_kind,
                 mode,
                 IS_NO_ARTIFACT_DEP,
             )
@@ -852,13 +874,40 @@ fn dep_build_script(
     .transpose()
 }
 
+/// The Rust library linked by these dependency declarations. Artifact
+/// dependencies opt in to linking it with `lib = true`.
+fn linked_dependency_lib<'a>(pkg: &'a Package, deps: &[&Dependency]) -> Option<&'a Target> {
+    if deps
+        .iter()
+        .any(|dep| dep.artifact().is_none_or(|artifact| artifact.is_lib()))
+    {
+        pkg.library()
+    } else {
+        None
+    }
+}
+
 /// Choose the correct mode for dependencies.
-fn check_or_build_mode(mode: CompileMode, target: &Target) -> CompileMode {
+fn check_or_build_mode(
+    state: &State<'_, '_>,
+    mode: CompileMode,
+    pkg: &Package,
+    target: &Target,
+    unit_for: UnitFor,
+    kind: CompileKind,
+) -> CompileMode {
     match mode {
         CompileMode::Check { .. } | CompileMode::Doc { .. } | CompileMode::Docscrape => {
-            if target.for_host() {
-                // Plugin and proc macro targets should be compiled like
-                // normal.
+            if target.for_host()
+                || (state.check_reuse_store.is_some()
+                    && !state.is_std
+                    && super::rust_share::is_rlib_only(target)
+                    && state.is_shareable(pkg.package_id(), unit_for, kind))
+            {
+                // Plugin and proc macro targets, as well as external rlib-only
+                // dependencies with confirmed `Build` entries already in the
+                // store, use `Build` mode so `check`/`clippy`/`doc` reuse
+                // `cargo build` artifacts while cold checks stay `Check`.
                 CompileMode::Build
             } else {
                 // Regular dependencies should not be checked with --test.
@@ -1133,8 +1182,27 @@ impl<'a, 'gctx> State<'a, 'gctx> {
 
     /// Returns a filtered set of dependencies for the given unit.
     fn deps(&self, unit: &Unit, unit_for: UnitFor) -> Vec<(PackageId, Vec<&Dependency>)> {
-        let pkg_id = unit.pkg.package_id();
-        let kind = unit.kind;
+        let include_dev =
+            unit.target.is_test() || unit.target.is_example() || unit.mode.is_any_test();
+        self.package_deps(
+            unit.pkg.package_id(),
+            unit.kind,
+            unit.target.is_custom_build(),
+            include_dev,
+            unit_for,
+        )
+    }
+
+    /// Returns a filtered set of dependencies for `pkg_id` under the given
+    /// target kind and build/dev flags.
+    fn package_deps(
+        &self,
+        pkg_id: PackageId,
+        kind: CompileKind,
+        is_custom_build: bool,
+        include_dev: bool,
+        unit_for: UnitFor,
+    ) -> Vec<(PackageId, Vec<&Dependency>)> {
         self.resolve()
             .deps(pkg_id)
             .filter_map(|(id, deps)| {
@@ -1145,17 +1213,13 @@ impl<'a, 'gctx> State<'a, 'gctx> {
                         // If this target is a build command, then we only want build
                         // dependencies, otherwise we want everything *other than* build
                         // dependencies.
-                        if unit.target.is_custom_build() != dep.is_build() {
+                        if is_custom_build != dep.is_build() {
                             return false;
                         }
 
                         // If this dependency is **not** a transitive dependency, then it
                         // only applies to test/example targets.
-                        if !dep.is_transitive()
-                            && !unit.target.is_test()
-                            && !unit.target.is_example()
-                            && !unit.mode.is_any_test()
-                        {
+                        if !dep.is_transitive() && !include_dev {
                             return false;
                         }
 
@@ -1189,5 +1253,73 @@ impl<'a, 'gctx> State<'a, 'gctx> {
                 }
             })
             .collect()
+    }
+
+    /// Whether `pkg_id` (and every non-host Rust library it links) is an
+    /// external, non-path crate that can safely be compiled in `Build` mode
+    /// during `check`/`doc` to share artifacts with `cargo build`.
+    fn is_shareable(&self, pkg_id: PackageId, unit_for: UnitFor, kind: CompileKind) -> bool {
+        let mut visiting = HashSet::default();
+        self.is_shareable_inner(pkg_id, unit_for, kind, &mut visiting)
+    }
+
+    fn is_shareable_inner(
+        &self,
+        pkg_id: PackageId,
+        unit_for: UnitFor,
+        kind: CompileKind,
+        visiting: &mut HashSet<(PackageId, UnitFor, CompileKind)>,
+    ) -> bool {
+        let Some(store) = self.check_reuse_store.as_ref() else {
+            return false;
+        };
+        if pkg_id.source_id().is_path() {
+            return false;
+        }
+        let pkg = self.get(pkg_id);
+        let Some(lib) = pkg.library() else {
+            return false;
+        };
+        if !lib.for_host() && !super::rust_share::is_rlib_only(lib) {
+            return false;
+        }
+        let key = (pkg_id, unit_for, kind);
+        if let Some(&shareable) = self.shareable.borrow().get(&key) {
+            return shareable;
+        }
+        if !visiting.insert(key) {
+            return false;
+        }
+        // 只有共享库中已存在该外部库的确认 Build 条目时才升为 Build；冷缺失（含
+        // `#[link(kind = "static")]` 缺少本地 .a 或未编过的跨平台依赖）一律保留原版 Check
+        let profile = self
+            .profiles
+            .get_profile(pkg_id, self.ws.is_member(pkg), false, unit_for, kind);
+        let features_for = unit_for.map_to_features_for(IS_NO_ARTIFACT_DEP);
+        let features = self.activated_features(pkg_id, features_for);
+        let rustflags = &self.target_data.info(kind).rustflags;
+        let sig = super::rust_share::external_build_sig(
+            pkg_id,
+            lib,
+            &profile,
+            kind,
+            &features,
+            rustflags,
+            &self.target_data.rustc.verbose_version,
+        );
+        let shareable = store.has_built_dep(&sig)
+            && self
+                .package_deps(pkg_id, kind, false, false, unit_for)
+                .into_iter()
+                .all(|(dep_id, deps)| {
+                    linked_dependency_lib(self.get(dep_id), &deps).is_none_or(|dep_lib| {
+                        dep_lib.for_host()
+                            || (super::rust_share::is_rlib_only(dep_lib)
+                                && self.is_shareable_inner(dep_id, unit_for, kind, visiting))
+                    })
+                });
+        visiting.remove(&key);
+        self.shareable.borrow_mut().insert(key, shareable);
+        shareable
     }
 }

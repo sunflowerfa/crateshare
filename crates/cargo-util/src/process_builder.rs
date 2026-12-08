@@ -45,6 +45,11 @@ pub struct ProcessBuilder {
     stdin: Option<Vec<u8>>,
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
+    /// File descriptors kept `CLOEXEC` in the parent and cleared of `CLOEXEC`
+    /// inside `pre_exec` of the spawned child so the child inherits OS file
+    /// locks without leaking them to unrelated threads' forks.
+    #[cfg(unix)]
+    inherited_fds: Vec<std::sync::Arc<std::os::fd::OwnedFd>>,
 }
 
 impl fmt::Display for ProcessBuilder {
@@ -90,6 +95,8 @@ impl ProcessBuilder {
             stdin: None,
             stdout: None,
             stderr: None,
+            #[cfg(unix)]
+            inherited_fds: Vec::new(),
         }
     }
 
@@ -550,7 +557,35 @@ impl ProcessBuilder {
         if let Some(ref c) = self.jobserver {
             c.configure(&mut command);
         }
+        #[cfg(unix)]
+        if !self.inherited_fds.is_empty() {
+            use std::os::fd::AsRawFd as _;
+            use std::os::unix::process::CommandExt as _;
+            // 由 Command 的 pre_exec 闭包直接持有 Arc<OwnedFd>，避免调用方提前 drop
+            // ProcessBuilder 后描述符失效或被复用
+            let fds = self.inherited_fds.clone();
+            // SAFETY: async-signal-safe `fcntl(F_SETFD, 0)` only, keeping parent fds CLOEXEC
+            // while ensuring the spawned child inherits the lock descriptors.
+            unsafe {
+                command.pre_exec(move || {
+                    for fd in &fds {
+                        if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
         command
+    }
+
+    /// Marks OS file descriptors to be inherited by the spawned child process
+    /// on Unix via `pre_exec` (clearing `FD_CLOEXEC` only in the child).
+    #[cfg(unix)]
+    pub fn inherit_fds(&mut self, fds: Vec<std::sync::Arc<std::os::fd::OwnedFd>>) -> &mut Self {
+        self.inherited_fds.extend(fds);
+        self
     }
 
     /// Converts `ProcessBuilder` into a `std::process::Command`, and handles

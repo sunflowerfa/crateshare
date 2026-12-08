@@ -66,6 +66,9 @@ pub struct Profiles {
     requested_profile: InternedString,
     /// The host target for rustc being used by this `Profiles`.
     rustc_host: InternedString,
+    /// Optional default dev codegen backend (Cranelift) when enabled via
+    /// `[cargo-rust]`.
+    default_dev_codegen_backend: Option<InternedString>,
 }
 
 impl Profiles {
@@ -79,7 +82,9 @@ impl Profiles {
                 .or_else(|| is_ci().then_some(false)),
         };
         let mut profiles = merge_config_profiles(ws, requested_profile)?;
-        let rustc_host = ws.gctx().load_global_rustc(Some(ws))?.host;
+        let rustc = ws.gctx().load_global_rustc(Some(ws))?;
+        let rustc_host = rustc.host;
+        let opts = crate::compiler::rust_share::profile_opts(gctx, &rustc);
 
         let mut profile_makers = Profiles {
             incremental,
@@ -88,9 +93,10 @@ impl Profiles {
             original_profiles: profiles.clone(),
             requested_profile,
             rustc_host,
+            default_dev_codegen_backend: opts.cranelift.then(|| "cranelift".into()),
         };
 
-        Self::add_root_profiles(&mut profile_makers, &profiles);
+        Self::add_root_profiles(&mut profile_makers, &profiles, opts.lean_dev);
 
         // Merge with predefined profiles.
         use std::collections::btree_map::Entry;
@@ -115,6 +121,15 @@ impl Profiles {
         // This simplifies the API (no need for CargoResult), and enforces
         // assumptions about how config profiles are loaded.
         profile_makers.get_profile_maker(&requested_profile)?;
+        // 若根 profile 开启了 LTO 或不兼容 Cranelift 的 profile rustflags，整轮关闭自动 Cranelift
+        if profile_makers.default_dev_codegen_backend.is_some() {
+            let base = profile_makers.base_profile();
+            if !matches!(base.lto, Lto::Off | Lto::Bool(false))
+                || crate::compiler::rust_share::flags_incompatible_with_cranelift(&base.rustflags)
+            {
+                profile_makers.default_dev_codegen_backend = None;
+            }
+        }
         Ok(profile_makers)
     }
 
@@ -132,15 +147,24 @@ impl Profiles {
     fn add_root_profiles(
         profile_makers: &mut Profiles,
         profiles: &BTreeMap<InternedString, TomlProfile>,
+        lean_dev: bool,
     ) {
         profile_makers.by_name.insert(
             "dev".into(),
-            ProfileMaker::new(Profile::default_dev(), profiles.get("dev").cloned()),
+            ProfileMaker::new(
+                Profile::default_dev(),
+                profiles.get("dev").cloned(),
+                lean_dev,
+            ),
         );
 
         profile_makers.by_name.insert(
             "release".into(),
-            ProfileMaker::new(Profile::default_release(), profiles.get("release").cloned()),
+            ProfileMaker::new(
+                Profile::default_release(),
+                profiles.get("release").cloned(),
+                false,
+            ),
         );
     }
 
@@ -319,6 +343,24 @@ impl Profiles {
         if !is_local {
             profile.incremental = false;
         }
+        if let Some(backend) = self.default_dev_codegen_backend {
+            let is_host_target = match &kind {
+                CompileKind::Host => true,
+                CompileKind::Target(target) => target.short_name() == self.rustc_host.as_str(),
+            };
+            // 仅对工作区成员生效（不越界覆盖外部路径依赖），且服从显式 LTO、codegen_backend 与 profile rustflags
+            if is_member
+                && is_host_target
+                && profile.root == ProfileRoot::Debug
+                && profile.codegen_backend.is_none()
+                && matches!(profile.lto, Lto::Off | Lto::Bool(false))
+                && !crate::compiler::rust_share::flags_incompatible_with_cranelift(
+                    &profile.rustflags,
+                )
+            {
+                profile.codegen_backend = Some(backend);
+            }
+        }
         profile.name = self.requested_profile;
         profile
     }
@@ -354,6 +396,18 @@ impl Profiles {
             .dir_names
             .get(&self.requested_profile)
             .unwrap_or(&self.requested_profile)
+    }
+
+    /// Returns the requested profile name (e.g. `dev`, `test`, `release`, `dist`).
+    pub fn requested_profile(&self) -> InternedString {
+        self.requested_profile
+    }
+
+    /// Disables cargo-rust's automatic Cranelift backend for this build (e.g.
+    /// when resolved target rustflags or `cargo rustc` extra args request
+    /// coverage or LTO incompatible with Cranelift).
+    pub fn disable_default_dev_codegen_backend(&mut self) {
+        self.default_dev_codegen_backend = None;
     }
 
     /// Used to check for overrides for non-existing packages.
@@ -424,14 +478,21 @@ struct ProfileMaker {
     /// `default` is used. Note that the built-in defaults for test/bench/doc
     /// always set this since they need to declare the `inherits` value.
     toml: Option<TomlProfile>,
+    /// Reduced default debuginfo (`line-tables-only` for members, none for
+    /// dependencies) when `[cargo-rust] lean-dev` / `fast-dev` is enabled.
+    lean_dev: bool,
 }
 
 impl ProfileMaker {
     /// Creates a new `ProfileMaker`.
     ///
     /// Note that this does not process `inherits`, the caller is responsible for that.
-    fn new(default: Profile, toml: Option<TomlProfile>) -> ProfileMaker {
-        ProfileMaker { default, toml }
+    fn new(default: Profile, toml: Option<TomlProfile>, lean_dev: bool) -> ProfileMaker {
+        ProfileMaker {
+            default,
+            toml,
+            lean_dev,
+        }
     }
 
     /// Generates a new `Profile`.
@@ -442,6 +503,14 @@ impl ProfileMaker {
         is_for_host: bool,
     ) -> Profile {
         let mut profile = self.default.clone();
+
+        if self.lean_dev && profile.root == ProfileRoot::Debug {
+            profile.debuginfo = DebugInfo::Resolved(if is_member || pkg_id.is_none() {
+                TomlDebugInfo::LineTablesOnly
+            } else {
+                TomlDebugInfo::None
+            });
+        }
 
         // First apply profile-specific settings, things like
         // `[profile.release]`

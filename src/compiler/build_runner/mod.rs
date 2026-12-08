@@ -94,6 +94,10 @@ pub struct BuildRunner<'a, 'gctx> {
 
     /// Manages locks for build units when fine grain locking is enabled.
     pub lock_manager: Arc<LockManager>,
+
+    /// cargo-rust: per-build sharing session slot so concurrent `BuildRunner`s
+    /// in the same process never share or steal each other's session.
+    pub(crate) rust_share_session: super::rust_share::SessionSlot,
 }
 
 impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
@@ -135,6 +139,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             failed_scrape_units: Arc::new(Mutex::new(HashSet::default())),
             unused_dep_state: UnusedDepState::new(bcx),
             lock_manager: Arc::new(LockManager::new()),
+            rust_share_session: super::rust_share::SessionSlot::new(),
         })
     }
 
@@ -174,12 +179,15 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             .bcx
             .gctx
             .acquire_package_cache_lock(CacheLockMode::Shared)?;
+        // cargo-rust: 等待本轮构建的后台入库全部完成并收尾 Session，空构建零开销
+        let _share_guard = super::rust_share::BuildGuard::new(&self);
         let mut queue = JobQueue::new(self.bcx);
         self.lto = super::lto::generate(self.bcx)?;
         self.prepare_units()?;
         self.prepare()?;
-        // cargo-rust: puts back what a killed `cargo rust warm` left, see `rust_share`.
-        super::rust_share::recover_warm(&self)?;
+        // cargo-rust: stops when what a killed `cargo rust warm` left cannot be
+        // put back, see `rust_share`.
+        super::rust_share::check_warm(&self)?;
         custom_build::build_map(&mut self)?;
         self.check_collisions()?;
         self.compute_metadata_for_doc_units();
@@ -765,10 +773,13 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     /// Returns whether when `parent` depends on `dep` if it only requires the
     /// metadata file from `dep`.
     pub fn only_requires_rmeta(&self, parent: &Unit, dep: &Unit) -> bool {
-        // We're only a candidate for requiring an `rmeta` file if we
-        // ourselves are building an rlib,
-        !parent.requires_upstream_objects()
-            && parent.mode == CompileMode::Build
+        // Check/Doc/Docscrape 消费者永远只读依赖的 `.rmeta`，不链接 `.rlib`；
+        // 构建 rlib 时同样只需上游 `.rmeta`（流水线编译）。
+        let parent_only_needs_rmeta = parent.mode.is_check()
+            || parent.mode.is_doc()
+            || parent.mode.is_doc_scrape()
+            || (!parent.requires_upstream_objects() && parent.mode == CompileMode::Build);
+        parent_only_needs_rmeta
             // Our dependency must also be built as an rlib, otherwise the
             // object code must be useful in some fashion
             && !dep.requires_upstream_objects()
@@ -798,6 +809,23 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                 continue;
             }
 
+            // 优先沿实际依赖边寻找为该库产出 .rmeta 的单元（原版为 Check，开启
+            // check-reuse-build 后外部依赖为 Build），保证 rustdoc 与消费者使用同一
+            // `-C metadata` / `StableCrateId`
+            let dep_rmeta_unit = self
+                .bcx
+                .unit_graph
+                .iter()
+                .filter(|(parent, _)| parent.mode.is_doc() || parent.mode.is_doc_scrape())
+                .flat_map(|(_, deps)| deps.iter())
+                .map(|dep| &dep.unit)
+                .find(|other| {
+                    unit.pkg == other.pkg
+                        && unit.target == other.target
+                        && unit.kind == other.kind
+                        && (other.mode.is_check() || matches!(other.mode, CompileMode::Build))
+                });
+
             let matching_units = self
                 .bcx
                 .unit_graph
@@ -808,11 +836,34 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                         && !other.mode.is_doc_scrape()
                 })
                 .collect::<Vec<_>>();
-            let metadata_unit = matching_units
-                .iter()
-                .find(|other| other.mode.is_check())
-                .or_else(|| matching_units.iter().find(|other| other.mode.is_doc()))
-                .unwrap_or(&unit);
+            let metadata_unit = dep_rmeta_unit
+                .or_else(|| {
+                    matching_units
+                        .iter()
+                        .copied()
+                        .find(|other| other.mode.is_check() && other.kind == unit.kind)
+                })
+                .or_else(|| {
+                    matching_units
+                        .iter()
+                        .copied()
+                        .find(|other| other.mode.is_check())
+                })
+                .or_else(|| {
+                    matching_units
+                        .iter()
+                        .copied()
+                        .find(|other| {
+                            matches!(other.mode, CompileMode::Build) && other.kind == unit.kind
+                        })
+                })
+                .or_else(|| {
+                    matching_units
+                        .iter()
+                        .copied()
+                        .find(|other| other.mode.is_doc())
+                })
+                .unwrap_or(unit);
             self.metadata_for_doc_units
                 .insert(unit.clone(), self.files().metadata(metadata_unit));
         }

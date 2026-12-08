@@ -1,8 +1,12 @@
-//! Sharing the runs of build scripts between checkouts, for the packages
-//! named in `cargo-rust.build-scripts`.
+//! Sharing the runs of build scripts between checkouts: of registry and git
+//! packages, unless named in `cargo-rust.unshared-build-scripts`, and of the
+//! path packages named in `cargo-rust.build-scripts`.
 //!
-//! A build script may read anything, so its runs are only shared for
-//! packages whose scripts were reviewed, named alone or with the version
+//! A build script may read anything. A registry or git package never
+//! changes, and Cargo itself does not run its script again in a build
+//! directory unless what it declared changed; a run restored from the store
+//! is checked the same way, with more in its key. A path package's runs are
+//! only shared once its script was reviewed, named alone or with the version
 //! reviewed (`name@1.2.3`). A run is keyed by the script's content, the
 //! package, the environment Cargo gives the script, the inherited variables
 //! its C toolchain is found and configured by, and what the C compilers say
@@ -15,7 +19,8 @@
 //! `OUT_DIR` holds links, empty directories or executables, or whose output
 //! names this checkout or a path outside `OUT_DIR`, are not stored.
 
-use std::ffi::OsStr;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,13 +29,13 @@ use std::sync::{Arc, Mutex};
 
 use cargo_rust_store::{
     Entry, Input, Key, KeyHasher, Manifest, Origin, Provenance, Snapshot, Stat, UnitLock,
-    UnitRecord, hash_bytes, read_file,
+    UnitRecord, hash_bytes,
 };
 use cargo_util::ProcessBuilder;
 use filetime::FileTime;
 use tracing::debug;
 
-use super::{Session, VOLATILE_ENV, walk_files};
+use super::{Session, VOLATILE_ENV, restored_key, walk_files};
 use crate::compiler::BuildOutput;
 use crate::compiler::{BuildRunner, Unit};
 use crate::util::CargoResult;
@@ -97,34 +102,9 @@ pub(super) fn tool_env<'a>(env: impl Iterator<Item = (&'a str, &'a str)>) -> Vec
 fn toolchain(session: &Session, cmd: &ProcessBuilder) -> Option<String> {
     let get = |name: &str| cmd.get_env(name).and_then(|v| v.into_string().ok());
     let target = get("TARGET").unwrap_or_default();
-    let host = get("HOST").unwrap_or_default();
     let path = get("PATH").unwrap_or_default();
     let cwd = cmd.get_cwd().map(Path::to_path_buf);
-    let under = target.replace('-', "_");
-    let kind = if target == host { "HOST" } else { "TARGET" };
-    let mut programs = Vec::new();
-    for (var, default, gnu) in [("CC", "cc", "gcc"), ("CXX", "c++", "g++")] {
-        let set = [
-            format!("{var}_{target}"),
-            format!("{var}_{under}"),
-            format!("{kind}_{var}"),
-            var.to_owned(),
-        ]
-        .iter()
-        .find_map(|n| get(n));
-        // 交叉编译时 cc 还会按 CROSS_COMPILE、RUSTC_LINKER 推前缀：认不准就不共享
-        let prefixed = get("CROSS_COMPILE").is_some() || get("RUSTC_LINKER").is_some();
-        let program = match set {
-            Some(v) => v,
-            None if target == host && !target.contains("-msvc") => default.to_owned(),
-            None if target.ends_with("-windows-gnu") && !prefixed => {
-                let arch = target.split('-').next().unwrap_or_default();
-                format!("{arch}-w64-mingw32-{gnu}")
-            }
-            None => return None,
-        };
-        programs.push((var, program));
-    }
+    let programs = compilers(cmd)?;
     let sdk = get("SDKROOT").unwrap_or_else(|| "macosx".to_owned());
     let developer = get("DEVELOPER_DIR").unwrap_or_default();
     // 相对路径的编译器要按脚本的工作目录找，工作目录也算进缓存键
@@ -165,13 +145,7 @@ fn toolchain(session: &Session, cmd: &ProcessBuilder) -> Option<String> {
     let found = (|| {
         let mut out = String::new();
         for (var, program) in &programs {
-            // 和 cc 一样：整个值是一个存在的文件时当作程序路径（路径里可以有空格），否则按空白拆
-            let (exe, mut args): (&str, Vec<&str>) = if Path::new(program).is_file() {
-                (program.as_str(), Vec::new())
-            } else {
-                let mut words = program.split_whitespace();
-                (words.next()?, words.collect())
-            };
+            let (exe, mut args) = words_of(program)?;
             args.push("--version");
             out.push_str(&format!("{var}: {program}\n{}", probe(exe, &args)?));
         }
@@ -188,6 +162,180 @@ fn toolchain(session: &Session, cmd: &ProcessBuilder) -> Option<String> {
         .unwrap()
         .insert(cache_key, found.clone());
     found
+}
+
+/// Runs a build script as Cargo does, streaming its output. When it fails
+/// with the flags [`ScriptShare::start`] added for C compilers, runs it
+/// again without them.
+pub fn exec_script(
+    shared: &mut Option<ScriptStarted>,
+    cmd: &mut ProcessBuilder,
+    on_stdout_line: &mut dyn FnMut(&str) -> CargoResult<()>,
+    on_stderr_line: &mut dyn FnMut(&str) -> CargoResult<()>,
+) -> CargoResult<Output> {
+    let Some(started) = shared.as_mut().filter(|s| !s.added.is_empty()) else {
+        return cmd.exec_with_streaming(on_stdout_line, on_stderr_line, true);
+    };
+    // 带着映射的这次先把输出攒着：失败了就当没跑过，它打印的错误不交给 Cargo
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let first = cmd.exec_with_streaming(
+        &mut |line| {
+            out.push(line.to_owned());
+            Ok(())
+        },
+        &mut |line| {
+            err.push(line.to_owned());
+            Ok(())
+        },
+        true,
+    );
+    let failure = match first {
+        Ok(output) => {
+            replay(&out, &err, on_stdout_line, on_stderr_line)?;
+            return Ok(output);
+        }
+        Err(e) => e,
+    };
+    started.without_prefix_map(cmd);
+    // 第一次写了一半的东西不留给第二次；清不干净就不重跑，照第一次的失败报告
+    let cleared = cmd.get_env("OUT_DIR").map_or(Ok(()), |out_dir| {
+        let out_dir = PathBuf::from(out_dir);
+        fs::remove_dir_all(&out_dir).and_then(|()| fs::create_dir_all(&out_dir))
+    });
+    if let Err(e) = cleared {
+        debug!("cargo-rust: cannot empty OUT_DIR to run the build script again: {e}");
+        replay(&out, &err, on_stdout_line, on_stderr_line)?;
+        return Err(failure);
+    }
+    cmd.exec_with_streaming(on_stdout_line, on_stderr_line, true)
+}
+
+/// Gives the lines a run printed to the callbacks they were kept from.
+fn replay(
+    out: &[String],
+    err: &[String],
+    on_stdout_line: &mut dyn FnMut(&str) -> CargoResult<()>,
+    on_stderr_line: &mut dyn FnMut(&str) -> CargoResult<()>,
+) -> CargoResult<()> {
+    for line in out {
+        on_stdout_line(line)?;
+    }
+    for line in err {
+        on_stderr_line(line)?;
+    }
+    Ok(())
+}
+
+/// The path an instruction a build script printed names, if it names one:
+/// the directory of `rustc-link-search`, or the value of other instructions
+/// and metadata (`cargo:include=...`), which other build scripts may read.
+fn printed_path(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix("cargo::")
+        .or_else(|| line.strip_prefix("cargo:"))?;
+    let (key, value) = rest.split_once('=')?;
+    let value = match key {
+        "rustc-link-search" => value.split_once('=').map_or(value, |(_, dir)| dir),
+        "rustc-link-arg"
+        | "rustc-link-arg-bins"
+        | "rustc-link-arg-tests"
+        | "rustc-link-lib"
+        | "rustc-cfg"
+        | "rustc-check-cfg"
+        | "rustc-env"
+        | "rustc-flags"
+        | "warning"
+        | "error"
+        | "rerun-if-changed"
+        | "rerun-if-env-changed" => return None,
+        "metadata" => value.split_once('=')?.1,
+        _ => value,
+    };
+    // 只看整个值是一个绝对路径的：Unix 路径、盘符路径（两种分隔符）、UNC 路径
+    let drive = value.as_bytes().get(1) == Some(&b':')
+        && matches!(value.as_bytes().get(2), Some(b'\\' | b'/'));
+    (value.starts_with('/') || value.starts_with("\\\\") || drive).then_some(value)
+}
+
+/// The C and C++ compilers (`CC`, `CXX`) the `cc` crate picks for the
+/// target of `cmd`; `None` when that cannot be told.
+fn compilers(cmd: &ProcessBuilder) -> Option<Vec<(&'static str, String)>> {
+    let get = |name: &str| cmd.get_env(name).and_then(|v| v.into_string().ok());
+    let target = get("TARGET").unwrap_or_default();
+    let host = get("HOST").unwrap_or_default();
+    let under = target.replace('-', "_");
+    let kind = if target == host { "HOST" } else { "TARGET" };
+    let mut programs = Vec::new();
+    for (var, default, gnu) in [("CC", "cc", "gcc"), ("CXX", "c++", "g++")] {
+        let set = [
+            format!("{var}_{target}"),
+            format!("{var}_{under}"),
+            format!("{kind}_{var}"),
+            var.to_owned(),
+        ]
+        .iter()
+        .find_map(|n| get(n));
+        // 交叉编译时 cc 还会按 CROSS_COMPILE、RUSTC_LINKER 推前缀：认不准就不共享
+        let prefixed = get("CROSS_COMPILE").is_some() || get("RUSTC_LINKER").is_some();
+        let program = match set {
+            Some(v) => v,
+            None if target == host && !target.contains("-msvc") => default.to_owned(),
+            None if target.ends_with("-windows-gnu") && !prefixed => {
+                let arch = target.split('-').next().unwrap_or_default();
+                format!("{arch}-w64-mingw32-{gnu}")
+            }
+            None => return None,
+        };
+        programs.push((var, program));
+    }
+    Some(programs)
+}
+
+/// A compiler setting split as `cc` does: the whole value when it is an
+/// existing file (its path may hold spaces), else its words.
+fn words_of(program: &str) -> Option<(&str, Vec<&str>)> {
+    if Path::new(program).is_file() {
+        return Some((program, Vec::new()));
+    }
+    let mut words = program.split_whitespace();
+    Some((words.next()?, words.collect()))
+}
+
+/// Whether the compiler `program` takes `-ffile-prefix-map`, found by
+/// compiling an empty file with it, as `cmd` would run it.
+fn takes_prefix_map(session: &Session, cmd: &ProcessBuilder, program: &str, cxx: bool) -> bool {
+    let path = cmd.get_env("PATH").unwrap_or_default();
+    let cache_key = format!("prefix-map\0{program}\0{cxx}\0{}", path.to_string_lossy());
+    // 探测时一直拿着锁：同一个编译器只探一次，几个构建脚本也不会同时写探测文件
+    let mut known = session.toolchains.lock().unwrap();
+    if let Some(found) = known.get(&cache_key) {
+        return found.is_some();
+    }
+    let ok = (|| {
+        let (exe, args) = words_of(program)?;
+        let dir = session.report_path.parent()?.join("probe");
+        fs::create_dir_all(&dir).ok()?;
+        let src = dir.join(if cxx { "probe.cpp" } else { "probe.c" });
+        fs::write(&src, "int cargo_rust_probe;\n").ok()?;
+        let mut c = std::process::Command::new(exe);
+        c.args(args)
+            .arg("-ffile-prefix-map=/cargo-rust-probe=.")
+            .arg("-c")
+            .arg(&src)
+            .arg("-o")
+            .arg(dir.join("probe.o"));
+        for (name, value) in cmd.get_envs() {
+            match value {
+                Some(v) => c.env(name, v),
+                None => c.env_remove(name),
+            };
+        }
+        let out = c.output().ok()?;
+        out.status.success().then_some(())
+    })()
+    .is_some();
+    known.insert(cache_key, ok.then(String::new));
+    ok
 }
 
 /// The state of an input that is a directory: the names and contents of
@@ -210,6 +358,9 @@ pub struct ScriptShare {
     /// The files of a path package; `None` for a package from a registry
     /// or git, which never changes.
     package_files: Option<Vec<PathBuf>>,
+    /// Whether the package is from a registry or git, and unpacked where
+    /// nothing changes it.
+    immutable: bool,
     /// The run, as `cargo rust why` names it.
     label: String,
 }
@@ -244,6 +395,11 @@ pub struct ScriptStarted {
     restored: Option<Output>,
     _lock: Option<UnitLock>,
     snapshot: Snapshot,
+    /// The variables [`ScriptShare::start`] set for C compilers, and what
+    /// they were before.
+    added: Vec<(String, Option<OsString>)>,
+    /// Whether the script failed with them and ran again without.
+    retried: bool,
 }
 
 impl ScriptShare {
@@ -259,17 +415,35 @@ impl ScriptShare {
         let Some(session) = Session::get(build_runner)? else {
             return Ok(None);
         };
+        if session
+            .private_profiles
+            .iter()
+            .any(|p| p.as_str() == unit.profile.name.as_str())
+        {
+            return Ok(None);
+        }
         let name = unit.pkg.name();
         let versioned = format!("{name}@{}", unit.pkg.version());
-        if !session
-            .build_scripts
-            .iter()
-            .any(|n| *n == name.as_str() || *n == versioned)
-            || session
-                .private_profiles
-                .iter()
-                .any(|p| p.as_str() == unit.profile.name.as_str())
-        {
+        let named = |list: &[String], all: bool| {
+            list.iter()
+                .any(|n| *n == name.as_str() || *n == versioned || (all && n == "*"))
+        };
+        let label = format!(
+            "{} {} (build script run)",
+            unit.pkg.name(),
+            unit.pkg.version()
+        );
+        let source = unit.pkg.package_id().source_id();
+        let immutable =
+            (source.is_registry() || source.is_git()) && session.is_immutable(unit.pkg.root());
+        if named(&session.unshared_build_scripts, true) {
+            let why = "its package is in `cargo-rust.unshared-build-scripts`";
+            session.compiled(&label, why.to_owned());
+            return Ok(None);
+        }
+        if !immutable && !named(&session.build_scripts, false) {
+            let why = "its package is not in `cargo-rust.build-scripts`";
+            session.compiled(&label, why.to_owned());
             return Ok(None);
         }
         let Some(unit_dir) = out_dir.parent() else {
@@ -297,11 +471,8 @@ impl ScriptShare {
             script: script.to_path_buf(),
             pkg_root: unit.pkg.root().to_path_buf(),
             package_files,
-            label: format!(
-                "{} {} (build script run)",
-                unit.pkg.name(),
-                unit.pkg.version()
-            ),
+            immutable,
+            label,
         }))
     }
 
@@ -309,7 +480,10 @@ impl ScriptShare {
     /// store if it holds one from the same inputs. Otherwise, holds the
     /// run's lock and records its known inputs for
     /// [`ScriptStarted::finish`]. `None` if the run cannot be keyed.
-    pub fn start(self, cmd: &ProcessBuilder) -> Option<ScriptStarted> {
+    ///
+    /// Also has C compilers write this checkout's paths as rustc does, see
+    /// [`ScriptShare::add_prefix_map`]; the key is made before.
+    pub fn start(self, cmd: &mut ProcessBuilder) -> Option<ScriptStarted> {
         let Some(pre_key) = self.pre_key(cmd) else {
             self.session
                 .count(|r| *r.not_published.entry("not keyable").or_default() += 1);
@@ -317,13 +491,17 @@ impl ScriptShare {
                 .compiled(&self.label, "its inputs cannot be keyed".to_owned());
             return None;
         };
+        // 恢复前就加上：脚本声明过的这些变量，复核时要和入库时一样带着它们
+        let added = self.add_prefix_map(cmd);
         let mut why = match self.restore(&pre_key, cmd) {
-            Restore::Done(output) => return Some(self.started(pre_key, Some(output), None)),
+            Restore::Done(output) => {
+                return Some(self.started(pre_key, Some(output), None, added));
+            }
             // 旧 OUT_DIR 留在备份里没挪回去：不再恢复，免得下一次替换清掉备份
             Restore::Stop => {
                 let why = "the previous OUT_DIR could not be put back".to_owned();
                 self.session.compiled(&self.label, why);
-                return Some(self.started(pre_key, None, None));
+                return Some(self.started(pre_key, None, None, added));
             }
             Restore::Missed(why) => why,
         };
@@ -331,13 +509,86 @@ impl ScriptShare {
         if lock.as_ref().is_some_and(|l| l.waited) {
             // 另一个构建刚跑完同一个构建脚本：多半已经入库
             match self.restore(&pre_key, cmd) {
-                Restore::Done(output) => return Some(self.started(pre_key, Some(output), None)),
+                Restore::Done(output) => {
+                    return Some(self.started(pre_key, Some(output), None, added));
+                }
                 Restore::Missed(again) => why = again,
                 Restore::Stop => {}
             }
         }
         self.session.compiled(&self.label, why);
-        Some(self.started(pre_key, None, lock))
+        Some(self.started(pre_key, None, lock, added))
+    }
+
+    /// Adds `-ffile-prefix-map` for this checkout's paths, mapped as for
+    /// rustc's `--remap-path-prefix`, to the flags the `cc` crate gives the C
+    /// and C++ compilers that take it: to each of `CFLAGS_<target>`,
+    /// `CFLAGS_<target with _>`, `HOST_`/`TARGET_CFLAGS` and `CFLAGS` already
+    /// set, else to `CFLAGS_<target with _>` alone, which only `cc` reads
+    /// (`configure` scripts given `CFLAGS` would drop their defaults), and
+    /// the same for `CXXFLAGS`. Objects compiled from `OUT_DIR` then do not
+    /// name this checkout, and the run can be stored. Only debug info and
+    /// `__FILE__` change. Not added when a path holds spaces, which `cc`
+    /// would split. Returns the variables set and their values before.
+    fn add_prefix_map(&self, cmd: &mut ProcessBuilder) -> Vec<(String, Option<OsString>)> {
+        let session = &self.session;
+        let roots = &session.roots;
+        let mut maps = Vec::new();
+        for (from, to) in &session.remap {
+            // 构建目录在副本里面时，映射副本根就够了
+            if from != roots.checkout() && from.starts_with(roots.checkout()) {
+                continue;
+            }
+            let Some(from) = from.to_str() else {
+                return Vec::new();
+            };
+            if from.contains(char::is_whitespace) || to.contains(char::is_whitespace) {
+                return Vec::new();
+            }
+            maps.push(format!("-ffile-prefix-map={from}={to}"));
+        }
+        let Some(compilers) = compilers(cmd).filter(|_| !maps.is_empty()) else {
+            return Vec::new();
+        };
+        let flags = maps.join(" ");
+        let get = |name: &str| cmd.get_env(name).and_then(|v| v.into_string().ok());
+        let target = get("TARGET").unwrap_or_default();
+        let host = get("HOST").unwrap_or_default();
+        let under = target.replace('-', "_");
+        let kind = if target == host { "HOST" } else { "TARGET" };
+        let mut added = Vec::new();
+        for (var, program) in compilers {
+            let (flags_var, cxx) = if var == "CC" {
+                ("CFLAGS", false)
+            } else {
+                ("CXXFLAGS", true)
+            };
+            if !takes_prefix_map(session, cmd, &program, cxx) {
+                continue;
+            }
+            let names = [
+                format!("{flags_var}_{target}"),
+                format!("{flags_var}_{under}"),
+                format!("{kind}_{flags_var}"),
+                flags_var.to_owned(),
+            ];
+            let set: Vec<(String, OsString)> = names
+                .iter()
+                .filter_map(|n| Some((n.clone(), cmd.get_env(n)?)))
+                .collect();
+            if set.is_empty() {
+                cmd.env(&names[1], &flags);
+                added.push((names[1].clone(), None));
+            }
+            for (name, before) in set {
+                let mut value = before.clone();
+                value.push(" ");
+                value.push(&flags);
+                cmd.env(&name, value);
+                added.push((name, Some(before)));
+            }
+        }
+        added
     }
 
     fn started(
@@ -345,6 +596,7 @@ impl ScriptShare {
         pre_key: Key,
         restored: Option<Output>,
         lock: Option<UnitLock>,
+        added: Vec<(String, Option<OsString>)>,
     ) -> ScriptStarted {
         let mut snapshot = Snapshot::new();
         if restored.is_none() {
@@ -377,6 +629,8 @@ impl ScriptShare {
             restored,
             _lock: lock,
             snapshot,
+            added,
+            retried: false,
         }
     }
 
@@ -470,10 +724,25 @@ impl ScriptShare {
         if m.bound.is_some() {
             return Err("the stored run names another checkout's path".to_owned());
         }
+        // 脚本探到的系统路径（库目录、头文件）后来没了，比如系统库升级了：重跑再探一次
+        for line in &m.stdout {
+            if let Some(path) = printed_path(line) {
+                let path = session.roots.denormalize_path(path);
+                let ours = path.starts_with(session.roots.checkout())
+                    || path.starts_with(session.roots.build());
+                if path.is_absolute() && !ours && !path.exists() {
+                    return Err(format!(
+                        "`{}`, which its run printed, is gone",
+                        path.display()
+                    ));
+                }
+            }
+        }
         for input in &m.inputs {
             let path = session.roots.denormalize_path(&input.path);
             let same = match &input.hash {
-                None => path.exists(),
+                // 只核存在的输入必须还在不可变目录里：旧规则下记的可能不是
+                None => path.exists() && session.is_immutable(&path),
                 Some(state) if state.starts_with(PACKAGE_PREFIX) => {
                     self.package_state().as_ref() == Some(state)
                 }
@@ -576,16 +845,20 @@ impl ScriptShare {
         let filled = (|| {
             fs::create_dir_all(&staged)?;
             let mut keys = Vec::new();
+            let mut checked = BTreeMap::new();
             for (name, hex) in &m.files {
                 let dst = staged.join(name);
+                let before = Stat::of(&entry.file(name))?;
                 entry.restore_file(name, &dst)?;
                 filetime::set_file_mtime(&dst, FileTime::now())?;
-                let (key, hashed_at) = read_file(&dst, &Stat::of(&dst)?)?;
-                if key.to_hex() != *hex {
-                    return Err(io::Error::other(format!("`{name}` differs from its hash")));
+                let (key, hashed_at) = restored_key(entry, name, hex, &dst)?;
+                if Stat::of(&entry.file(name))? == before {
+                    checked.insert(name.clone(), before);
                 }
                 keys.push((name, key, hashed_at));
             }
+            // 旧条目没有 stat：这次核对过的记下来，下次不用重读
+            let _ = entry.save_stats(checked);
             Ok(keys)
         })();
         let keys = match filled {
@@ -624,7 +897,7 @@ impl ScriptShare {
             let _ = fs::remove_dir_all(&aside);
         }
         // 已经换好了：记不进内容索引只是下次要重新算哈希，不算恢复失败
-        let mut index = session.index.lock().unwrap();
+        let mut index = session.index.write().unwrap();
         for (name, key, hashed_at) in keys {
             let dst = self.out_dir.join(name);
             if let Ok(stat) = Stat::of(&dst) {
@@ -683,11 +956,36 @@ impl ScriptStarted {
 
     /// Stores the run after the script succeeded. Never fails the build: a
     /// run that cannot be stored only runs again elsewhere.
+    /// Takes back what [`ScriptShare::start`] added for C compilers, after
+    /// the script failed with it: it runs again without, and that run is not
+    /// stored. `false` when nothing was added.
+    pub fn without_prefix_map(&mut self, cmd: &mut ProcessBuilder) -> bool {
+        if self.added.is_empty() {
+            return false;
+        }
+        for (name, before) in self.added.drain(..) {
+            match before {
+                Some(v) => cmd.env(&name, v),
+                None => cmd.env_remove(&name),
+            };
+        }
+        self.retried = true;
+        true
+    }
+
     pub fn finish(self, cmd: &ProcessBuilder, output: &Output, parsed: &BuildOutput) {
         if self.restored.is_some() {
             return;
         }
         let session = Arc::clone(&self.share.session);
+        if self.retried {
+            session.count(|r| {
+                *r.not_published
+                    .entry("failed with the file prefix map")
+                    .or_default() += 1
+            });
+            return;
+        }
         let reason = match self.publish(cmd, output, parsed) {
             Ok(Ok(new)) => {
                 if new {
@@ -736,7 +1034,13 @@ impl ScriptStarted {
             .collect();
         let vars = parsed.rerun_if_env_changed.clone();
         let mut inputs = Vec::new();
-        if paths.is_empty() && vars.is_empty() {
+        if paths.is_empty() && vars.is_empty() && share.immutable {
+            // 注册表和 git 来源的包不会变：整个包就是一个不变的输入，和 Cargo 一样不再重跑
+            inputs.push(Input {
+                path: roots.normalize(&share.pkg_root.to_string_lossy()),
+                hash: None,
+            });
+        } else if paths.is_empty() && vars.is_empty() {
             let (Some(files), Some(state)) = (&share.package_files, share.package_state()) else {
                 return Ok(Err("an input cannot be read"));
             };
@@ -870,6 +1174,9 @@ impl ScriptStarted {
             provenance: session.built_here(),
         };
         let (dir, new) = session.store.publish(staging, &manifest)?;
+        if new {
+            session.stored(&dir);
+        }
         debug!(
             "cargo-rust: stored build script run {} (new: {new})",
             dir.display()
@@ -877,6 +1184,7 @@ impl ScriptStarted {
         let entry = Entry {
             dir,
             manifest: manifest.clone(),
+            stats: Default::default(),
         };
         let record = share.record(
             &manifest.files,

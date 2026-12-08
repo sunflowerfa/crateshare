@@ -30,6 +30,9 @@ const MIN_RUSTC: (u32, u32) = (1, 95);
 /// again and again.
 const GUARD: &str = "__CARGO_RUST_LAUNCHER";
 
+#[used]
+static LAUNCHER_MARKER_EMBED: &[u8] = common::LAUNCHER_MARKER;
+
 fn main() {
     let Some(layout) = Layout::new() else {
         fail("cannot find the Cargo home directory");
@@ -77,7 +80,46 @@ fn main() {
     }
     let command = subcommand(rest);
     stop_warm(command);
+    update_daily(&layout);
     run(&cargo, rest);
+}
+
+/// Starts `cargo-rust update --auto` in the background at most once a day,
+/// for a release of cargo-rust, outside CI and unless `CARGO_RUST_UPDATE=0`.
+/// It reads `cargo-rust.update` itself, and does nothing when it is off.
+fn update_daily(layout: &Layout) {
+    if option_env!("CARGO_RUST_RELEASE").is_none()
+        || env::var_os("CI").is_some()
+        || env::var_os("CARGO_RUST_UPDATE").is_some_and(|v| v == "0" || v == "false")
+    {
+        return;
+    }
+    let stamp = layout.dir.join("update-checked");
+    let fresh = fs::metadata(&stamp)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < 24 * 3600);
+    // 先记下时间：失败了也不在每次构建时重试
+    if fresh || fs::write(&stamp, b"").is_err() {
+        return;
+    }
+    let Ok(log) = fs::File::create(layout.dir.join("update.log")) else {
+        return;
+    };
+    let out = log.try_clone().map(Stdio::from).unwrap_or(Stdio::null());
+    let mut cmd = Command::new(layout.installed("cargo-rust"));
+    cmd.args(["update", "--auto"])
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(Stdio::from(log));
+    #[cfg(unix)]
+    {
+        // 自成一组：不跟着这次构建收到的 Ctrl-C 一起退出
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let _ = cmd.spawn();
 }
 
 /// The subcommand Cargo is run with.

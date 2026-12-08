@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="792" height="332" viewBox="-16 -16 792 332" role="img" aria-label="Time to build each worktree"><title>Time to build each worktree</title>
+<style>
+  .t { font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #191919; }
+  .s { font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #666666; }
+  .h { font: 600 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #191919; }
+  .v { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #191919; }
+  .grid { stroke: #e5e5e5; stroke-width: 1; }
+  .axis { stroke: #c4c4c4; stroke-width: 1; }
+  .stock { fill: #00b894; } .ours { fill: #2563eb; }
+  .share-lean { fill: url(#lean); } .lean-bg { fill: #dbe6fd; } .lean-stripe { stroke: #2563eb; }
+  .bg { fill: #ffffff; }
+  @media (prefers-color-scheme: dark) {
+    .bg { fill: #0d1117; }
+    .t, .h, .v { fill: #efefef; } .s { fill: #9c9c9c; }
+    .grid { stroke: #2e2e2e; } .axis { stroke: #4a4a4a; }
+    .stock { fill: #00a888; } .ours { fill: #4d84f5; }
+    .lean-bg { fill: #1b2b4d; } .lean-stripe { stroke: #4d84f5; }
+  }
+</style>
+<defs>
+  <pattern id="lean" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)">
+    <rect class="lean-bg" width="6" height="6"/>
+    <line class="lean-stripe" x1="1.5" y1="0" x2="1.5" y2="6" stroke-width="3"/>
+  </pattern>
+</defs>
+<rect class="bg" x="-16" y="-16" width="792" height="332" rx="8"/><text class="h" x="0" y="18">Time to build each worktree</text><line class="grid" x1="48" x2="760" y1="250.0" y2="250.0"/><text class="s" x="40" y="254.0" text-anchor="end">0 s</text><line class="grid" x1="48" x2="760" y1="205.8" y2="205.8"/><text class="s" x="40" y="209.8" text-anchor="end">20 s</text><line class="grid" x1="48" x2="760" y1="161.6" y2="161.6"/><text class="s" x="40" y="165.6" text-anchor="end">40 s</text><line class="grid" x1="48" x2="760" y1="117.4" y2="117.4"/><text class="s" x="40" y="121.4" text-anchor="end">60 s</text><line class="grid" x1="48" x2="760" y1="73.2" y2="73.2"/><text class="s" x="40" y="77.2" text-anchor="end">80 s</text><path class="stock" d="M75.2,250.0 v-196.0 a4.0,4.0 0 0 1 4.0,-4.0 h20.0 a4.0,4.0 0 0 1 4.0,4.0 v196.0 z"/><path class="ours" d="M105.2,250.0 v-175.0 a4.0,4.0 0 0 1 4.0,-4.0 h20.0 a4.0,4.0 0 0 1 4.0,4.0 v175.0 z"/><path class="share-lean" d="M135.2,250.0 v-179.9 a4.0,4.0 0 0 1 4.0,-4.0 h20.0 a4.0,4.0 0 0 1 4.0,4.0 v179.9 z"/><text class="s" x="119.2" y="268" text-anchor="middle">worktree 1</text><path class="stock" d="M217.6,250.0 v-195.1 a4.0,4.0 0 0 1 4.0,-4.0 h20.0 a4.0,4.0 0 0 1 4.0,4.0 v195.1 z"/><path class="ours" d="M247.6,250.0 v-32.5 a4.0,4.0 0 0 1 4.0,-4.0 h20.0 a4.0,4.0 0 0 1 4.0,4.0 v32.5 z"/><path class="share-lean" d="M277.6,250.0 v-17.9 a4.0,4.0 0 0 1 4.0,-4.0 h20.0 a4.0,4.0 0 0 1 4.0,4.0 v17.9 z"/><text class="s" x="291.6" y="223.1" text-anchor="middle">9.9</text><text class="s" x="261.6" y="268" text-anchor="middle">worktree 2</text><path class="stock" d="M360.0,250.0 v-194.9 a4.0,4.0 0 0 1 4.0,-4.0 h20.0 a4.0,4.0 0 0 1 4.0,4.0 v194.9 z"/><path class="ours" d="M390.0,250.0 v-34.2 a4.0,4.0 0 0 1 4.0,-4.0 h20.0 a4.0,4.0 0 0 1 4.0,4.0 v34.2 z"/><path class="share-lean" d="M420.0,250.0 v-17.4 a4.0,4.0 0 0 1 4.0,-4.0 h20.0 a4.0,4.0 0 0 1 4.0,4.0 v17.4 z"/><text class="s" x="434.0" y="223.6" text-anchor="middle">9.7</text><text class="s" x="404.0" y="268" text-anchor="middle">worktree 3</text><path class="stock" d="M502.4,250.0 v-194.2 a4.0,4.0 0 0 1 4.0,-4.0 h20.0 a4.0,4.0 0 0 1 4.0,4.0 v194.2 z"/><path class="ours" d="M532.4,250.0 v-35.3 a4.0,4.0 0 0 1 4.0,-4.0 h20.0 a4.0,4.0 0 0 1 4.0,4.0 v35.3 z"/><path class="share-lean" d="M562.4,250.0 v-17.4 a4.0,4.0 0 0 1 4.0,-4.0 h20.0 a4.0,4.0 0 0 1 4.0,4.0 v17.4 z"/><text class="s" x="576.4" y="223.6" text-anchor="middle">9.7</text><text class="s" x="546.4" y="268" text-anchor="middle">worktree 4</text><path class="stock" d="M644.8,250.0 v-193.8 a4.0,4.0 0 0 1 4.0,-4.0 h20.0 a4.0,4.0 0 0 1 4.0,4.0 v193.8 z"/><path class="ours" d="M674.8,250.0 v-39.1 a4.0,4.0 0 0 1 4.0,-4.0 h20.0 a4.0,4.0 0 0 1 4.0,4.0 v39.1 z"/><path class="share-lean" d="M704.8,250.0 v-17.7 a4.0,4.0 0 0 1 4.0,-4.0 h20.0 a4.0,4.0 0 0 1 4.0,4.0 v17.7 z"/><text class="s" x="718.8" y="223.3" text-anchor="middle">9.8</text><text class="s" x="688.8" y="268" text-anchor="middle">worktree 5</text><line class="axis" x1="48" x2="760" y1="250" y2="250"/><rect class="stock" x="48" y="286" width="12" height="12" rx="3"/><text class="t" x="66" y="297">Cargo</text><rect class="ours" x="123" y="286" width="12" height="12" rx="3"/><text class="t" x="141" y="297">cargo-rust, stable only</text><rect class="share-lean" x="324" y="286" width="12" height="12" rx="3"/><text class="t" x="342" y="297">cargo-rust, shared + lean</text></svg>

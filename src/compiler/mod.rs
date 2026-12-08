@@ -238,12 +238,25 @@ fn compile<'gctx>(
             let force = exec.force_rebuild(unit) || force_rebuild;
             let mut job = fingerprint::prepare_target(build_runner, unit, force)?;
             job.before(if job.freshness().is_dirty() {
-                let work = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
-                    rustdoc(build_runner, unit)?
+                if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
+                    let work = rustdoc(build_runner, unit)?;
+                    work.then(link_targets(build_runner, unit, false)?)
                 } else {
-                    rustc(build_runner, unit, exec)?
-                };
-                work.then(link_targets(build_runner, unit, false)?)
+                    // cargo-rust: 在 link_targets 完成硬链接后再采集产物 Stat 并排入后台入库，
+                    // 避免 Linux 上 link() 更新源 inode 的 ctime 触发误报 output changed while storing
+                    let deferred_finish: Arc<
+                        std::sync::Mutex<Option<(rust_share::Started, PathBuf)>>,
+                    > = Arc::new(std::sync::Mutex::new(None));
+                    let work = rustc(build_runner, unit, exec, Arc::clone(&deferred_finish))?;
+                    let finish_work = Work::new(move |_| {
+                        if let Some((shared, cwd)) = deferred_finish.lock().unwrap().take() {
+                            shared.finish(&cwd);
+                        }
+                        Ok(())
+                    });
+                    work.then(link_targets(build_runner, unit, false)?)
+                        .then(finish_work)
+                }
             } else {
                 let output_options = OutputOptions::for_fresh(build_runner, unit);
                 let manifest = ManifestErrorContext::new(build_runner, unit);
@@ -316,6 +329,7 @@ fn rustc(
     build_runner: &mut BuildRunner<'_, '_>,
     unit: &Unit,
     exec: &Arc<dyn Executor>,
+    deferred_finish: Arc<std::sync::Mutex<Option<(rust_share::Started, PathBuf)>>>,
 ) -> CargoResult<Work> {
     let mut rustc = prepare_rustc(build_runner, unit)?;
 
@@ -352,6 +366,11 @@ fn rustc(
         &root,
         &rustc_dep_info_loc,
     )?;
+    // 独立于共享会话初始化的执行期兜底降级：即便本单元因 force_rebuild / Session 失败 /
+    // 无法建键而未进入 UnitShare，只要整图只消费其 `.rmeta`，执行前仍强制退回 metadata-only Check
+    let check_fallback =
+        rust_share::check_fallback_plan(build_runner, unit, &outputs, &rustc_dep_info_loc);
+    let loose_objects = rust_share::loose_objects(build_runner, unit)?;
 
     let mut output_options = OutputOptions::for_dirty(build_runner, unit);
     let package_id = unit.pkg.package_id();
@@ -469,8 +488,14 @@ fn rustc(
         }
 
         let timestamp = paths::set_invocation_time(&fingerprint_dir)?;
+        let objects_before = loose_objects.as_ref().map(|o| o.list(&root));
         let shared = share.and_then(|s| s.start(&mut rustc));
         if shared.as_ref().is_none_or(|s| !s.restored()) {
+            if let Some(ref fallback) = check_fallback {
+                if shared.as_ref().is_none_or(|s| !s.degraded_to_check()) {
+                    fallback.apply(&mut rustc);
+                }
+            }
             state.running(&rustc);
         }
         if let Some(sbom) = sbom {
@@ -585,8 +610,11 @@ fn rustc(
                 paths::set_file_time_no_err(&output.path, timestamp);
             }
         }
+        if let Some((objects, before)) = loose_objects.as_ref().zip(objects_before.as_ref()) {
+            objects.remove(&root, before);
+        }
         if let Some(shared) = shared {
-            shared.finish(&cwd);
+            *deferred_finish.lock().unwrap() = Some((shared, cwd));
         }
 
         Ok(())
@@ -1388,6 +1416,17 @@ fn build_base_args(
         if unit.benefits_from_no_embed_metadata() {
             cmd.arg("--emit=dep-info,metadata,link");
             cmd.args(&["-Z", "embed-metadata=no"]);
+            // cargo-rust: 稳定版 rustc 经单 crate RUSTC_BOOTSTRAP + 空特性名单安全启用
+            let rustc_nightly = matches!(bcx.rustc().version.pre.as_str(), "dev" | "nightly");
+            let cargo_rust_enabled = build_runner
+                .bcx
+                .target_data
+                .info(unit.kind)
+                .cargo_rust_no_embed_metadata();
+            if !rustc_nightly && cargo_rust_enabled {
+                cmd.args(&["-Z", "allow-features="]);
+                cmd.env("RUSTC_BOOTSTRAP", unit.target.crate_name());
+            }
         } else {
             cmd.arg("--emit=dep-info,link");
         }

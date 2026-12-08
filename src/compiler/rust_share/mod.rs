@@ -13,17 +13,23 @@
 //! worktree of a repository shares one. `CARGO_RUST=0` or
 //! `cargo-rust.enabled = false` turns it off.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::thread::{self, JoinHandle};
 
+use crate::util::data_structures::{HashMap, HashSet};
 use cargo_rust_store::{
     CheckoutUse, ContentIndex, Entry, Input, Key, KeyHasher, Kind, Manifest, Origin, Provenance,
-    Roots, Snapshot, Stat, Store, UnitLock, UnitRecord, Units, UnitsLock, hash_bytes, read_file,
+    Roots, Snapshot, Stat, Store, UnitLock, UnitRecord, Units, UnitsLock, git_common_dir, git_dirs,
+    hash_bytes, hash_file_with, now_nanos, read_file, resolve_default_store, same_volume,
+    volume_of,
     warm::{Journal, WarmUnit},
 };
 use cargo_util::{ProcessBuilder, paths};
@@ -31,16 +37,31 @@ use filetime::FileTime;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
+use crate::compiler::build_context::RustcTargetData;
 use crate::compiler::build_runner::OutputFile;
+use crate::compiler::unit_graph::UnitGraph;
 use crate::compiler::{
-    BuildContext, BuildRunner, CompileMode, CrateType, Executor, FileFlavor, Unit, fingerprint,
+    BuildConfig, BuildContext, BuildRunner, CompileKind, CompileMode, CrateType, Executor,
+    FileFlavor, Unit, fingerprint,
 };
 use crate::context::ConfigRelativePath;
-use crate::util::{CargoResult, GlobalContext};
+use crate::util::interning::InternedString;
+use crate::util::{CargoResult, GlobalContext, StableHasher};
+use crate::workspace::profiles::{Profile, ProfileRoot, Profiles};
 use crate::workspace::{PackageId, Target, Workspace};
 
 mod script;
-pub use script::ScriptPlan;
+mod seed;
+pub use script::{ScriptPlan, exec_script};
+
+/// Parallel frontend thread setting for `[cargo-rust]`: `true` picks up to 8
+/// threads (`min(cores, 8)`), `false` or `1` disables it, or an explicit count.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ParallelFrontend {
+    Bool(bool),
+    Threads(usize),
+}
 
 /// The `[cargo-rust]` configuration table.
 #[derive(Deserialize, Default)]
@@ -51,15 +72,647 @@ struct Config {
     /// Profiles never stored nor restored. Release builds that ship
     /// should not depend on the store being right.
     private_profiles: Option<Vec<String>>,
-    /// Packages whose build script runs are shared, once reviewed: what a
-    /// build script reads without declaring it is not verified.
+    /// Path packages whose build script runs are shared, once reviewed:
+    /// what a build script reads without declaring it is not verified. The
+    /// runs of registry and git packages are shared unless listed in
+    /// `unshared_build_scripts`.
     build_scripts: Option<Vec<String>>,
+    /// Packages whose build script runs are never shared; `"*"` for all.
+    unshared_build_scripts: Option<Vec<String>>,
     /// Whether restored units compiled incrementally are compiled again in
     /// the background for their caches (on unless `false`).
     warm_incremental: Option<bool>,
+    /// Whether the incremental caches of the units of the workspace are shared
+    /// directly in the store, through unstable options, see [`seed`] (off
+    /// unless `true` or `fast-dev = true`).
+    share_incremental: Option<bool>,
+    /// Whether each checkout keeps, besides what it uses, what it used
+    /// before its last edit and before its current run of edits, for
+    /// undoing edits to restore rather than compile what only it can use:
+    /// seconds an undo, for the disk of those builds (off unless `true`).
+    keep_for_undo: Option<bool>,
+    /// One-stop switch enabling `share-incremental`, `no-embed-metadata`,
+    /// `lean-dev` and (on nightly with Cranelift) `cranelift`, unless
+    /// individually overridden (on by default; set `fast-dev = false` to keep
+    /// stock debuginfo and strictly stable options). Does not turn on
+    /// `parallel-frontend` because `-Zthreads` can emit non-deterministic
+    /// `.rmeta`/`.rlib` bytes across runs.
+    fast_dev: Option<bool>,
+    /// Reuse `cargo build` artifacts for third-party (non-path) dependencies
+    /// during `cargo check`, `cargo clippy`, `cargo doc`, and `rust-analyzer`
+    /// by compiling shareable external dependencies in `Build` mode (on by
+    /// default; set `check-reuse-build = false` or
+    /// `CARGO_RUST_CHECK_REUSE_BUILD=0` to check them as `.rmeta` only).
+    check_reuse_build: Option<bool>,
+    /// Avoid embedding `.rmeta` inside `.rlib` (`-Zembed-metadata=no`), saving
+    /// ~30% disk and I/O; enabled on stable rustc 1.95+ via per-crate
+    /// `RUSTC_BOOTSTRAP` with `-Zallow-features=` (off unless `true` or
+    /// `fast-dev = true`).
+    no_embed_metadata: Option<bool>,
+    /// Enable rustc's parallel frontend (`-Zthreads=N`) via per-crate
+    /// `RUSTC_BOOTSTRAP` with `-Zallow-features=` on stable rustc (off unless
+    /// explicitly set; not enabled by `fast-dev`). Only affects units compiled
+    /// while a sharing session is active and does not invalidate fresh units.
+    parallel_frontend: Option<ParallelFrontend>,
+    /// Reduced debug info in `dev`-root profiles (line tables for workspace
+    /// members, none for dependencies; explicit `debug` settings still win).
+    lean_dev: Option<bool>,
+    /// Use the Cranelift codegen backend for local host crates in `dev`-root
+    /// profiles on nightly rustc when `rustc_codegen_cranelift` is installed.
+    cranelift: Option<bool>,
     /// Read by `cargo rust gc`; named here so Cargo does not warn about it.
     #[allow(dead_code, reason = "read by the gc tool")]
     max_size: Option<serde::de::IgnoredAny>,
+    /// Read by `cargo rust gc`, as `max_size`.
+    #[allow(dead_code, reason = "read by the gc tool")]
+    max_unused: Option<serde::de::IgnoredAny>,
+}
+
+impl Config {
+    fn fast_dev(&self) -> bool {
+        self.fast_dev.unwrap_or(true)
+    }
+
+    fn use_check_reuse_build(&self, gctx: &GlobalContext) -> bool {
+        if gctx
+            .get_env_os("CARGO_RUST_CHECK_REUSE_BUILD")
+            .is_some_and(|v| v == "0")
+        {
+            return false;
+        }
+        self.check_reuse_build.unwrap_or(true)
+    }
+
+    fn use_share_incremental(&self) -> bool {
+        self.share_incremental.unwrap_or_else(|| self.fast_dev())
+    }
+
+    fn use_no_embed_metadata(&self) -> bool {
+        self.no_embed_metadata.unwrap_or_else(|| self.fast_dev())
+    }
+
+    fn use_lean_dev(&self) -> bool {
+        self.lean_dev.unwrap_or_else(|| self.fast_dev())
+    }
+
+    fn use_cranelift(&self) -> bool {
+        self.cranelift.unwrap_or_else(|| self.fast_dev())
+    }
+
+    fn parallel_frontend_threads(&self) -> usize {
+        let auto = || thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        match &self.parallel_frontend {
+            Some(ParallelFrontend::Bool(true)) => auto(),
+            Some(ParallelFrontend::Bool(false)) => 1,
+            Some(ParallelFrontend::Threads(n)) => *n,
+            None => 1,
+        }
+    }
+}
+
+/// Active `[cargo-rust]` configuration when cargo-rust is enabled for this
+/// Cargo invocation (honors `CARGO_RUST=0`, test sandbox isolation, and
+/// `cargo-rust.enabled = false`).
+fn active_config(gctx: &GlobalContext) -> Option<Config> {
+    let switch = gctx.get_env_os("CARGO_RUST");
+    if switch.as_ref().is_some_and(|v| *v == "0") {
+        return None;
+    }
+    if gctx.get_env_os("__CARGO_TEST_ROOT").is_some() && switch.is_none_or(|v| v != "1") {
+        return None;
+    }
+    let config = gctx
+        .get::<Option<Config>>(["cargo-rust"])
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if config.enabled == Some(false) {
+        return None;
+    }
+    Some(config)
+}
+
+/// Whether `RUSTC_BOOTSTRAP` is configured either in the process environment
+/// or in Cargo's `[env]` configuration table.
+fn has_configured_bootstrap(gctx: &GlobalContext) -> bool {
+    if gctx.get_env_os("RUSTC_BOOTSTRAP").is_some() {
+        return true;
+    }
+    gctx.env_config()
+        .ok()
+        .is_some_and(|env| env.contains_key("RUSTC_BOOTSTRAP"))
+}
+
+/// Whether cargo-rust should enable `-Zembed-metadata=no` for `rustc` to avoid
+/// duplicating `.rmeta` inside `.rlib`. Further narrowed by
+/// [`reconcile_no_embed_metadata`] once profile, extra args, and unit flags are
+/// known, keeping artifact planning and rustc invocations in sync.
+pub fn wants_no_embed_metadata(
+    gctx: &GlobalContext,
+    rustc: &crate::util::Rustc,
+    rustflags: &[String],
+) -> bool {
+    let Some(config) = active_config(gctx) else {
+        return false;
+    };
+    if !config.use_no_embed_metadata() {
+        return false;
+    }
+    // 仅拒绝全局 RUSTC_WRAPPER；RUSTC_WORKSPACE_WRAPPER（如 cargo clippy）留待
+    // reconcile_no_embed_metadata 按 unit_graph 判定，避免阻断第三方依赖复用 build 缓存
+    if rustc.wrapper.is_some()
+        || has_configured_bootstrap(gctx)
+        || seed::has_any_unstable_or_argfile(rustflags)
+    {
+        return false;
+    }
+    // 实测 rustc 1.95+ 稳定版与 nightly 均支持 -Zembed-metadata=no
+    rustc.version.major > 1 || (rustc.version.major == 1 && rustc.version.minor >= 95)
+}
+
+/// Whether `profiles` selects one of the configured `private-profiles`
+/// (default `["dist"]`), which must stay isolated from the shared store and
+/// dev-oriented optimizations.
+fn is_private_profile(config: &Config, profiles: &Profiles) -> bool {
+    let dir_name = profiles.get_dir_name();
+    let requested = profiles.requested_profile();
+    let base = profiles.base_profile();
+    match config.private_profiles.as_deref() {
+        Some(list) => list
+            .iter()
+            .any(|p| p == requested.as_str() || p == dir_name.as_str() || p == base.name.as_str()),
+        None => DEFAULT_PRIVATE_PROFILES.iter().any(|p| {
+            *p == requested.as_str() || *p == dir_name.as_str() || *p == base.name.as_str()
+        }),
+    }
+}
+
+/// Whether `target` produces only Rust library artifacts (`lib` / `rlib`) that
+/// rustc archives internally without invoking an external target linker.
+pub fn is_rlib_only(target: &Target) -> bool {
+    let types = target.rustc_crate_types();
+    !types.is_empty()
+        && types
+            .iter()
+            .all(|ct| matches!(ct, CrateType::Lib | CrateType::Rlib))
+}
+
+/// Stable signature identifying a third-party `Build` unit across `cargo build`
+/// and `cargo check` / `clippy` / `doc`, so check reuse only upgrades units
+/// that already have a confirmed `Build` entry in the store.
+pub fn external_build_sig(
+    pkg_id: PackageId,
+    target: &Target,
+    profile: &Profile,
+    kind: CompileKind,
+    features: &[InternedString],
+    rustflags: &[String],
+    rustc_version: &str,
+) -> Key {
+    let mut ph = StableHasher::new();
+    profile.hash(&mut ph);
+    kind.fingerprint_hash().hash(&mut ph);
+    let profile_kind_hash = Hasher::finish(&ph);
+
+    let mut h = KeyHasher::new("cargo-rust built-dep");
+    h.str(pkg_id.name().as_str());
+    h.str(&pkg_id.version().to_string());
+    h.str(&pkg_id.source_id().as_url().to_string());
+    h.str(target.name());
+    h.str(&profile_kind_hash.to_string());
+    h.str(&features.len().to_string());
+    for f in features {
+        h.str(f.as_str());
+    }
+    h.str(&rustflags.len().to_string());
+    for f in rustflags {
+        h.str(f);
+    }
+    h.str(rustc_version);
+    h.finish()
+}
+
+/// Returns whether every consumer of `unit` in this build graph only needs
+/// its `.rmeta` metadata (e.g. `cargo check` / `clippy` / `doc`), so a
+/// promoted external `rlib` `Build` unit can safely downgrade back to
+/// `--emit=dep-info,metadata` if full-key restore misses at execution time.
+fn only_rmeta_needed_in_graph(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    if build_runner.bcx.roots.contains(unit) {
+        return false;
+    }
+    let graph = &build_runner.bcx.unit_graph;
+    let mut visited = HashSet::default();
+    let mut queue = VecDeque::new();
+    visited.insert(unit.clone());
+    queue.push_back(unit.clone());
+    let mut has_consumer = false;
+    while let Some(curr) = queue.pop_front() {
+        for (parent, deps) in graph {
+            if !deps.iter().any(|d| d.unit == curr) {
+                continue;
+            }
+            has_consumer = true;
+            if !build_runner.only_requires_rmeta(parent, &curr) {
+                return false;
+            }
+            if parent.mode.is_check() || parent.mode.is_doc() || parent.mode.is_doc_scrape() {
+                // Check/Doc/Docscrape 消费者只读 `.rmeta`，不再向上传递链接需求
+                continue;
+            }
+            if build_runner.bcx.roots.contains(parent) {
+                // 显式作为根单元的 Build（例如 `cargo build` 编 library）不能降级依赖
+                return false;
+            }
+            if visited.insert(parent.clone()) {
+                queue.push_back(parent.clone());
+            }
+        }
+    }
+    has_consumer
+}
+
+/// Downgrades a `Build` invocation of a promoted external `rlib` dependency
+/// back to metadata-only `Check` (`--emit=dep-info,metadata`) when its store
+/// entry misses or fails verification at execution time.
+fn degrade_rustc_to_check(
+    rustc: &mut ProcessBuilder,
+    own_no_embed_metadata: bool,
+    nightly: bool,
+    user_bootstrap: bool,
+) {
+    let old: Vec<std::ffi::OsString> = rustc.get_args().cloned().collect();
+    let mut args = Vec::with_capacity(old.len());
+    let mut it = old.into_iter().peekable();
+    let mut has_other_z = false;
+    while let Some(arg) = it.next() {
+        if let Some(s) = arg.to_str() {
+            if let Some(emits) = s.strip_prefix("--emit=") {
+                let kept: Vec<&str> = emits.split(',').filter(|e| *e != "link").collect();
+                let mut value = std::ffi::OsString::from("--emit=");
+                if kept.is_empty() {
+                    value.push("dep-info,metadata");
+                } else {
+                    value.push(kept.join(","));
+                }
+                args.push(value);
+                continue;
+            }
+            if s == "--emit" {
+                args.push(arg);
+                if let Some(next) = it.next() {
+                    if let Some(emits) = next.to_str() {
+                        let kept: Vec<&str> = emits.split(',').filter(|e| *e != "link").collect();
+                        if kept.is_empty() {
+                            args.push("dep-info,metadata".into());
+                        } else {
+                            args.push(kept.join(",").into());
+                        }
+                    } else {
+                        args.push(next);
+                    }
+                }
+                continue;
+            }
+            if s == "-Zembed-metadata=no" {
+                continue;
+            }
+            if s == "-Z" && it.peek().and_then(|v| v.to_str()) == Some("embed-metadata=no") {
+                let _ = it.next();
+                continue;
+            }
+            if s.starts_with("-Z")
+                && s != "-Zallow-features="
+                && !(s == "-Z" && it.peek().and_then(|v| v.to_str()) == Some("allow-features="))
+            {
+                has_other_z = true;
+            }
+        }
+        args.push(arg);
+    }
+    if own_no_embed_metadata && !nightly && !user_bootstrap && !has_other_z {
+        // 撤掉仅为 -Zembed-metadata=no 注入的空特性名单与单 crate RUSTC_BOOTSTRAP
+        let mut cleaned = Vec::with_capacity(args.len());
+        let mut it = args.into_iter().peekable();
+        while let Some(arg) = it.next() {
+            if let Some(s) = arg.to_str() {
+                if s == "-Zallow-features=" {
+                    continue;
+                }
+                if s == "-Z" && it.peek().and_then(|v| v.to_str()) == Some("allow-features=") {
+                    let _ = it.next();
+                    continue;
+                }
+            }
+            cleaned.push(arg);
+        }
+        args = cleaned;
+        rustc.env_remove("RUSTC_BOOTSTRAP");
+    }
+    rustc.args_replace(&args);
+}
+
+/// Independent execution-time downgrade plan for a promoted external `rlib`
+/// `Build` unit whose graph consumers only need `.rmeta`. Runs even when the
+/// sharing [`Session`] is unavailable or skipped (e.g. `force_rebuild`, store
+/// errors, or unkeyable inputs), ensuring cold checks never turn into cold
+/// builds or archive missing native static libraries.
+pub struct CheckFallbackPlan {
+    non_check_outputs: Vec<PathBuf>,
+    own_no_embed_metadata: bool,
+    nightly: bool,
+    user_bootstrap: bool,
+}
+
+impl CheckFallbackPlan {
+    /// Removes stale or partially restored non-metadata outputs (such as
+    /// `.rlib`) and rewrites `rustc` to `--emit=dep-info,metadata`.
+    pub fn apply(&self, rustc: &mut ProcessBuilder) {
+        for path in &self.non_check_outputs {
+            let _ = fs::remove_file(path);
+        }
+        degrade_rustc_to_check(
+            rustc,
+            self.own_no_embed_metadata,
+            self.nightly,
+            self.user_bootstrap,
+        );
+    }
+}
+
+/// Builds a [`CheckFallbackPlan`] directly from `build_runner` without
+/// depending on [`Session::get`], returning `Some` whenever `unit` is a
+/// third-party `rlib`-only `Build` unit consumed exclusively for `.rmeta`.
+pub fn check_fallback_plan(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    outputs: &[OutputFile],
+    rustc_dep_info: &Path,
+) -> Option<CheckFallbackPlan> {
+    if unit.pkg.package_id().source_id().is_path()
+        || unit.is_std
+        || !matches!(unit.mode, CompileMode::Build)
+        || !is_rlib_only(&unit.target)
+        || !only_rmeta_needed_in_graph(build_runner, unit)
+    {
+        return None;
+    }
+    let non_check_outputs = outputs
+        .iter()
+        .map(|o| o.path.clone())
+        .filter(|p| p.extension() != Some(OsStr::new("rmeta")) && p != rustc_dep_info)
+        .collect();
+    let own_no_embed_metadata = build_runner
+        .bcx
+        .target_data
+        .info(unit.kind)
+        .cargo_rust_no_embed_metadata()
+        && unit.benefits_from_no_embed_metadata();
+    let nightly = matches!(
+        build_runner.bcx.rustc().version.pre.as_str(),
+        "dev" | "nightly"
+    );
+    let user_bootstrap = has_configured_bootstrap(build_runner.bcx.gctx);
+    Some(CheckFallbackPlan {
+        non_check_outputs,
+        own_no_embed_metadata,
+        nightly,
+        user_bootstrap,
+    })
+}
+
+/// Opens the existing store (read-only discovery; never creates directories)
+/// when `cargo check` / `clippy` / `doc` may reuse already-built external
+/// dependencies from `cargo build`. Disabled whenever sharing itself is
+/// bypassed (e.g. `cargo fix` / `force_rebuild` / `primary_unit_rustc`).
+pub fn open_check_reuse_store(
+    ws: &Workspace<'_>,
+    profiles: &Profiles,
+    build_config: &BuildConfig,
+) -> Option<Store> {
+    if build_config.force_rebuild || build_config.primary_unit_rustc.is_some() {
+        return None;
+    }
+    let gctx = ws.gctx();
+    if !gctx.cli_unstable().build_dir_new_layout || gctx.cli_unstable().fine_grain_locking {
+        return None;
+    }
+    let build = ws.build_dir().into_path_unlocked();
+    let Ok(Some((store_dir, config))) = configured_store(gctx, ws.root(), &build, true) else {
+        return None;
+    };
+    if !config.use_check_reuse_build(gctx) || is_private_profile(&config, profiles) {
+        return None;
+    }
+    if !same_volume(&store_dir, &build) {
+        return None;
+    }
+    Store::open_existing(&store_dir).ok().flatten()
+}
+
+/// Finalizes cargo-rust's automatic `-Zembed-metadata=no` before artifact
+/// outputs, `--extern` args, fingerprints, or `rustc` commands are computed.
+/// Disables it on private profiles (e.g. `dist`), on non-dev profiles when
+/// enabled only implicitly via `fast-dev`, or whenever any unit carries user
+/// `-Z`/`@argfile` flags or manifest `RUSTC_BOOTSTRAP`.
+pub fn reconcile_no_embed_metadata(
+    ws: &Workspace<'_>,
+    profiles: &Profiles,
+    extra_compiler_args: &HashMap<Unit, Vec<String>>,
+    unit_graph: &UnitGraph,
+    target_data: &mut RustcTargetData<'_>,
+) {
+    let gctx = ws.gctx();
+    let Some(config) = active_config(gctx) else {
+        target_data.disable_cargo_rust_no_embed_metadata();
+        return;
+    };
+    let is_private = is_private_profile(&config, profiles);
+    let base = profiles.base_profile();
+    // 仅由 fast-dev 隐式开启时，只作用于 dev/test 根档位；dist 等私有档位一律保持原版行为
+    let implicit_non_dev = config.no_embed_metadata.is_none() && base.root != ProfileRoot::Debug;
+    // 若 RUSTC_WORKSPACE_WRAPPER 会实际包装到需要 -Zembed-metadata=no 的工作区成员（例如
+    // 自定义 wrapper 跑 cargo build），则整轮回退；而 cargo clippy 下工作区成员皆为 Check
+    // 模式，不受影响，第三方依赖仍与 cargo build 共享同一份缓存
+    let workspace_wrapper_hits_no_embed = target_data.rustc.workspace_wrapper.is_some()
+        && unit_graph
+            .keys()
+            .any(|u| ws.is_member(&u.pkg) && u.benefits_from_no_embed_metadata());
+    let has_user_unstable = extra_compiler_args
+        .values()
+        .any(|args| seed::has_any_unstable_or_argfile(args))
+        || unit_graph.keys().any(|u| {
+            seed::has_any_unstable_or_argfile(&u.rustflags)
+                || seed::has_any_unstable_or_argfile(&u.profile.rustflags)
+                || u.pkg
+                    .manifest()
+                    .metadata()
+                    .env_vars()
+                    .any(|(k, _)| k == "RUSTC_BOOTSTRAP")
+        });
+    if is_private
+        || implicit_non_dev
+        || workspace_wrapper_hits_no_embed
+        || has_user_unstable
+        || has_configured_bootstrap(gctx)
+    {
+        target_data.disable_cargo_rust_no_embed_metadata();
+    }
+}
+
+/// Whether `flags` request LTO, bitcode embedding, or coverage instrumentation
+/// incompatible with the Cranelift backend (accepting both hyphen and
+/// underscore forms that `rustc -C` accepts, e.g. `instrument_coverage`).
+pub(crate) fn flags_incompatible_with_cranelift<S: AsRef<str>>(flags: &[S]) -> bool {
+    let mut i = 0;
+    while i < flags.len() {
+        let a = flags[i].as_ref();
+        let codegen = match a {
+            "-C" | "--codegen" => {
+                i += 1;
+                flags.get(i).map(AsRef::as_ref)
+            }
+            _ => a
+                .strip_prefix("--codegen=")
+                .or_else(|| a.strip_prefix("-C"))
+                .or_else(|| {
+                    // 识别合并短选项（如 `-gCinstrument-coverage` 或 `-gC` 后跟参数），
+                    // 遇到带参数的短选项（如 `-L` / `-o`）立即停止，避免把路径误判为 `-C`
+                    let rest = a.strip_prefix('-')?;
+                    if rest.starts_with('-') {
+                        return None;
+                    }
+                    let mut chars = rest.char_indices();
+                    while let Some((idx, ch)) = chars.next() {
+                        match ch {
+                            'C' => {
+                                let tail = &rest[idx + 1..];
+                                return if tail.is_empty() {
+                                    i += 1;
+                                    flags.get(i).map(AsRef::as_ref)
+                                } else {
+                                    Some(tail)
+                                };
+                            }
+                            // rustc 无参短选项：可以继续向后扫描紧接的短选项
+                            'g' | 'O' | 'v' | 'V' | 'h' => continue,
+                            // 其余带参数短选项（如 -L/-l/-o/-Z/-A/-W/-D/-F）吃掉剩余字符
+                            _ => return None,
+                        }
+                    }
+                    None
+                }),
+        };
+        if let Some(c) = codegen {
+            let norm = c.replace('_', "-");
+            if norm == "instrument-coverage"
+                || norm.starts_with("instrument-coverage=")
+                || norm == "linker-plugin-lto"
+                || norm.starts_with("linker-plugin-lto=")
+                || (norm.starts_with("embed-bitcode")
+                    && !matches!(norm.as_str(), "embed-bitcode=no" | "embed-bitcode=false"))
+                || (norm == "lto"
+                    || (norm.starts_with("lto=")
+                        && !matches!(norm.as_str(), "lto=off" | "lto=false" | "lto=no")))
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Checks global/host rustflags from env or Cargo config for options
+/// incompatible with Cranelift (LTO, bitcode, coverage).
+fn env_flags_incompatible_with_cranelift(gctx: &GlobalContext, host: &str) -> bool {
+    let mut flags = Vec::new();
+    if let Some(encoded) = gctx.get_env_os("CARGO_ENCODED_RUSTFLAGS") {
+        if let Some(s) = encoded.to_str() {
+            flags.extend(s.split('\x1f').filter(|f| !f.is_empty()).map(str::to_owned));
+        }
+    } else if let Some(raw) = gctx.get_env_os("RUSTFLAGS") {
+        if let Some(s) = raw.to_str() {
+            flags.extend(s.split_whitespace().map(str::to_owned));
+        }
+    }
+    if let Ok(Some(cfg_flags)) =
+        gctx.get::<Option<crate::context::StringList>>(["build", "rustflags"])
+    {
+        flags.extend(cfg_flags.as_slice().iter().cloned());
+    }
+    if let Ok(target_cfg) = gctx.target_cfg_triple(host) {
+        if let Some(tf) = target_cfg.rustflags {
+            flags.extend(tf.val.as_slice().iter().cloned());
+        }
+    }
+    flags_incompatible_with_cranelift(&flags)
+}
+
+/// Disables cargo-rust's automatic Cranelift backend when resolved target
+/// rustflags (including `[target.'cfg(...)']` tables) or `cargo rustc` extra
+/// arguments request LTO, bitcode, or coverage incompatible with Cranelift.
+pub fn reconcile_cranelift(
+    target_data: &RustcTargetData<'_>,
+    extra_rustc_args: Option<&[String]>,
+    profiles: &mut Profiles,
+) {
+    let conflict = target_data
+        .all_rustflags()
+        .any(flags_incompatible_with_cranelift)
+        || extra_rustc_args.is_some_and(flags_incompatible_with_cranelift);
+    if conflict {
+        profiles.disable_default_dev_codegen_backend();
+    }
+}
+
+/// Profile-level optimizations configured under `[cargo-rust]`.
+pub struct ProfileOpts {
+    /// Use `line-tables-only` for workspace members and `debug = false` for
+    /// dependencies in `dev`-root profiles unless explicitly overridden.
+    pub lean_dev: bool,
+    /// Use Cranelift for local host crates in `dev`-root profiles on nightly
+    /// when `rustc_codegen_cranelift` is present in sysroot.
+    pub cranelift: bool,
+}
+
+/// Returns profile-level options from `[cargo-rust]` for `rustc`.
+pub fn profile_opts(gctx: &GlobalContext, rustc: &crate::util::Rustc) -> ProfileOpts {
+    let Some(config) = active_config(gctx) else {
+        return ProfileOpts {
+            lean_dev: false,
+            cranelift: false,
+        };
+    };
+    let lean_dev = config.use_lean_dev();
+    let cranelift = config.use_cranelift()
+        && matches!(rustc.version.pre.as_str(), "nightly" | "dev")
+        && !env_flags_incompatible_with_cranelift(gctx, &rustc.host)
+        && has_cranelift_backend(rustc);
+    ProfileOpts {
+        lean_dev,
+        cranelift,
+    }
+}
+
+/// Checks whether the `rustc_codegen_cranelift` backend component is installed
+/// in `rustc`'s sysroot.
+fn has_cranelift_backend(rustc: &crate::util::Rustc) -> bool {
+    let mut cmd = rustc.process_no_wrapper();
+    cmd.arg("--print").arg("sysroot");
+    let Ok((sysroot, _)) = rustc.cached_output(&cmd, 0) else {
+        return false;
+    };
+    let backends = Path::new(sysroot.trim())
+        .join("lib/rustlib")
+        .join(rustc.host.as_str())
+        .join("codegen-backends");
+    fs::read_dir(&backends).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.contains("rustc_codegen_cranelift"))
+        })
+    })
 }
 
 const DEFAULT_PRIVATE_PROFILES: &[&str] = &["dist"];
@@ -82,6 +735,15 @@ const RUSTC_ENV: &[&str] = &[
 /// Set by Cargo for rustc but different on every run (jobserver handles).
 const VOLATILE_ENV: &[&str] = &["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
 
+/// Set by Cargo for rustc and naming where Cargo itself is, which differs
+/// between installations of the same Cargo. Left out of the key of a unit
+/// Cargo runs rustc itself for, which has the version of Cargo instead: a
+/// crate that reads it with `env!` has it among the variables rustc
+/// reports, which a restore checks. A wrapper may read it: kept then.
+fn locates_cargo(name: &str, through_wrapper: bool) -> bool {
+    name == crate::CARGO_ENV && !through_wrapper
+}
+
 /// What the store needs for one build.
 pub struct Session {
     store: Store,
@@ -93,14 +755,21 @@ pub struct Session {
     /// Directories whose files never change once written (registry and git
     /// sources): they are checked to exist, not hashed.
     immutable: Vec<PathBuf>,
+    /// The roots of path packages of this build inside [`Session::immutable`]
+    /// directories, whose files may change.
+    mutable: Vec<PathBuf>,
+    /// The directories of the units of this build that hold no Rust
+    /// `dylib`, whose dynamic libraries (`cdylib`s) rustc never links.
+    no_rust_dylib: BTreeSet<PathBuf>,
     private_profiles: Vec<String>,
     build_scripts: Vec<String>,
+    unshared_build_scripts: Vec<String>,
     /// The inherited variables build script runs are keyed by, see
     /// [`script::tool_env`].
     tool_env: Vec<(String, String)>,
     /// What the C compilers of each target say they are, see `script`.
     toolchains: Mutex<BTreeMap<String, Option<String>>>,
-    index: Mutex<ContentIndex>,
+    index: RwLock<ContentIndex>,
     index_path: PathBuf,
     report_path: PathBuf,
     provenance: Provenance,
@@ -111,14 +780,30 @@ pub struct Session {
     units_path: PathBuf,
     /// This build's log of restored units, see [`Session::record`].
     log_path: PathBuf,
+    /// Lazily started background workers for hashing and publishing compiled
+    /// units off Cargo's critical path.
+    bg: Mutex<BgState>,
     /// The `cargo-rust` tool, run once a day to clean the store, and after
     /// builds that restored units to warm their incremental caches.
     gc_tool: Option<PathBuf>,
     /// Where restored units to warm are listed, when they are warmed, see
     /// [`cargo_rust_store::warm`].
     warm_dir: Option<PathBuf>,
+    /// Starting incremental caches from other checkouts', when on and
+    /// rustc allows it.
+    seed: Option<seed::Seed>,
+    /// `cargo-rust.keep-for-undo`.
+    keep_for_undo: bool,
+    /// Threads for rustc's parallel frontend (`-Zthreads=N`, `<= 1` disables).
+    parallel_frontend: usize,
+    /// Whether rustc is nightly/dev.
+    nightly: bool,
+    /// Whether the user set `RUSTC_BOOTSTRAP` in the environment.
+    user_bootstrap: bool,
     /// Whether this build listed units to warm.
     warm_listed: std::sync::atomic::AtomicBool,
+    /// The bytes this build stored, see [`Session::start_gc`].
+    stored_bytes: portable_atomic::AtomicU64,
     /// The variables that pick the toolchain, for the rustc run later.
     rustup_env: Vec<(String, Option<String>)>,
     /// The rustc of this build: units run through a wrapper are not warmed.
@@ -190,8 +875,110 @@ fn label(unit: &Unit) -> String {
     )
 }
 
-/// One session per build directory and build; units of a build share it.
-static SESSIONS: Mutex<Vec<(PathBuf, Option<Weak<Session>>)>> = Mutex::new(Vec::new());
+type BgJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Small worker pool that hashes and publishes compiled units asynchronously
+/// so downstream crates can start compiling as soon as `rustc` finishes.
+struct BackgroundPool {
+    tx: Option<mpsc::Sender<BgJob>>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl BackgroundPool {
+    fn new() -> BackgroundPool {
+        let (tx, rx) = mpsc::channel::<BgJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        // 留出大部分核给 rustc，后台入库只吃少量核并配合 blake3 并行分块
+        let count = thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 4));
+        let mut workers = Vec::with_capacity(count);
+        for i in 0..count {
+            let rx = Arc::clone(&rx);
+            if let Ok(handle) = thread::Builder::new()
+                .name(format!("cargo-rust-pub-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = rx.lock().unwrap().recv();
+                        match job {
+                            Ok(job) => job(),
+                            Err(_) => break,
+                        }
+                    }
+                })
+            {
+                workers.push(handle);
+            }
+        }
+        BackgroundPool {
+            tx: Some(tx),
+            workers,
+        }
+    }
+
+    fn submit(&self, job: BgJob) -> Result<(), BgJob> {
+        match &self.tx {
+            Some(tx) => tx.send(job).map_err(|e| e.0),
+            None => Err(job),
+        }
+    }
+
+    fn join(mut self) {
+        self.tx.take();
+        let me = thread::current().id();
+        for worker in self.workers.drain(..) {
+            if worker.thread().id() != me {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
+enum BgState {
+    Uninit,
+    Running(BackgroundPool),
+    Closed,
+}
+
+/// Per-[`BuildRunner`] slot holding the sharing [`Session`] for that build so
+/// concurrent `BuildRunner`s in the same process never share or steal each
+/// other's session.
+#[derive(Clone)]
+pub(crate) struct SessionSlot {
+    inner: Arc<Mutex<Option<Option<Arc<Session>>>>>,
+}
+
+impl SessionSlot {
+    pub(crate) fn new() -> SessionSlot {
+        SessionSlot {
+            inner: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+/// Keeps the active [`Session`] of a build alive until all units finish,
+/// drains its background publishing workers on the main thread, and drops the
+/// session deterministically before `BuildRunner::compile` returns.
+/// Fresh builds that never open a session do no work here.
+pub struct BuildGuard {
+    slot: SessionSlot,
+}
+
+impl BuildGuard {
+    pub fn new(build_runner: &BuildRunner<'_, '_>) -> BuildGuard {
+        BuildGuard {
+            slot: build_runner.rust_share_session.clone(),
+        }
+    }
+}
+
+impl Drop for BuildGuard {
+    fn drop(&mut self) {
+        let session = self.slot.inner.lock().unwrap().take().flatten();
+        if let Some(session) = session {
+            session.flush_bg();
+            drop(session);
+        }
+    }
+}
 
 impl Session {
     fn get(build_runner: &BuildRunner<'_, '_>) -> CargoResult<Option<Arc<Session>>> {
@@ -200,19 +987,11 @@ impl Session {
         if config.force_rebuild || config.primary_unit_rustc.is_some() {
             return Ok(None);
         }
-        let build = build_runner.bcx.ws.build_dir().into_path_unlocked();
-        let mut sessions = SESSIONS.lock().unwrap();
-        if let Some((_, slot)) = sessions.iter().find(|(b, _)| *b == build) {
-            match slot {
-                None => return Ok(None),
-                Some(weak) => {
-                    if let Some(session) = weak.upgrade() {
-                        return Ok(Some(session));
-                    }
-                }
-            }
+        let mut slot = build_runner.rust_share_session.inner.lock().unwrap();
+        if let Some(cached) = &*slot {
+            return Ok(cached.as_ref().map(Arc::clone));
         }
-        sessions.retain(|(b, _)| *b != build);
+        let build = build_runner.bcx.ws.build_dir().into_path_unlocked();
         // 共享出了问题只关共享，构建照常进行
         let session = match Session::new(build_runner, &build) {
             Ok(session) => session.map(Arc::new),
@@ -222,7 +1001,7 @@ impl Session {
                 None
             }
         };
-        sessions.push((build, session.as_ref().map(Arc::downgrade)));
+        *slot = Some(session.as_ref().map(Arc::clone));
         Ok(session)
     }
 
@@ -235,7 +1014,7 @@ impl Session {
         if !gctx.cli_unstable().build_dir_new_layout || gctx.cli_unstable().fine_grain_locking {
             return Ok(None);
         }
-        let Some((store_dir, config)) = configured_store(gctx, ws.root(), true)? else {
+        let Some((store_dir, config)) = configured_store(gctx, ws.root(), build, true)? else {
             return Ok(None);
         };
 
@@ -282,6 +1061,8 @@ impl Session {
         }
 
         let home = gctx.home().as_path_unlocked();
+        let parallel_frontend = config.parallel_frontend_threads();
+        let use_share_incremental = config.use_share_incremental();
         let mut private_profiles = config.private_profiles.unwrap_or_else(|| {
             DEFAULT_PRIVATE_PROFILES
                 .iter()
@@ -299,6 +1080,23 @@ impl Session {
         // Windows 上 warm 被强杀后，它起的 rustc 不再拿着构建锁：先只在 Unix 上预热
         let warm_dir = (cfg!(unix) && config.warm_incremental != Some(false) && gc_tool.is_some())
             .then(|| private_dir.join("warm"));
+        let nightly = bcx.rustc().version.pre.starts_with("nightly")
+            || bcx.rustc().version.pre.starts_with("dev");
+        let user_bootstrap = has_configured_bootstrap(gctx);
+        let seed = use_share_incremental
+            .then(|| {
+                seed::Seed::new(
+                    &store,
+                    ws.root(),
+                    &checkout,
+                    build,
+                    &bcx.rustc().path,
+                    &bcx.rustc().verbose_version,
+                    nightly,
+                    user_bootstrap,
+                )
+            })
+            .flatten();
         let rustup_env = ["RUSTUP_TOOLCHAIN", "RUSTUP_HOME"]
             .into_iter()
             .map(|name| {
@@ -308,19 +1106,48 @@ impl Session {
                 (name.to_owned(), value)
             })
             .collect();
+        let immutable = vec![
+            home.join("registry").join("src"),
+            home.join("git").join("checkouts"),
+        ];
+        // 路径依赖也可以指到注册表的解包目录里：那里的文件照样会改
+        let mut mutable: Vec<PathBuf> = bcx
+            .unit_graph
+            .keys()
+            .filter(|u| u.pkg.package_id().source_id().is_path())
+            .map(|u| u.pkg.root().to_path_buf())
+            .filter(|root| immutable.iter().any(|d| root.starts_with(d)))
+            .collect();
+        mutable.sort();
+        mutable.dedup();
+        let is_dylib = |u: &Unit| u.target.rustc_crate_types().contains(&CrateType::Dylib);
+        let dylib_dirs: BTreeSet<PathBuf> = bcx
+            .unit_graph
+            .keys()
+            .filter(|u| is_dylib(u))
+            .map(|u| build_runner.files().deps_dir(u))
+            .collect();
+        let no_rust_dylib = bcx
+            .unit_graph
+            .keys()
+            .map(|u| build_runner.files().deps_dir(u))
+            .filter(|dir| !dylib_dirs.contains(dir))
+            .collect();
+        static NEXT_SESSION: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
+        let log_seq = NEXT_SESSION.fetch_add(1, portable_atomic::Ordering::Relaxed);
         Ok(Some(Session {
             store,
             remap,
             rustc_version: bcx.rustc().verbose_version.clone(),
-            immutable: vec![
-                home.join("registry").join("src"),
-                home.join("git").join("checkouts"),
-            ],
+            immutable,
+            mutable,
+            no_rust_dylib,
             private_profiles,
             build_scripts: config.build_scripts.unwrap_or_default(),
+            unshared_build_scripts: config.unshared_build_scripts.unwrap_or_default(),
             tool_env: script::tool_env(gctx.env()),
             toolchains: Mutex::new(BTreeMap::new()),
-            index: Mutex::new(ContentIndex::load(&private_dir.join("index.json"))),
+            index: RwLock::new(ContentIndex::load(&private_dir.join("index.json"))),
             index_path: private_dir.join("index.json"),
             report_path: private_dir.join("last-build.json"),
             provenance: Provenance {
@@ -332,10 +1159,17 @@ impl Session {
             report: Mutex::new(Report::default()),
             units: Mutex::new(Units::new()),
             units_path: private_dir.join("units.json"),
-            log_path: private_dir.join(format!("units-{}.log", std::process::id())),
+            log_path: private_dir.join(format!("units-{}-{log_seq}.log", std::process::id())),
+            bg: Mutex::new(BgState::Uninit),
             gc_tool,
             warm_dir,
+            seed,
+            keep_for_undo: config.keep_for_undo == Some(true),
+            parallel_frontend,
+            nightly,
+            user_bootstrap,
             warm_listed: std::sync::atomic::AtomicBool::new(false),
+            stored_bytes: portable_atomic::AtomicU64::new(0),
             rustup_env,
             rustc_path: bcx.rustc().path.clone(),
             roots,
@@ -349,20 +1183,63 @@ impl Session {
         if stat.kind != Kind::File {
             return None;
         }
-        if let Some(key) = self.index.lock().unwrap().cached(path, &stat) {
+        if let Some(key) = self.index.read().unwrap().cached(path, &stat) {
             return Some((key, stat));
         }
         // 读文件时不占着索引的锁：别的单元同时也在算哈希
+        let _span = tracing::info_span!("hash_read", path = %path.display()).entered();
         let (key, hashed_at) = read_file(path, &stat).ok()?;
         self.index
-            .lock()
+            .write()
             .unwrap()
             .remember(path, stat, key, hashed_at);
         Some((key, stat))
     }
 
+    /// Runs `job` on the background worker pool; executes inline if no worker
+    /// could be started or the pool is already closed.
+    fn spawn_bg(&self, job: impl FnOnce() + Send + 'static) {
+        let job: BgJob = Box::new(job);
+        let fallback = {
+            let mut guard = self.bg.lock().unwrap();
+            match &mut *guard {
+                BgState::Closed => Some(job),
+                BgState::Uninit => {
+                    let pool = BackgroundPool::new();
+                    if pool.workers.is_empty() {
+                        *guard = BgState::Closed;
+                        Some(job)
+                    } else {
+                        let res = pool.submit(job).err();
+                        *guard = BgState::Running(pool);
+                        res
+                    }
+                }
+                BgState::Running(pool) => {
+                    if pool.workers.is_empty() {
+                        Some(job)
+                    } else {
+                        pool.submit(job).err()
+                    }
+                }
+            }
+        };
+        if let Some(job) = fallback {
+            job();
+        }
+    }
+
+    /// Closes the background pool and waits for all submitted jobs to finish.
+    fn flush_bg(&self) {
+        let prev = std::mem::replace(&mut *self.bg.lock().unwrap(), BgState::Closed);
+        if let BgState::Running(pool) = prev {
+            pool.join();
+        }
+    }
+
     fn is_immutable(&self, path: &Path) -> bool {
         self.immutable.iter().any(|d| path.starts_with(d))
+            && !self.mutable.iter().any(|d| path.starts_with(d))
     }
 
     /// Records the stat of `path` before compiling, comparing in full the
@@ -422,11 +1299,13 @@ impl Session {
                 .and_then(|mut line| {
                     line.push(b'\n');
                     let _lock = UnitsLock::acquire(&self.units_path)?;
-                    let mut log = fs::OpenOptions::new()
+                    // 每次在锁内重新按路径打开：若并行构建合并并 unlink 了旧日志，
+                    // 复用旧 fd 会写到已解除链接的文件而丢失记录
+                    let mut file = fs::OpenOptions::new()
                         .create(true)
                         .append(true)
                         .open(&self.log_path)?;
-                    io::Write::write_all(&mut log, &line)
+                    io::Write::write_all(&mut file, &line)
                 });
             if let Err(e) = logged {
                 debug!("cargo-rust: cannot log a restored unit: {e}");
@@ -449,24 +1328,65 @@ impl Session {
 }
 
 impl Session {
-    /// Starts `cargo rust gc --auto` in the background, at most once a day.
-    fn start_gc(&self) {
+    /// Counts the size of an entry this build stored.
+    fn stored(&self, entry: &Path) {
+        let bytes: u64 = walk_files(entry)
+            .iter()
+            .filter_map(|f| fs::metadata(f).ok())
+            .map(|m| m.len())
+            .sum();
+        self.stored_bytes
+            .fetch_add(bytes, portable_atomic::Ordering::Relaxed);
+    }
+
+    /// Starts `cargo rust gc --auto` in the background, at most once an
+    /// hour, or sooner once the builds since the last one stored more than
+    /// half of what the entries no build directory uses may take.
+    fn start_gc(&self, replaced: bool) {
         let Some(tool) = &self.gc_tool else {
             return;
         };
-        let stamp = self.store.root().join("gc-stamp");
-        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        let root = self.store.root();
+        let read = |name: &str| -> Option<u64> {
+            fs::read_to_string(root.join(name))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        };
+        let stored = self.stored_bytes.load(portable_atomic::Ordering::Relaxed);
+        // 几个构建同时结束时会少记一些：只影响提前多久清理
+        let added = read("gc-added").unwrap_or(0) + stored;
+        let stamp = root.join("gc-stamp");
+        let hour = std::time::Duration::from_secs(60 * 60);
         let due = fs::metadata(&stamp)
             .and_then(|m| m.modified())
-            .map_or(true, |t| t.elapsed().map_or(true, |e| e > day));
-        if !due || fs::write(&stamp, b"").is_err() {
+            .map_or(true, |t| t.elapsed().map_or(true, |e| e > hour))
+            || read("gc-spare").is_some_and(|spare| added > spare / 2);
+        // 到期了整个清一遍（也清构建目录）；没到期但这次换下了条目，只清库，
+        // 让编辑途经的版本不用等到下一次整清
+        let full = due && fs::write(&stamp, b"").is_ok();
+        if full {
+            let _ = fs::write(root.join("gc-added"), b"0");
+        } else if stored > 0 {
+            let _ = fs::write(root.join("gc-added"), added.to_string());
+        }
+        // 之前的 gc 连清五遍后留下的请求也接着做
+        let pending = root.join("gc-again").exists() || root.join("gc-full").exists();
+        if !full && !replaced && !pending {
             return;
+        }
+        if replaced {
+            // 正在跑的 gc 看到它会再清一遍，这次起的 gc 拿不到锁也不会漏掉
+            let _ = fs::write(root.join("gc-again"), b"");
         }
         let Some(store) = self.store.root().parent() else {
             return;
         };
         let started = std::process::Command::new(tool)
-            .args(["gc", "--auto", "--store"])
+            .args(["gc", "--auto"])
+            .args((!full).then_some("--after-build"))
+            .arg("--store")
             .arg(store)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -493,6 +1413,7 @@ impl Session {
         let started = std::process::Command::new(tool)
             .arg("warm")
             .arg(self.roots.build())
+            .arg(self.store.root())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -505,6 +1426,10 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        let prev = std::mem::replace(self.bg.get_mut().unwrap(), BgState::Closed);
+        if let BgState::Running(pool) = prev {
+            pool.join();
+        }
         let index = self.index.get_mut().unwrap();
         if let Err(e) = index.save(&self.index_path, &|_| false) {
             debug!("cargo-rust: cannot save the content index: {e}");
@@ -531,14 +1456,26 @@ impl Drop for Session {
                     .filter_map(|e| self.store.relative(Path::new(e)))
                     .collect(),
                 volume: volume_of(&build),
+                // 登记时按上一次登记的算出来
+                previous: Default::default(),
+                base: Default::default(),
+                changed_at: 0,
+                replaced: Default::default(),
+                incremental_starts: self.seed.as_ref().map(|s| s.starts().to_owned()),
             };
-            if let Err(e) = self.store.register(&used) {
-                debug!("cargo-rust: cannot register the build directory: {e}");
+            if let Some(seed) = &self.seed {
+                seed.save_started();
             }
-            Ok(())
+            Ok(self
+                .store
+                .register(&used, self.keep_for_undo)
+                .unwrap_or_else(|e| {
+                    debug!("cargo-rust: cannot register the build directory: {e}");
+                    false
+                }))
         });
         match saved {
-            Ok(()) => self.start_gc(),
+            Ok(replaced) => self.start_gc(replaced),
             Err(e) => debug!("cargo-rust: cannot save the unit records: {e}"),
         }
         self.start_warm();
@@ -572,6 +1509,16 @@ pub struct UnitShare {
     /// Whether the outputs name their own path: a dynamic library records
     /// it as its install name on macOS, which programs linking it load it by.
     names_itself: bool,
+    /// Whether cargo-rust itself injected `-Zembed-metadata=no` on this unit.
+    own_no_embed_metadata: bool,
+    /// Signature for recording confirmed external `rlib` `Build` entries so
+    /// subsequent `check`/`clippy`/`doc` runs reuse them without affecting
+    /// cold checks.
+    built_dep_sig: Option<Key>,
+    /// Whether every consumer of this unit in the current build graph only
+    /// needs `.rmeta` (e.g. `check`/`clippy`/`doc`), allowing execution-time
+    /// downgrade back to `--emit=dep-info,metadata` if full-key restore misses.
+    fallback_to_check: bool,
 }
 
 /// What rustc printed when it built a restored unit, to print again.
@@ -593,6 +1540,14 @@ pub struct Started {
     /// Held until the unit is stored, see [`Store::lock`].
     _lock: Option<UnitLock>,
     snapshot: Snapshot,
+    /// Shared incremental cache `(local_dir, shared_dir, crate_name)` used by
+    /// this compilation, protected by an external shared lease and healed once
+    /// if rustc trips over a corrupted session before unblocking downstream.
+    shared_inc: Option<(PathBuf, PathBuf, String)>,
+    /// Whether this promoted `Build` unit downgraded to metadata-only `Check`
+    /// at execution time after a full-key restore miss, so [`Started::finish`]
+    /// must not publish partial outputs or record `built-deps`.
+    degraded_to_check: bool,
 }
 
 impl UnitShare {
@@ -661,9 +1616,35 @@ impl UnitShare {
             .rustc_crate_types()
             .iter()
             .any(|t| matches!(t, CrateType::Dylib | CrateType::Cdylib));
+        let own_no_embed_metadata = build_runner
+            .bcx
+            .target_data
+            .info(unit.kind)
+            .cargo_rust_no_embed_metadata()
+            && unit.benefits_from_no_embed_metadata();
+        let built_dep_sig = (!unit.pkg.package_id().source_id().is_path()
+            && !unit.is_std
+            && matches!(unit.mode, CompileMode::Build)
+            && is_rlib_only(&unit.target))
+        .then(|| {
+            external_build_sig(
+                unit.pkg.package_id(),
+                &unit.target,
+                &unit.profile,
+                unit.kind,
+                &unit.features,
+                &unit.rustflags,
+                &build_runner.bcx.rustc().verbose_version,
+            )
+        });
+        let fallback_to_check =
+            built_dep_sig.is_some() && only_rmeta_needed_in_graph(build_runner, unit);
         Ok(Some(UnitShare {
             label: label(unit),
             names_itself,
+            own_no_embed_metadata,
+            built_dep_sig,
+            fallback_to_check,
             session,
             out_dir: out_dir.to_path_buf(),
             outputs: names,
@@ -677,17 +1658,51 @@ impl UnitShare {
     /// holds a build of it from the same inputs. Otherwise, holds the unit's
     /// lock and records its known inputs for [`Started::finish`]. `None` if
     /// the unit cannot be keyed.
+    #[tracing::instrument(skip_all)]
     pub fn start(self, rustc: &mut ProcessBuilder) -> Option<Started> {
-        for (from, to) in &self.session.remap {
-            let mut arg = std::ffi::OsString::from("--remap-path-prefix=");
-            arg.push(from);
-            arg.push("=");
-            arg.push(to);
-            rustc.arg(arg);
-        }
-        let (pre_key, deps, sketch) = match self.pre_key(rustc) {
+        // 先在候选副本上准备共享增量与并行前端参数，确认 pre_key 成功（即后续必然走
+        // Runner 的租约执行路径）后才提交回 rustc；若查键失败返回 None，绝不让 rustc
+        // 带着无租约的 -C incremental=<shared_dir> 执行
+        let mut candidate = rustc.clone();
+        let seed = self.session.seed.as_ref();
+        let shared_inc = match seed
+            .and_then(|s| Some((s, s.applies(&candidate, self.own_no_embed_metadata)?)))
+        {
+            Some((seed, (local_dir, shared_dir, crate_name))) => {
+                seed.adapt(&mut candidate, &crate_name, &shared_dir);
+                Some((local_dir, shared_dir, crate_name))
+            }
+            None => {
+                for (from, to) in &self.session.remap {
+                    let mut arg = std::ffi::OsString::from("--remap-path-prefix=");
+                    arg.push(from);
+                    arg.push("=");
+                    arg.push(to);
+                    candidate.arg(arg);
+                }
+                None
+            }
+        };
+        self.apply_parallel_frontend(&mut candidate, shared_inc.is_some());
+        let (pre_key, deps, sketch) = match self.pre_key(&candidate) {
             Some(k) => k,
             None => {
+                for (from, to) in &self.session.remap {
+                    let mut arg = std::ffi::OsString::from("--remap-path-prefix=");
+                    arg.push(from);
+                    arg.push("=");
+                    arg.push(to);
+                    rustc.arg(arg);
+                }
+                if self.fallback_to_check {
+                    self.clear_non_check_outputs();
+                    degrade_rustc_to_check(
+                        rustc,
+                        self.own_no_embed_metadata,
+                        self.session.nightly,
+                        self.session.user_bootstrap,
+                    );
+                }
                 self.session
                     .count(|r| *r.not_published.entry("not keyable").or_default() += 1);
                 self.session
@@ -695,26 +1710,146 @@ impl UnitShare {
                 return None;
             }
         };
-        let previous = self.swap_sketch(&sketch);
+        *rustc = candidate;
         let mut why = match self.restore(&pre_key, &deps, rustc) {
-            Ok(replay) => return Some(self.started(pre_key, deps, Some(replay), None, rustc)),
+            Ok(replay) => {
+                // 不可变第三方依赖命中时跳过写 sketch；路径包放后台落盘，不阻塞恢复
+                if self.package_files.is_some() {
+                    if let Some(path) = self.out_dir.parent().map(|p| p.join(SKETCH)) {
+                        self.session.spawn_bg(move || {
+                            if let Ok(bytes) = serde_json::to_vec(&sketch) {
+                                let _ = paths::write(&path, bytes);
+                            }
+                        });
+                    }
+                }
+                return Some(self.started(pre_key, deps, Some(replay), None, rustc, None, false));
+            }
             Err(why) => why,
         };
+        if self.fallback_to_check {
+            // 仅需 `.rmeta` 的 check/clippy/doc 在完整键未命中或校验失败时原地退回
+            // `--emit=dep-info,metadata`，绝不把冷检查变成冷编译或打包缺失静态库
+            self.clear_non_check_outputs();
+            degrade_rustc_to_check(
+                rustc,
+                self.own_no_embed_metadata,
+                self.session.nightly,
+                self.session.user_bootstrap,
+            );
+            let previous = self.swap_sketch(&sketch);
+            if why == NOT_STORED {
+                why = self.explain(previous.as_ref(), &sketch);
+            }
+            self.session.compiled(&self.label, why);
+            return Some(self.started(pre_key, deps, None, None, rustc, None, true));
+        }
         let lock = self.session.store.lock(&pre_key).ok();
         if lock.as_ref().is_some_and(|l| l.waited) {
             // 另一个构建刚编完同一个单元：多半已经入库
             match self.restore(&pre_key, &deps, rustc) {
-                Ok(replay) => return Some(self.started(pre_key, deps, Some(replay), None, rustc)),
+                Ok(replay) => {
+                    if self.package_files.is_some() {
+                        if let Some(path) = self.out_dir.parent().map(|p| p.join(SKETCH)) {
+                            self.session.spawn_bg(move || {
+                                if let Ok(bytes) = serde_json::to_vec(&sketch) {
+                                    let _ = paths::write(&path, bytes);
+                                }
+                            });
+                        }
+                    }
+                    return Some(self.started(
+                        pre_key,
+                        deps,
+                        Some(replay),
+                        None,
+                        rustc,
+                        None,
+                        false,
+                    ));
+                }
                 Err(again) => why = again,
             }
         }
+        let previous = self.swap_sketch(&sketch);
         if why == NOT_STORED {
             why = self.explain(previous.as_ref(), &sketch);
         }
         self.session.compiled(&self.label, why);
-        Some(self.started(pre_key, deps, None, lock, rustc))
+        Some(self.started(pre_key, deps, None, lock, rustc, shared_inc, false))
     }
 
+    /// Injects `-Zthreads=N` for parallel frontend compilation when enabled
+    /// and safe (no wrapper, no user `RUSTC_BOOTSTRAP`, no `@argfile` or
+    /// foreign `-Z` flags).
+    fn apply_parallel_frontend(&self, rustc: &mut ProcessBuilder, own_shared_inc: bool) {
+        let threads = self.session.parallel_frontend;
+        if threads <= 1
+            || self.session.user_bootstrap
+            || rustc.get_program() != self.session.rustc_path.as_os_str()
+            || !seed::has_only_own_unstable_args(rustc, self.own_no_embed_metadata, own_shared_inc)
+        {
+            return;
+        }
+        let args: Vec<&str> = match rustc.get_args().map(|a| a.to_str()).collect() {
+            Some(v) => v,
+            None => return,
+        };
+        let mut crate_name = None;
+        let mut has_allow_features = false;
+        let mut has_threads = false;
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i];
+            if a == "--crate-name" {
+                crate_name = args.get(i + 1).copied();
+            } else if let Some(n) = a.strip_prefix("--crate-name=") {
+                crate_name = Some(n);
+            } else if a == "-Zallow-features="
+                || (a == "-Z" && args.get(i + 1).copied() == Some("allow-features="))
+            {
+                has_allow_features = true;
+            } else if a.starts_with("-Zthreads=")
+                || (a == "-Z" && args.get(i + 1).is_some_and(|v| v.starts_with("threads=")))
+            {
+                has_threads = true;
+            }
+            i += 1;
+        }
+        if has_threads {
+            return;
+        }
+        let Some(crate_name) = crate_name.map(str::to_owned) else {
+            return;
+        };
+        let bootstrap_ok = match rustc.get_env("RUSTC_BOOTSTRAP") {
+            None => true,
+            Some(v) => v == crate_name.as_str(),
+        };
+        if !bootstrap_ok {
+            return;
+        }
+        rustc.arg(format!("-Zthreads={threads}"));
+        if !self.session.nightly {
+            if !has_allow_features {
+                rustc.arg("-Zallow-features=");
+            }
+            rustc.env("RUSTC_BOOTSTRAP", crate_name);
+        }
+    }
+
+    /// Removes any pre-existing or partially restored non-metadata output files
+    /// (such as `.rlib`) before running a downgraded metadata-only `Check`, so
+    /// a subsequent `cargo build` will always see the missing `.rlib` as stale.
+    fn clear_non_check_outputs(&self) {
+        for (name, _) in &self.outputs {
+            if !name.ends_with(".rmeta") && name != &self.dep_info {
+                let _ = fs::remove_file(self.out_dir.join(name));
+            }
+        }
+    }
+
+    #[tracing::instrument(skip_all)]
     fn started(
         self,
         pre_key: Key,
@@ -722,9 +1857,11 @@ impl UnitShare {
         replay: Option<Replay>,
         lock: Option<UnitLock>,
         rustc: &ProcessBuilder,
+        shared_inc: Option<(PathBuf, PathBuf, String)>,
+        degraded_to_check: bool,
     ) -> Started {
         let mut snapshot = Snapshot::new();
-        if replay.is_none() {
+        if replay.is_none() && !degraded_to_check {
             let session = &self.session;
             let known = session.store.known_inputs(&pre_key);
             let listed = session.store.entries(&pre_key);
@@ -755,12 +1892,15 @@ impl UnitShare {
             stderr: RefCell::default(),
             _lock: lock,
             snapshot,
+            shared_inc,
+            degraded_to_check,
         }
     }
 
     /// The key of the unit before its inputs are known: the rustc
     /// invocation with checkout paths normalized and dependencies replaced
     /// by the content of their artifacts.
+    #[tracing::instrument(skip_all)]
     fn pre_key(&self, rustc: &ProcessBuilder) -> Option<(Key, Vec<String>, Sketch)> {
         let session = &self.session;
         let mut deps = Vec::new();
@@ -771,8 +1911,13 @@ impl UnitShare {
         h.str(&session.rustc_version);
         let mut toolchain = KeyHasher::new("toolchain");
         toolchain.str(&session.rustc_version);
+        // 带 Cargo 的版本，不带它装在哪（见 locates_cargo）
+        let cargo = concat!("cargo ", env!("CARGO_PKG_VERSION"));
+        h.str(cargo);
+        toolchain.str(cargo);
 
         let program = Path::new(rustc.get_program());
+        let through_wrapper = program != session.rustc_path;
         h.str(&norm(program.as_os_str())?);
         toolchain.str(&norm(program.as_os_str())?);
         if let Some((key, _)) = session.hash(program) {
@@ -794,9 +1939,14 @@ impl UnitShare {
             flags.str(&roots.normalize(arg));
         }
         for (name, value) in rustc.get_envs() {
-            if !VOLATILE_ENV.contains(&name.as_str()) {
+            if !VOLATILE_ENV.contains(&name.as_str()) && !locates_cargo(name, through_wrapper) {
                 flags.str(name);
-                flags.str(&value.as_deref().and_then(norm).unwrap_or_default());
+                // 和键一样：经 wrapper 时 CARGO 按原样记
+                let value = match value.as_deref() {
+                    Some(v) if name == crate::CARGO_ENV => v.to_str().map(str::to_owned),
+                    v => v.and_then(norm),
+                };
+                flags.str(&value.unwrap_or_default());
             }
         }
         sketch.flags = flags.finish().to_hex();
@@ -880,11 +2030,13 @@ impl UnitShare {
         }
 
         for (name, value) in rustc.get_envs() {
-            if VOLATILE_ENV.contains(&name.as_str()) {
+            if VOLATILE_ENV.contains(&name.as_str()) || locates_cargo(name, through_wrapper) {
                 continue;
             }
             h.str(name);
             match value {
+                // 经 wrapper 时 CARGO 按原样计入：装在副本里的 Cargo 换算后会相同
+                Some(v) if name == crate::CARGO_ENV => h.str(v.to_str()?),
                 Some(v) => h.str(&norm(v)?),
                 None => h.str("\u{0}unset"),
             };
@@ -993,16 +2145,23 @@ impl UnitShare {
 
     /// The artifacts of a dependency unit in `dir` and their content. A
     /// unit that does not link reads the metadata of its dependencies, so
-    /// their `.rlib`, possibly still being written, is left out.
+    /// their `.rlib`, possibly still being written, is left out. So is a
+    /// dynamic library in a directory of this build where no unit is a
+    /// Rust `dylib`: a `cdylib`, which rustc never links (it looks for
+    /// crates in these directories), and which on macOS names its own path.
+    /// Those of other directories are kept.
     fn artifacts(&self, dir: &Path, links: bool) -> Option<Vec<(String, Key)>> {
+        // 每次重读目录并对每个产物文件核对 Stat（命中 ContentIndex 读锁免重算 BLAKE3），
+        // 避免原地改写或低精度文件系统同秒替换目录项导致目录 mtime 捷径读到过期摘要
+        let rust_dylib = !self.session.no_rust_dylib.contains(dir);
         let mut out = Vec::new();
-        let entries = fs::read_dir(dir).ok()?;
-        for entry in entries.flatten() {
+        for entry in fs::read_dir(dir).ok()?.flatten() {
             let path = entry.path();
             let ext = path.extension().and_then(OsStr::to_str).unwrap_or("");
             let wanted = match ext {
                 "rmeta" => true,
-                "rlib" | "so" | "dylib" | "dll" | "a" | "lib" => links,
+                "so" | "dylib" | "dll" => links && rust_dylib,
+                "rlib" | "a" | "lib" => links,
                 _ => false,
             };
             if !wanted {
@@ -1066,6 +2225,7 @@ impl UnitShare {
 
     /// Restores the newest entry of `pre_key` whose inputs match this
     /// checkout; why none did, otherwise.
+    #[tracing::instrument(skip_all)]
     fn restore(
         &self,
         pre_key: &Key,
@@ -1098,6 +2258,12 @@ impl UnitShare {
             }
             // 标记刚用过：清理共享库时跳过最近用过的条目
             session.store.mark_used(&entry.dir);
+            if let Some(sig) = &self.built_dep_sig
+                && entry.manifest.bound.is_none()
+                && let Some(rel) = session.store.relative(&entry.dir)
+            {
+                let _ = session.store.record_built_dep(sig, &rel);
+            }
             match self.restore_entry(&entry) {
                 Ok(replay) => {
                     session.count(|r| r.restored += 1);
@@ -1118,6 +2284,7 @@ impl UnitShare {
     /// Lists a unit just restored from `entry` to be compiled again in the
     /// background, when rustc compiles it incrementally: it comes without
     /// its incremental cache, see [`cargo_rust_store::warm`].
+    #[tracing::instrument(skip_all)]
     fn list_warm(&self, entry: &Entry, rustc: &ProcessBuilder) {
         let session = &self.session;
         let Some(dir) = &session.warm_dir else {
@@ -1145,20 +2312,43 @@ impl UnitShare {
         if args.iter().enumerate().any(writes_elsewhere) {
             return;
         }
-        let mut incremental = false;
+        let mut incremental = None;
         let mut links = false;
         for (i, arg) in args.iter().enumerate() {
             let codegen = match arg.strip_prefix("-C") {
                 Some("") => args.get(i + 1).map(String::as_str),
                 other => other,
             };
-            incremental |= codegen.is_some_and(|c| c.starts_with("incremental="));
+            if let Some(dir) = codegen.and_then(|c| c.strip_prefix("incremental=")) {
+                incremental = Some(dir);
+            }
             // 只检查不生成代码的单元（check、clippy）不预热：再编一次也便宜
             links |= arg
                 .strip_prefix("--emit=")
                 .is_some_and(|kinds| kinds.split(',').any(|k| k == "link"));
         }
-        if !incremental || !links {
+        let (Some(incremental), true) = (incremental, links) else {
+            return;
+        };
+        // 指向库内 shared-incremental 桶的单元绝不排入后台 warm 队列：既无需预热，
+        // 也彻底杜绝旧版 v3 `cargo-rust warm` 无租约写入 v4 共享桶的跨版本竞态
+        let inc_path = Path::new(incremental);
+        if inc_path.starts_with(
+            session
+                .store
+                .root()
+                .join(cargo_rust_store::incremental::SHARED),
+        ) || cargo_rust_store::incremental::shared_store_root_of(inc_path).is_some()
+        {
+            return;
+        }
+        // 这个副本已经有这个 crate 的增量缓存（撤销、切分支后恢复的）就不预热：
+        // 下次编辑时 rustc 照样复用其中没变的部分，再编一遍只是和编辑抢 CPU
+        let crate_name = args
+            .iter()
+            .position(|a| a == "--crate-name")
+            .and_then(|i| args.get(i + 1));
+        if crate_name.is_some_and(|name| has_incremental_cache(inc_path, name)) {
             return;
         }
         let mut env: Vec<(String, Option<String>)> = session
@@ -1233,6 +2423,7 @@ impl UnitShare {
 
     /// Whether every input `entry` lists has the same content here, and
     /// every environment variable it read the same value.
+    #[tracing::instrument(skip_all)]
     fn verify(&self, entry: &Entry, rustc: &ProcessBuilder) -> Result<(), String> {
         let session = &self.session;
         let m = &entry.manifest;
@@ -1244,7 +2435,8 @@ impl UnitShare {
         for input in &m.inputs {
             let path = session.roots.denormalize_path(&input.path);
             let same = match &input.hash {
-                None => path.exists(),
+                // 只核存在的输入必须还在不可变目录里：旧规则下记的可能不是
+                None => path.exists() && session.is_immutable(&path),
                 Some(hex) => session
                     .hash(&path)
                     .is_some_and(|(key, _)| key.to_hex() == *hex),
@@ -1276,39 +2468,47 @@ impl UnitShare {
     /// Clones the files of `entry` into the output directory, checking each
     /// against the content hash the entry lists, so a damaged entry is
     /// never used.
+    #[tracing::instrument(skip_all)]
     fn restore_entry(&self, entry: &Entry) -> io::Result<Replay> {
         let session = &self.session;
         let m = &entry.manifest;
         let differs = |name: &str| io::Error::other(format!("`{name}` differs from its hash"));
+        let mut checked = BTreeMap::new();
         for (name, hex) in &m.files {
             if m.dep_info.as_deref() == Some(name.as_str()) {
                 continue;
             }
             let dst = self.out_dir.join(name);
+            let before = Stat::of(&entry.file(name))?;
             entry.restore_file(name, &dst)?;
             // 恢复出来的产物要比它依赖的产物新，否则下次构建会判过期
             filetime::set_file_mtime(&dst, FileTime::now())?;
-            // 读一遍克隆出来的字节核对哈希（不查内容索引），再记进索引，下游算键时不用再读
-            let stat = Stat::of(&dst)?;
-            let (key, hashed_at) = read_file(&dst, &stat)?;
-            if key.to_hex() != *hex {
-                return Err(differs(name));
+            // 核对过的哈希记进索引，下游算键时不用再读
+            let (key, hashed_at) = restored_key(entry, name, hex, &dst)?;
+            if Stat::of(&entry.file(name))? == before {
+                checked.insert(name.clone(), before);
             }
             session
                 .index
-                .lock()
+                .write()
                 .unwrap()
-                .remember(&dst, stat, key, hashed_at);
+                .remember(&dst, Stat::of(&dst)?, key, hashed_at);
         }
         if let Some(name) = &m.dep_info {
+            let before = Stat::of(&entry.file(name))?;
             let bytes = fs::read(entry.file(name))?;
             let listed = m.files.iter().find(|(n, _)| n == name).map(|(_, h)| h);
             if listed != Some(&hash_bytes(&bytes).to_hex()) {
                 return Err(differs(name));
             }
+            if Stat::of(&entry.file(name))? == before {
+                checked.insert(name.clone(), before);
+            }
             let text = String::from_utf8(bytes).map_err(io::Error::other)?;
             fs::write(self.out_dir.join(name), session.roots.denormalize(&text))?;
         }
+        // 旧条目没有 stat：这次核对过的记下来，下次不用重读
+        let _ = entry.save_stats(checked);
         let lines = |v: &[String]| v.iter().map(|l| session.roots.denormalize(l)).collect();
         Ok(Replay {
             stdout: lines(&m.stdout),
@@ -1317,34 +2517,74 @@ impl UnitShare {
     }
 }
 
+/// The content key of `dst`, just restored from output file `name` of
+/// `entry`, which lists `hex` for it, and when it was known: from the
+/// entry's stats when its stored copy did not change, which the restored
+/// clone holds the bytes of, otherwise by reading `dst`. Fails when `dst`
+/// differs from `hex`.
+fn restored_key(entry: &Entry, name: &str, hex: &str, dst: &Path) -> io::Result<(Key, i128)> {
+    if entry.unchanged(name) {
+        if let Some(key) = Key::from_hex(hex) {
+            // 晚于刚设的修改时间：内容索引只认修改之后才得出的哈希
+            return Ok((key, now_nanos()));
+        }
+    }
+    let (key, hashed_at) = read_file(dst, &Stat::of(dst)?)?;
+    if key.to_hex() != hex {
+        return Err(io::Error::other(format!("`{name}` differs from its hash")));
+    }
+    Ok((key, hashed_at))
+}
+
 /// Puts back the outputs a killed `cargo rust warm` left aside in one of
-/// the profile directories of this build, see [`cargo_rust_store::warm`].
-/// Called once cargo holds the locks of those directories, so no `warm` is
-/// between moving outputs aside and putting them back there, and before it
-/// checks which units are fresh. When they can be neither put back nor
-/// removed, the build stops: what rustc left must not be taken for fresh.
-/// Those of another profile are left to its builds, or to the next `warm`.
-pub fn recover_warm(build_runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
-    let bcx = build_runner.bcx;
-    let build = bcx.ws.build_dir().into_path_unlocked();
+/// the profile directories `dirs` of this build, see
+/// [`cargo_rust_store::warm`]. Called holding the locks of those
+/// directories, so no `warm` is between moving outputs aside and putting
+/// them back there, and before the units restored from a store that is gone
+/// are forgotten, so that those put back are forgotten too. Those of another
+/// profile are left to its builds, or to the next `warm`. When they can be
+/// neither put back nor removed, [`check_warm`] stops the build.
+fn recover_warm(build: &Path, dirs: &[String]) {
     let path = build.join("cargo-rust").join("warm-journal");
-    let Some(journal) = Journal::read(&path) else {
-        return Ok(());
+    let journal = match Journal::read(&path) {
+        Ok(Some(journal)) => journal,
+        Ok(None) => return,
+        // 读不出就不知道挪开了什么：不能往下判新鲜
+        Err(e) => {
+            *WARM_LEFT.lock().unwrap() = Some(format!(
+                "cargo-rust: cannot read `{}`, the journal of a background `cargo rust warm`: \
+                 {e}; remove the build directory and build again",
+                path.display()
+            ));
+            return;
+        }
     };
     let lock = Path::new(&journal.lock);
-    if !profile_dirs(bcx)
+    if !dirs
         .iter()
         .any(|d| build.join(d).join(".cargo-build-lock") == lock)
     {
-        return Ok(());
+        return;
     }
     // 放不回去就把这个单元的输出全删掉，让它重编
     if !journal.recover(&path) && !journal.discard(&path) {
-        anyhow::bail!(
+        *WARM_LEFT.lock().unwrap() = Some(format!(
             "cargo-rust: cannot put back, nor remove, the outputs a background \
              `cargo rust warm` moved aside in `{}`; remove that directory and build again",
             journal.out_dir.display()
-        );
+        ));
+    }
+}
+
+/// Why what a killed `warm` left could not be dealt with, if it could not.
+static WARM_LEFT: Mutex<Option<String>> = Mutex::new(None);
+
+/// Stops the build before cargo checks which units are fresh, when
+/// [`recover_warm`] could not put back or remove what a killed `warm` left:
+/// what rustc wrote must not be taken for fresh.
+pub fn check_warm(_build_runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
+    if let Some(msg) = WARM_LEFT.lock().unwrap().take() {
+        anyhow::bail!(msg);
     }
     Ok(())
 }
@@ -1359,6 +2599,101 @@ fn profile_dirs(bcx: &BuildContext<'_, '_>) -> Vec<String> {
         }
     }
     dirs
+}
+
+/// The object files rustc leaves beside what it compiles for an Apple
+/// target, `<crate>[-<hash>].<codegen unit>.<session>.rcgu.o`, one set per
+/// compilation: each names its own session, so they pile up. Programs
+/// linked with a library name the copies inside it (`lib.rlib(member.o)`)
+/// for debuggers, so those beside a library go; the debug info of a program
+/// or a dynamic library names those of its last compilation, so only older
+/// ones go.
+pub enum LooseObjects {
+    /// Beside a library: all of them, by prefix.
+    All(String),
+    /// Beside a linked crate: those of other sessions than the one that
+    /// compiled it last, by prefix.
+    Older(String),
+}
+
+/// What `unit` leaves beside its outputs, see [`LooseObjects`]. `None` when
+/// it leaves nothing, or the store is not used.
+pub fn loose_objects(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> CargoResult<Option<LooseObjects>> {
+    let apple = build_runner
+        .bcx
+        .target_data
+        .short_name(&unit.kind)
+        .contains("-apple-");
+    if !matches!(unit.mode, CompileMode::Build | CompileMode::Test)
+        || !apple
+        || Session::get(build_runner)?.is_none()
+    {
+        return Ok(None);
+    }
+    let name = unit.target.crate_name();
+    let prefix = match build_runner.files().metadata(unit).c_extra_filename() {
+        Some(extra) => format!("{name}-{extra}."),
+        None => format!("{name}."),
+    };
+    let library = unit.mode == CompileMode::Build
+        && unit
+            .target
+            .rustc_crate_types()
+            .iter()
+            .all(|t| matches!(t, CrateType::Lib | CrateType::Rlib));
+    Ok(Some(if library {
+        LooseObjects::All(prefix)
+    } else {
+        LooseObjects::Older(prefix)
+    }))
+}
+
+impl LooseObjects {
+    fn prefix(&self) -> &str {
+        match self {
+            LooseObjects::All(p) | LooseObjects::Older(p) => p,
+        }
+    }
+
+    /// The object files of the unit in `dir`, by name.
+    pub fn list(&self, dir: &Path) -> BTreeSet<String> {
+        let prefix = self.prefix();
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with(prefix) && n.ends_with(".rcgu.o"))
+            .collect()
+    }
+
+    /// Removes those of the object files in `dir` that go, once rustc
+    /// compiled the unit; `before` lists those there before it ran.
+    pub fn remove(&self, dir: &Path, before: &BTreeSet<String>) {
+        let now = self.list(dir);
+        let session = |n: &str| {
+            n.strip_suffix(".rcgu.o")?
+                .rsplit_once('.')
+                .map(|(_, s)| s.to_owned())
+        };
+        // 这次编出来的会话：只认这次新出现的名字；没有新名字就一个不删
+        let current: BTreeSet<String> = match self {
+            LooseObjects::All(_) => BTreeSet::new(),
+            LooseObjects::Older(_) => now.difference(before).filter_map(|n| session(n)).collect(),
+        };
+        if matches!(self, LooseObjects::Older(_)) && current.is_empty() {
+            return;
+        }
+        for name in &now {
+            if session(name).is_some_and(|s| current.contains(&s)) {
+                continue;
+            }
+            let _ = fs::remove_file(dir.join(name));
+        }
+    }
 }
 
 /// Marks the directory of `unit` used by this build, fresh or not:
@@ -1407,6 +2742,25 @@ impl Runner<'_> {
             replay.stdout.iter().try_for_each(|l| on_stdout_line(l))?;
             return replay.stderr.iter().try_for_each(|l| on_stderr_line(l));
         }
+        if let Some((local_dir, shared_dir, crate_name)) = &started.shared_inc {
+            let store_root = started.share.session.store.root();
+            return exec_with_shared_incremental(
+                store_root,
+                local_dir,
+                shared_dir,
+                crate_name,
+                cmd,
+                &mut |c, out, err| self.inner.exec(c, id, target, mode, out, err),
+                &mut |line| {
+                    started.stdout.borrow_mut().push(line.to_owned());
+                    on_stdout_line(line)
+                },
+                &mut |line| {
+                    started.stderr.borrow_mut().push(line.to_owned());
+                    on_stderr_line(line)
+                },
+            );
+        }
         self.inner.exec(
             cmd,
             id,
@@ -1424,16 +2778,254 @@ impl Runner<'_> {
     }
 }
 
+#[cfg(unix)]
+fn attach_lease_to_cmd(
+    cmd: &ProcessBuilder,
+    lease: &cargo_rust_store::incremental::SharedIncLease,
+) -> Option<ProcessBuilder> {
+    let fds = lease.try_clone_fds().ok()?;
+    let mut leased = cmd.clone();
+    leased.inherit_fds(fds);
+    Some(leased)
+}
+
+#[cfg(not(unix))]
+fn attach_lease_to_cmd(
+    _cmd: &ProcessBuilder,
+    _lease: &cargo_rust_store::incremental::SharedIncLease,
+) -> Option<ProcessBuilder> {
+    None
+}
+
+/// Runs `rustc` under the external shared incremental bucket lease,
+/// passing the lease descriptors to the spawned child on Unix via `pre_exec`
+/// so the lease stays held even if Cargo is killed. Forwards `--json=artifacts`
+/// notifications in real time while buffering diagnostics so a pre-downstream
+/// ICE or corrupted incremental session can heal once (exclusively clearing
+/// the crate's shared cache when idle, or falling back to `local_dir` without
+/// touching shared caches when busy).
+#[expect(clippy::too_many_arguments, reason = "shared incremental exec context")]
+fn exec_with_shared_incremental(
+    store_root: &Path,
+    local_dir: &Path,
+    shared_dir: &Path,
+    crate_name: &str,
+    cmd: &ProcessBuilder,
+    run_once: &mut dyn FnMut(
+        &ProcessBuilder,
+        &mut dyn FnMut(&str) -> CargoResult<()>,
+        &mut dyn FnMut(&str) -> CargoResult<()>,
+    ) -> CargoResult<()>,
+    emit_stdout: &mut dyn FnMut(&str) -> CargoResult<()>,
+    emit_stderr: &mut dyn FnMut(&str) -> CargoResult<()>,
+) -> CargoResult<()> {
+    let leased = cargo_rust_store::incremental::lock_shared_bucket_shared(store_root, shared_dir)
+        .ok()
+        .and_then(|lease| attach_lease_to_cmd(cmd, &lease).map(|c| (lease, c)));
+    let Some((lease, leased_cmd)) = leased else {
+        let private_cmd = seed::redirect_incremental(cmd, local_dir);
+        return run_once(&private_cmd, emit_stdout, emit_stderr);
+    };
+    let mut out_lines = Vec::new();
+    let mut err_lines = Vec::new();
+    let mut downstream_unblocked = false;
+    let first = run_once(
+        &leased_cmd,
+        &mut |line| {
+            out_lines.push(line.to_owned());
+            Ok(())
+        },
+        &mut |line| {
+            if let Some(blocks_retry) = parse_artifact_notification(line) {
+                if blocks_retry {
+                    downstream_unblocked = true;
+                }
+                return emit_stderr(line);
+            }
+            err_lines.push(line.to_owned());
+            Ok(())
+        },
+    );
+    // 先释放父进程持有的 cmd 克隆句柄与租约，再尝试拿独占桶锁清理；若有并发进程正在用同桶，
+    // 绝不删共享缓存，改回退到本副本私有增量目录重试
+    drop(leased_cmd);
+    drop(lease);
+    let res = if first.is_err() && !downstream_unblocked && looks_like_incremental_error(&err_lines)
+    {
+        match seed::clear_crate_cache(store_root, shared_dir, crate_name) {
+            seed::ClearResult::Cleared => {
+                debug!(
+                    "cargo-rust: cleared shared incremental cache for `{crate_name}` \
+                     after compiler failure; retrying once"
+                );
+                out_lines.clear();
+                err_lines.clear();
+                let retry_leased = cargo_rust_store::incremental::lock_shared_bucket_shared(
+                    store_root, shared_dir,
+                )
+                .ok()
+                .and_then(|l| attach_lease_to_cmd(cmd, &l).map(|c| (l, c)));
+                let (retry_lease, retry_cmd) = match retry_leased {
+                    Some((l, c)) => (Some(l), c),
+                    None => (None, seed::redirect_incremental(cmd, local_dir)),
+                };
+                let r = run_once(
+                    &retry_cmd,
+                    &mut |line| {
+                        out_lines.push(line.to_owned());
+                        Ok(())
+                    },
+                    &mut |line| {
+                        if parse_artifact_notification(line).is_some() {
+                            return emit_stderr(line);
+                        }
+                        err_lines.push(line.to_owned());
+                        Ok(())
+                    },
+                );
+                drop(retry_cmd);
+                drop(retry_lease);
+                r
+            }
+            seed::ClearResult::Busy => {
+                debug!(
+                    "cargo-rust: shared incremental bucket busy while healing \
+                     `{crate_name}`; retrying in private incremental dir"
+                );
+                out_lines.clear();
+                err_lines.clear();
+                let private_cmd = seed::redirect_incremental(cmd, local_dir);
+                run_once(
+                    &private_cmd,
+                    &mut |line| {
+                        out_lines.push(line.to_owned());
+                        Ok(())
+                    },
+                    &mut |line| {
+                        if parse_artifact_notification(line).is_some() {
+                            return emit_stderr(line);
+                        }
+                        err_lines.push(line.to_owned());
+                        Ok(())
+                    },
+                )
+            }
+            seed::ClearResult::Nothing => first,
+        }
+    } else {
+        first
+    };
+    for line in &out_lines {
+        emit_stdout(line)?;
+    }
+    for line in &err_lines {
+        emit_stderr(line)?;
+    }
+    res
+}
+
+/// Parses a `--json=artifacts` notification from `rustc`, matching Cargo's own
+/// `ArtifactNotification` schema. Returns `Some(blocks_retry)` for artifact
+/// messages, where `blocks_retry` is `true` only once an output that can
+/// unblock downstream or produce linked artifacts is emitted (not `dep-info`,
+/// which rustc emits before type-checking / ICE).
+fn parse_artifact_notification(line: &str) -> Option<bool> {
+    #[derive(Deserialize)]
+    struct ArtifactNotification<'a> {
+        #[serde(borrow)]
+        artifact: Cow<'a, str>,
+        #[serde(borrow)]
+        emit: Option<Cow<'a, str>>,
+    }
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let msg = serde_json::from_str::<ArtifactNotification<'_>>(trimmed).ok()?;
+    let blocks_retry = msg.artifact.ends_with(".rmeta") || msg.emit.as_deref() != Some("dep-info");
+    Some(blocks_retry)
+}
+
+/// Whether `rustc`'s stderr indicates an internal compiler error or a
+/// corrupted incremental compilation session where clearing the crate's shared
+/// incremental cache and retrying once can recover. Avoids matching ordinary
+/// diagnostics or CLI argument errors that merely mention words like `corrupt`.
+fn looks_like_incremental_error(stderr: &[String]) -> bool {
+    #[derive(Deserialize)]
+    struct JsonDiag<'a> {
+        #[serde(borrow)]
+        level: Option<Cow<'a, str>>,
+        #[serde(borrow)]
+        message: Option<Cow<'a, str>>,
+        code: Option<serde::de::IgnoredAny>,
+        spans: Option<Vec<serde::de::IgnoredAny>>,
+    }
+    // 严格按固定 rustc 增量加载失败前缀匹配，避免 `--cfg` 等回显任意用户输入触发误清
+    let starts_with_incremental_io = |text: &str| -> bool {
+        let lower = text.trim_start().to_ascii_lowercase();
+        lower.starts_with("failed to load dep-graph")
+            || lower.starts_with("could not load dep-graph")
+            || lower.starts_with("failed to load incremental")
+            || lower.starts_with("failed to read incremental")
+            || lower.starts_with("failed to create incremental")
+            || lower.starts_with("unable to verify incremental")
+            || lower.starts_with("corrupted incremental")
+    };
+    let matches_plain_ice = |text: &str| -> bool {
+        let lower = text.trim_start().to_ascii_lowercase();
+        lower.starts_with("error: internal compiler error:")
+            || lower.starts_with("thread 'rustc' panicked")
+            || lower.starts_with("query stack during panic:")
+            || lower.starts_with("end of query stack")
+            || lower.contains("we would appreciate a bug report")
+            || starts_with_incremental_io(text)
+    };
+    stderr.iter().any(|line| {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('{') {
+            if let Ok(diag) = serde_json::from_str::<JsonDiag<'_>>(trimmed) {
+                // 真实 ICE 的 JSON level 为 "error: internal compiler error"；
+                // 普通 "error"（含 compile_error! 与非法 --cfg 回显）绝不按子串误判
+                if diag.level.as_deref() == Some("error: internal compiler error") {
+                    return true;
+                }
+                let has_source_span = diag.spans.as_ref().is_some_and(|s| !s.is_empty());
+                if !has_source_span
+                    && diag.code.is_none()
+                    && diag
+                        .message
+                        .as_deref()
+                        .is_some_and(starts_with_incremental_io)
+                {
+                    return true;
+                }
+                return false;
+            }
+        }
+        matches_plain_ice(line)
+    })
+}
+
 impl Started {
     /// Whether the unit was restored from the store, so rustc does not run.
     pub fn restored(&self) -> bool {
         self.replay.is_some()
     }
 
+    /// Whether the unit was already downgraded to metadata-only `Check` inside
+    /// [`UnitShare::start`].
+    pub fn degraded_to_check(&self) -> bool {
+        self.degraded_to_check
+    }
+
     /// Stores the unit after rustc built it successfully. Never fails the
     /// build: a unit that cannot be stored is only compiled again elsewhere.
+    /// Input verification runs synchronously right after rustc exits; hashing,
+    /// path-binding scans, staging and publishing run on background workers so
+    /// downstream crates are not blocked.
+    #[tracing::instrument(skip_all)]
     pub fn finish(self, cwd: &Path) {
-        if self.restored() {
+        if self.restored() || self.degraded_to_check {
             return;
         }
         let session = Arc::clone(&self.share.session);
@@ -1442,58 +3034,55 @@ impl Started {
         let deps = self.deps.clone();
         let stdout = self.stdout.take();
         let stderr = self.stderr.take();
-        let reason = match self.publish(cwd, stdout, stderr) {
-            Ok(Ok((record, new))) => {
-                if new {
-                    session.count(|r| r.published += 1);
-                } else {
-                    session.count(|r| *r.not_published.entry("already stored").or_default() += 1);
-                }
-                session.record(&out_dir, record);
+        match self.prepare_publish(cwd, stdout, stderr) {
+            Ok(Ok(prepared)) => {
+                session.spawn_bg(move || prepared.run());
                 return;
             }
-            Ok(Err(reason)) => reason,
+            Ok(Err(reason)) => {
+                session.count(|r| *r.not_published.entry(reason).or_default() += 1);
+            }
             Err(e) => {
                 debug!("cargo-rust: cannot store a unit: {e}");
-                "error"
+                session.count(|r| *r.not_published.entry("error").or_default() += 1);
             }
-        };
-        session.count(|r| *r.not_published.entry(reason).or_default() += 1);
-        let outputs = outputs
-            .iter()
-            .filter_map(|(name, _)| {
-                Some((name.clone(), session.hash(&out_dir.join(name))?.0.to_hex()))
-            })
-            .collect();
+        }
+        // 不入库的单元也在后台补算产物哈希并记录，不拖慢下游调度
         let provenance = session.built_here();
-        session.record(
-            &out_dir,
-            UnitRecord {
-                outputs,
-                deps,
-                entry: None,
-                provenance,
-                origin: Origin::Compiled,
-            },
-        );
+        let bg_session = Arc::clone(&session);
+        session.spawn_bg(move || {
+            let outputs = outputs
+                .iter()
+                .filter_map(|(name, _)| {
+                    Some((
+                        name.clone(),
+                        bg_session.hash(&out_dir.join(name))?.0.to_hex(),
+                    ))
+                })
+                .collect();
+            bg_session.record(
+                &out_dir,
+                UnitRecord {
+                    outputs,
+                    deps,
+                    entry: None,
+                    provenance,
+                    origin: Origin::Compiled,
+                },
+            );
+        });
     }
 
-    /// Whether one of the unit's outputs holds `text`.
-    fn outputs_contain(&self, text: &str) -> bool {
-        let share = &self.share;
-        share.outputs.iter().any(|(name, _)| {
-            fs::read(share.out_dir.join(name))
-                .is_ok_and(|bytes| memchr::memmem::find(&bytes, text.as_bytes()).is_some())
-        })
-    }
-
-    /// The unit's record once stored, or why it is not stored.
-    fn publish(
+    /// Synchronously validates inputs against the pre-compile snapshot and
+    /// collects everything the background worker needs to stage, hash, scan
+    /// and publish the unit.
+    #[tracing::instrument(skip_all)]
+    fn prepare_publish(
         self,
         cwd: &Path,
         stdout: Vec<String>,
         stderr: Vec<String>,
-    ) -> CargoResult<Result<(UnitRecord, bool), &'static str>> {
+    ) -> CargoResult<Result<PreparedPublish, &'static str>> {
         let share = &self.share;
         let session = &share.session;
         let roots = &session.roots;
@@ -1551,73 +3140,251 @@ impl Started {
         }
 
         // 过程宏的 dylib 也带着自己的路径，但 rustc 按文件路径加载它，不必绑定
-        let mut bound = share
+        let bound = share
             .names_itself
             .then(|| roots.checkout().to_string_lossy().into_owned());
         let mut env = Vec::new();
+        let mut needles: Vec<String> = Vec::new();
         for (name, value) in &info.env {
-            // 读到的路径真写进了产物（`env!` 当字符串用），产物只对这个副本有效；
-            // 只在编译期拼 `include!` 路径用的不算，读到的文件已按内容核对
-            let binds = value
-                .as_deref()
-                .is_some_and(|v| roots.normalize(v) != v && self.outputs_contain(v));
-            if binds {
-                bound = Some(roots.checkout().to_string_lossy().into_owned());
+            if bound.is_none() {
+                if let Some(v) = value.as_deref() {
+                    if roots.normalize(v) != v && !needles.iter().any(|n| n == v) {
+                        needles.push(v.to_owned());
+                    }
+                }
             }
             env.push((name.clone(), value.as_deref().map(|v| roots.normalize(v))));
         }
 
-        let staging = session.store.stage()?;
-        let mut stored = Vec::new();
+        let mut output_stats = Vec::with_capacity(share.outputs.len());
         for (name, optional) in &share.outputs {
             let path = share.out_dir.join(name);
             if path.is_dir() {
                 // 目录形式的调试信息（.dSYM）这一版不入库
-                staging.discard();
                 return Ok(Err("debug info is a directory"));
             }
-            match session.hash(&path) {
-                Some((key, _)) => {
-                    staging.add_file(name, &path)?;
-                    stored.push((name.clone(), key.to_hex()));
+            match Stat::of(&path) {
+                Ok(stat) if stat.kind == Kind::File => {
+                    output_stats.push((name.clone(), stat));
                 }
                 // 调试信息只在开了 debuginfo 时才有
-                None if *optional => {}
-                None => {
-                    staging.discard();
-                    return Ok(Err("an output is missing"));
-                }
+                _ if *optional => {}
+                _ => return Ok(Err("an output is missing")),
             }
         }
+        let dep_info_text = roots.normalize(&paths::read(&dep_info_path)?);
+        Ok(Ok(PreparedPublish {
+            session: Arc::clone(session),
+            out_dir: share.out_dir.clone(),
+            dep_info_name: share.dep_info.clone(),
+            dep_info_text,
+            output_stats,
+            pre_key: self.pre_key,
+            deps: self.deps,
+            inputs,
+            env,
+            bound,
+            needles,
+            stdout,
+            stderr,
+            built_dep_sig: self.share.built_dep_sig,
+            _lock: self._lock,
+        }))
+    }
+}
+
+/// Everything needed to stage, hash, scan and publish a compiled unit on a
+/// background worker thread.
+struct PreparedPublish {
+    session: Arc<Session>,
+    out_dir: PathBuf,
+    dep_info_name: String,
+    dep_info_text: String,
+    output_stats: Vec<(String, Stat)>,
+    pre_key: Key,
+    deps: Vec<String>,
+    inputs: Vec<Input>,
+    env: Vec<(String, Option<String>)>,
+    bound: Option<String>,
+    needles: Vec<String>,
+    stdout: Vec<String>,
+    stderr: Vec<String>,
+    built_dep_sig: Option<Key>,
+    /// Held until publishing completes so concurrent builds waiting on this
+    /// unit see the published entry as soon as the lock drops.
+    _lock: Option<UnitLock>,
+}
+
+impl PreparedPublish {
+    fn run(self) {
+        let session = Arc::clone(&self.session);
+        let out_dir = self.out_dir.clone();
+        let deps = self.deps.clone();
+        let output_names: Vec<String> = self
+            .output_stats
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let reason = match self.publish() {
+            Ok(Ok((record, new))) => {
+                if new {
+                    session.count(|r| r.published += 1);
+                } else {
+                    session.count(|r| *r.not_published.entry("already stored").or_default() += 1);
+                }
+                session.record(&out_dir, record);
+                return;
+            }
+            Ok(Err(reason)) => reason,
+            Err(e) => {
+                debug!("cargo-rust: cannot store a unit: {e}");
+                "error"
+            }
+        };
+        session.count(|r| *r.not_published.entry(reason).or_default() += 1);
+        let outputs = output_names
+            .into_iter()
+            .filter_map(|name| {
+                let key = session.hash(&out_dir.join(&name))?.0.to_hex();
+                Some((name, key))
+            })
+            .collect();
+        let provenance = session.built_here();
+        session.record(
+            &out_dir,
+            UnitRecord {
+                outputs,
+                deps,
+                entry: None,
+                provenance,
+                origin: Origin::Compiled,
+            },
+        );
+    }
+
+    #[tracing::instrument(skip_all)]
+    fn publish(self) -> CargoResult<Result<(UnitRecord, bool), &'static str>> {
+        let session = &self.session;
+        let roots = &session.roots;
+        let staging = session.store.stage()?;
+        let mut bound = self.bound;
+        let finders: Vec<memchr::memmem::Finder<'_>> = self
+            .needles
+            .iter()
+            .map(|n| memchr::memmem::Finder::new(n.as_bytes()))
+            .collect();
+        let max_needle = self.needles.iter().map(String::len).max().unwrap_or(0);
+        let mut stored = Vec::with_capacity(self.output_stats.len() + 1);
+        for (name, before_stat) in &self.output_stats {
+            let src = self.out_dir.join(name);
+            if staging.add_file(name, &src).is_err() {
+                staging.discard();
+                return Ok(Err("an output is missing"));
+            }
+            // 拷贝期间目标文件若被外部改动则放弃入库，确保库内字节与编译结果一致
+            if Stat::of(&src).ok().as_ref() != Some(before_stat) {
+                staging.discard();
+                return Ok(Err("output changed while storing"));
+            }
+            let need_scan = bound.is_none() && max_needle > 0;
+            // 不需扫路径且下游已顺手算过哈希并写入索引时，直接零读盘复用
+            let key = if !need_scan {
+                if let Some(cached) = session.index.read().unwrap().cached(&src, before_stat) {
+                    cached
+                } else {
+                    let staged = staging.file(name);
+                    let hashed_at = now_nanos();
+                    let (key, _) = hash_file_with(&staged, 0, |_| false)?;
+                    session
+                        .index
+                        .write()
+                        .unwrap()
+                        .remember(&src, *before_stat, key, hashed_at);
+                    key
+                }
+            } else {
+                // 单遍流式读取 staging 文件：同时算 BLAKE3 并扫全部待检路径，命中即短路
+                let staged = staging.file(name);
+                let hashed_at = now_nanos();
+                let (key, matched) = hash_file_with(&staged, max_needle, |chunk| {
+                    finders.iter().any(|f| f.find(chunk).is_some())
+                })?;
+                if matched {
+                    bound = Some(roots.checkout().to_string_lossy().into_owned());
+                }
+                session
+                    .index
+                    .write()
+                    .unwrap()
+                    .remember(&src, *before_stat, key, hashed_at);
+                key
+            };
+            stored.push((name.clone(), key.to_hex()));
+        }
         let outputs = stored.clone();
-        let text = roots.normalize(&paths::read(&dep_info_path)?);
-        staging.add_bytes(&share.dep_info, text.as_bytes())?;
-        stored.push((share.dep_info.clone(), hash_bytes(text.as_bytes()).to_hex()));
+        staging.add_bytes(&self.dep_info_name, self.dep_info_text.as_bytes())?;
+        stored.push((
+            self.dep_info_name.clone(),
+            hash_bytes(self.dep_info_text.as_bytes()).to_hex(),
+        ));
 
         let lines = |v: Vec<String>| v.into_iter().map(|l| roots.normalize(&l)).collect();
         let manifest = Manifest {
             format: cargo_rust_store::FORMAT,
             pre_key: self.pre_key.to_hex(),
-            inputs,
-            env,
+            inputs: self.inputs,
+            env: self.env,
             bound,
             files: stored,
-            dep_info: Some(share.dep_info.clone()),
-            stdout: lines(stdout),
-            stderr: lines(stderr),
+            dep_info: Some(self.dep_info_name),
+            stdout: lines(self.stdout),
+            stderr: lines(self.stderr),
             provenance: session.built_here(),
         };
         let (dir, new) = session.store.publish(staging, &manifest)?;
+        if new {
+            session.stored(&dir);
+        }
+        if let Some(sig) = &self.built_dep_sig
+            && manifest.bound.is_none()
+            && let Some(rel) = session.store.relative(&dir)
+        {
+            let _ = session.store.record_built_dep(sig, &rel);
+        }
         debug!("cargo-rust: stored {} (new: {new})", dir.display());
         let record = UnitRecord {
             outputs,
-            deps: self.deps.clone(),
+            deps: self.deps,
             entry: Some(dir.to_string_lossy().into_owned()),
             provenance: manifest.provenance,
             origin: Origin::Compiled,
         };
         Ok(Ok((record, new)))
     }
+}
+
+/// Whether `dir`, rustc's incremental directory, holds a finished session
+/// of a crate named `name`.
+fn has_incremental_cache(dir: &Path, name: &str) -> bool {
+    let prefix = format!("{name}-");
+    let Ok(list) = fs::read_dir(dir) else {
+        return false;
+    };
+    list.flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(&prefix))
+        })
+        .filter_map(|e| fs::read_dir(e.path()).ok())
+        .flatten()
+        .flatten()
+        .any(|s| {
+            s.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("s-") && !n.ends_with("-working"))
+                && s.path().is_dir()
+        })
 }
 
 /// Whether `file` of a package may be read when compiling `target`: not
@@ -1653,6 +3420,7 @@ fn belongs_to(file: &Path, target: &Target, targets: &[Target]) -> bool {
 fn configured_store(
     gctx: &GlobalContext,
     ws_root: &Path,
+    build_dir: &Path,
     honor_off: bool,
 ) -> CargoResult<Option<(PathBuf, Config)>> {
     let switch = gctx.get_env_os("CARGO_RUST");
@@ -1671,8 +3439,12 @@ fn configured_store(
     }
     let dir = match &config.store {
         Some(dir) => dir.resolve_path(gctx),
-        None => match git_common_dir(ws_root) {
-            Some(git) => git.join("cargo-rust"),
+        None => match resolve_default_store(
+            Some(gctx.home().as_path_unlocked()),
+            build_dir,
+            git_common_dir(ws_root),
+        ) {
+            Some(dir) => dir,
             None => return Ok(None),
         },
     };
@@ -1721,12 +3493,13 @@ fn checkout_root(bcx: &BuildContext<'_, '_>) -> Option<PathBuf> {
 /// its exception.
 pub fn metadata_root(bcx: &BuildContext<'_, '_>) -> PathBuf {
     let ws_root = bcx.ws.root();
-    if let Some((ws, root)) = &*METADATA_ROOT.lock().unwrap() {
-        if ws == ws_root {
+    let build = bcx.ws.build_dir().into_path_unlocked();
+    if let Some((ws, cached_build, root)) = &*METADATA_ROOT.lock().unwrap() {
+        if ws == ws_root && *cached_build == build {
             return root.clone();
         }
     }
-    let store = match configured_store(bcx.gctx, ws_root, false) {
+    let store = match configured_store(bcx.gctx, ws_root, &build, false) {
         Ok(Some((dir, _))) if bcx.gctx.cli_unstable().build_dir_new_layout => Some(dir),
         _ => None,
     };
@@ -1735,11 +3508,11 @@ pub fn metadata_root(bcx: &BuildContext<'_, '_>) -> PathBuf {
     let root = store
         .and_then(|_| checkout_root(bcx))
         .unwrap_or_else(|| ws_root.to_path_buf());
-    *METADATA_ROOT.lock().unwrap() = Some((ws_root.to_path_buf(), root.clone()));
+    *METADATA_ROOT.lock().unwrap() = Some((ws_root.to_path_buf(), build, root.clone()));
     root
 }
 
-static METADATA_ROOT: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
+static METADATA_ROOT: Mutex<Option<(PathBuf, PathBuf, PathBuf)>> = Mutex::new(None);
 
 /// Adds the units of a restore log, see [`Session::record`], to `units`.
 /// Called holding the lock of the records, which writing a log takes too.
@@ -1790,6 +3563,8 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
         .unwrap_or_default();
     // 只动这次构建的档位、目标目录：别的档位可能正在并行构建，由它自己的构建来清
     let dirs = profile_dirs(bcx);
+    // 先放回预热挪开的产物，再清旧库恢复来的：放回来的也要一起核对
+    recover_warm(&build, &dirs);
     if let Some(store) = store_dir
         .filter(|d| d.exists())
         .and_then(|d| Store::open(d).ok())
@@ -1901,7 +3676,7 @@ fn forget_stale_restores(bcx: &BuildContext<'_, '_>, store_dir: Option<&Path>) {
 /// metadata of the build's units comes first.
 pub fn metadata_root_of(ws_root: &Path) -> PathBuf {
     match &*METADATA_ROOT.lock().unwrap() {
-        Some((ws, root)) if ws == ws_root => root.clone(),
+        Some((ws, _, root)) if ws == ws_root => root.clone(),
         _ => ws_root.to_path_buf(),
     }
 }
@@ -1909,7 +3684,8 @@ pub fn metadata_root_of(ws_root: &Path) -> PathBuf {
 /// Run at the end of `cargo clean`, which only removes this checkout's
 /// build directory: says the store was kept, and how to build from scratch.
 pub fn note_after_clean(ws: &Workspace<'_>, gctx: &GlobalContext) -> CargoResult<()> {
-    let Ok(Some((dir, _))) = configured_store(gctx, ws.root(), true) else {
+    let build = ws.build_dir().into_path_unlocked();
+    let Ok(Some((dir, _))) = configured_store(gctx, ws.root(), &build, true) else {
         return Ok(());
     };
     if !dir.exists() {
@@ -1920,41 +3696,6 @@ pub fn note_after_clean(ws: &Workspace<'_>, gctx: &GlobalContext) -> CargoResult
          to compile every unit here, or empty the store with `cargo rust clear`",
         dir.display()
     ))
-}
-
-/// The device number of the volume holding `dir`, for the store's
-/// registration of build directories; `None` where it is not known.
-#[cfg(unix)]
-fn volume_of(dir: &Path) -> Option<u64> {
-    Stat::of(dir).ok().map(|s| s.dev)
-}
-
-#[cfg(not(unix))]
-fn volume_of(_dir: &Path) -> Option<u64> {
-    None
-}
-
-/// Whether two existing directories are on the same volume.
-#[cfg(unix)]
-fn same_volume(a: &Path, b: &Path) -> bool {
-    match (Stat::of(a), Stat::of(b)) {
-        (Ok(a), Ok(b)) => a.dev == b.dev,
-        _ => false,
-    }
-}
-
-/// Whether two existing directories are on the same volume: here, under the
-/// same drive or share prefix; volumes mounted in folders are not told apart.
-#[cfg(not(unix))]
-fn same_volume(a: &Path, b: &Path) -> bool {
-    let prefix = |p: &Path| {
-        p.canonicalize().ok().and_then(|p| {
-            p.components()
-                .next()
-                .map(|c| c.as_os_str().to_ascii_lowercase())
-        })
-    };
-    matches!((prefix(a), prefix(b)), (Some(x), Some(y)) if x == y)
 }
 
 /// Every regular file below `dir`.
@@ -1974,33 +3715,6 @@ fn walk_files(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
-}
-
-/// The common `.git` directory of the repository holding `dir`, through the
-/// `commondir` of a linked worktree.
-fn git_common_dir(dir: &Path) -> Option<PathBuf> {
-    let (git_dir, _) = git_dirs(dir)?;
-    Some(git_dir)
-}
-
-/// The common git directory and the worktree's own git directory.
-fn git_dirs(dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    for ancestor in dir.ancestors() {
-        let dot_git = ancestor.join(".git");
-        let Ok(meta) = fs::metadata(&dot_git) else {
-            continue;
-        };
-        if meta.is_dir() {
-            return Some((dot_git.clone(), dot_git));
-        }
-        let text = fs::read_to_string(&dot_git).ok()?;
-        let own = ancestor.join(text.strip_prefix("gitdir:")?.trim());
-        let common = fs::read_to_string(own.join("commondir"))
-            .map(|c| own.join(c.trim()))
-            .unwrap_or_else(|_| own.join("../.."));
-        return Some((paths::normalize_path(&common), own));
-    }
-    None
 }
 
 /// The commit checked out in the worktree holding `dir`, read from its
@@ -2023,4 +3737,214 @@ fn git_head(dir: &Path) -> Option<String> {
         let (id, name) = line.split_once(' ')?;
         (name == reference).then(|| id.to_owned())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_cmd(inc: &Path) -> ProcessBuilder {
+        let mut p = ProcessBuilder::new("rustc");
+        p.arg("--crate-name").arg("demo");
+        p.arg("-C").arg(format!("incremental={}", inc.display()));
+        p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_inc_heals_once_after_dep_info_ice_and_skips_rmeta_or_ordinary_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store/v4");
+        let local = dir.path().join("local-inc");
+        fs::create_dir_all(&store).unwrap();
+        fs::create_dir_all(&local).unwrap();
+        let shared = cargo_rust_store::incremental::ensure_shared_dir(
+            &store,
+            "rustc1",
+            Path::new("debug/incremental"),
+        )
+        .unwrap();
+        let crate_dir = shared.join("demo-abc");
+        fs::create_dir_all(&crate_dir).unwrap();
+
+        // 1. dep-info 先发出后遇到真实 ICE：必须恰好重试 1 次，且清掉共享坏目录
+        let cmd = mk_cmd(&shared);
+        let mut calls = 0usize;
+        let res = exec_with_shared_incremental(
+            &store,
+            &local,
+            &shared,
+            "demo",
+            &cmd,
+            &mut |_c, _out, err| {
+                calls += 1;
+                err(r#"{"$message_type":"artifact","artifact":"demo.d","emit":"dep-info"}"#)?;
+                if calls == 1 {
+                    err("error: internal compiler error: broken dep-graph")?;
+                    anyhow::bail!("ice");
+                }
+                Ok(())
+            },
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+        );
+        assert!(res.is_ok());
+        assert_eq!(calls, 2);
+        assert!(!crate_dir.exists());
+
+        // 2. .rmeta 已经发出放行下游后才失败：绝不重试，也不删共享缓存
+        fs::create_dir_all(&crate_dir).unwrap();
+        let mut calls = 0usize;
+        let res = exec_with_shared_incremental(
+            &store,
+            &local,
+            &shared,
+            "demo",
+            &cmd,
+            &mut |_c, _out, err| {
+                calls += 1;
+                err(
+                    r#"{"$message_type":"artifact","artifact":"libdemo.rmeta","emit":"metadata"}"#,
+                )?;
+                err("error: internal compiler error: late")?;
+                anyhow::bail!("late ice");
+            },
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+        );
+        assert!(res.is_err());
+        assert_eq!(calls, 1);
+        assert!(crate_dir.exists());
+
+        // 3. 普通错误（corrupt、compile_error!、非法 --cfg 回显增量关键字）：绝不重试、绝不删缓存
+        for diag in [
+            r#"{"level":"error","message":"corrupt argument value","rendered":"error: corrupt argument value","spans":[]}"#,
+            r#"{"level":"error","message":"internal compiler error","rendered":"error: internal compiler error","spans":[{"file_name":"src/lib.rs"}]}"#,
+            r#"{"level":"error","message":"invalid `--cfg` argument: `foo=\"failed to load dep-graph\"`","spans":[]}"#,
+        ] {
+            let mut calls = 0usize;
+            let res = exec_with_shared_incremental(
+                &store,
+                &local,
+                &shared,
+                "demo",
+                &cmd,
+                &mut |_c, _out, err| {
+                    calls += 1;
+                    err(diag)?;
+                    anyhow::bail!("user error");
+                },
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            );
+            assert!(res.is_err());
+            assert_eq!(calls, 1);
+            assert!(crate_dir.exists());
+        }
+
+        // 4. 并发进程持有共享桶租约时遇 ICE：不删共享目录，自动切到私有增量目录重试 1 次
+        let peer_lease =
+            cargo_rust_store::incremental::lock_shared_bucket_shared(&store, &shared).unwrap();
+        let mut calls = 0usize;
+        let mut retry_used_local = false;
+        let res = exec_with_shared_incremental(
+            &store,
+            &local,
+            &shared,
+            "demo",
+            &cmd,
+            &mut |c, _out, err| {
+                calls += 1;
+                if calls == 1 {
+                    err("thread 'rustc' panicked at query")?;
+                    anyhow::bail!("ice");
+                }
+                let expected = format!("incremental={}", local.display());
+                retry_used_local = c.get_args().any(|a| a.to_str() == Some(expected.as_str()));
+                Ok(())
+            },
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+        );
+        drop(peer_lease);
+        assert!(res.is_ok());
+        assert_eq!(calls, 2);
+        assert!(retry_used_local);
+        assert!(crate_dir.exists());
+    }
+
+    #[test]
+    fn cranelift_flag_compatibility_check() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert!(flags_incompatible_with_cranelift(&s(&[
+            "-C",
+            "instrument-coverage"
+        ])));
+        assert!(flags_incompatible_with_cranelift(&s(&[
+            "-Cinstrument_coverage"
+        ])));
+        assert!(flags_incompatible_with_cranelift(&s(&["-Clto=thin"])));
+        assert!(flags_incompatible_with_cranelift(&s(&[
+            "-Cembed_bitcode=yes"
+        ])));
+        assert!(flags_incompatible_with_cranelift(&s(&[
+            "-Clinker_plugin_lto"
+        ])));
+        assert!(flags_incompatible_with_cranelift(&s(&[
+            "-gCinstrument-coverage"
+        ])));
+        assert!(flags_incompatible_with_cranelift(&s(&[
+            "-gC",
+            "instrument_coverage"
+        ])));
+        assert!(flags_incompatible_with_cranelift(&s(&[
+            "-OCembed-bitcode=yes"
+        ])));
+        assert!(!flags_incompatible_with_cranelift(&s(&[
+            "-Cembed-bitcode=no",
+            "-Cembed_bitcode=no",
+            "-Clto=off",
+            "-L/tmp/Cinstrument-coverage"
+        ])));
+    }
+
+    #[test]
+    fn check_fallback_plan_downgrades_build_invocation_and_removes_stale_rlib() {
+        let dir = tempfile::tempdir().unwrap();
+        let rlib = dir.path().join("libext_sdk-abc.rlib");
+        let rmeta = dir.path().join("libext_sdk-abc.rmeta");
+        fs::write(&rlib, b"stale-rlib").unwrap();
+        fs::write(&rmeta, b"existing-rmeta").unwrap();
+
+        let plan = CheckFallbackPlan {
+            non_check_outputs: vec![rlib.clone()],
+            own_no_embed_metadata: true,
+            nightly: false,
+            user_bootstrap: false,
+        };
+        let mut cmd = ProcessBuilder::new("rustc");
+        cmd.args(&[
+            "--crate-name",
+            "ext_sdk",
+            "--emit=dep-info,metadata,link",
+            "-Z",
+            "embed-metadata=no",
+            "-Z",
+            "allow-features=",
+            "-L",
+            "native=/empty",
+        ]);
+        cmd.env("RUSTC_BOOTSTRAP", "ext_sdk");
+
+        plan.apply(&mut cmd);
+
+        assert!(!rlib.exists(), "stale .rlib must be removed on downgrade");
+        assert!(rmeta.exists(), ".rmeta must remain untouched");
+        let args: Vec<&str> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert!(args.contains(&"--emit=dep-info,metadata"));
+        assert!(!args.contains(&"--emit=dep-info,metadata,link"));
+        assert!(!args.contains(&"embed-metadata=no"));
+        assert!(!args.contains(&"allow-features="));
+        assert_eq!(cmd.get_env("RUSTC_BOOTSTRAP"), None);
+    }
 }

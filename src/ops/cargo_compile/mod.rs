@@ -403,7 +403,12 @@ pub fn create_bcx<'a, 'gctx>(
         );
     }
 
-    let profiles = Profiles::new(ws, build_config.requested_profile)?;
+    let mut profiles = Profiles::new(ws, build_config.requested_profile)?;
+    crate::compiler::rust_share::reconcile_cranelift(
+        &target_data,
+        target_rustc_args.as_deref(),
+        &mut profiles,
+    );
     profiles.validate_packages(
         ws.profiles(),
         &mut gctx.shell(),
@@ -511,7 +516,7 @@ pub fn create_bcx<'a, 'gctx>(
             &targeted_root_units,
             &targeted_scrape_units,
             &std_roots,
-            build_config.intent,
+            build_config,
             &target_data,
             &profiles,
             interner,

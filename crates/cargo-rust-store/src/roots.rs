@@ -100,11 +100,10 @@ fn replace_prefix(s: &str, prefix: &str, with: &str) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn whole_prefixes_only() {
         let r = Roots::new(Path::new("/w/a"), Path::new("/w/a/target")).unwrap();

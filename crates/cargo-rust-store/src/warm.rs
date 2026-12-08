@@ -90,7 +90,7 @@ pub fn aside_name(name: &OsStr) -> OsString {
 
 /// The outputs of a unit moved aside while rustc runs again, written
 /// before they are moved (`<build-dir>/cargo-rust/warm-journal`).
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Journal {
     /// The lock held meanwhile.
     pub lock: String,
@@ -123,17 +123,23 @@ impl Journal {
         fs::rename(&tmp, path)
     }
 
-    pub fn read(path: &Path) -> Option<Journal> {
-        let text = fs::read_to_string(path).ok()?;
+    /// The journal at `path`; `None` when there is none, an error when it
+    /// cannot be read: then what `warm` moved aside is not known.
+    pub fn read(path: &Path) -> io::Result<Option<Journal>> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let mut lines = text.lines();
-        let lock = lines.next()?.to_owned();
-        let out_dir = PathBuf::from(lines.next()?);
-        let names = lines.map(OsString::from).collect();
-        Some(Journal {
-            lock,
-            out_dir,
-            names,
-        })
+        let (Some(lock), Some(out_dir)) = (lines.next(), lines.next()) else {
+            return Err(io::Error::other("journal without its lock and directory"));
+        };
+        Ok(Some(Journal {
+            lock: lock.to_owned(),
+            out_dir: PathBuf::from(out_dir),
+            names: lines.map(OsString::from).collect(),
+        }))
     }
 
     /// Puts back every output moved aside, over whatever is in its place,
@@ -144,34 +150,52 @@ impl Journal {
     /// once everything is back; `false` when something could not be put
     /// back, and the journal is kept to try again.
     pub fn recover(&self, path: &Path) -> bool {
-        let aside = |name: &OsString| self.out_dir.join(aside_name(name));
-        // 输出目录已经被清掉（cargo clean），或者一个都还没挪开（挪之前就被杀了）：
-        // rustc 没跑过，没什么可放回、可删的
-        if !self.out_dir.is_dir() || !self.names.iter().any(|n| aside(n).exists()) {
-            let _ = fs::remove_file(path);
-            return true;
-        }
-        let mut back = true;
-        for name in &self.names {
-            let moved = self.out_dir.join(aside_name(name));
-            if moved.exists() && fs::rename(&moved, self.out_dir.join(name)).is_err() {
-                back = false;
-            }
-        }
-        if !back {
+        // 读不出元数据不能当成不存在：那样会把 rustc 写的东西留下
+        let exists = |p: &Path| match fs::symlink_metadata(p) {
+            Ok(_) => Some(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        };
+        let Some(dir) = exists(&self.out_dir) else {
             return false;
-        }
-        if let Ok(entries) = fs::read_dir(&self.out_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let is_file = entry.file_type().is_ok_and(|t| t.is_file());
-                if is_file && !self.names.contains(&name) {
-                    let _ = fs::remove_file(entry.path());
+        };
+        let mut moved = Vec::new();
+        if dir {
+            for name in &self.names {
+                match exists(&self.out_dir.join(aside_name(name))) {
+                    Some(true) => moved.push(name),
+                    Some(false) => {}
+                    None => return false,
                 }
             }
         }
-        let _ = fs::remove_file(path);
-        true
+        // 输出目录已经被清掉（cargo clean），或者一个都还没挪开（挪之前就被杀了）：
+        // rustc 没跑过，没什么可放回、可删的
+        if moved.is_empty() {
+            return fs::remove_file(path).is_ok();
+        }
+        for name in moved {
+            let aside = self.out_dir.join(aside_name(name));
+            if fs::rename(&aside, self.out_dir.join(name)).is_err() {
+                return false;
+            }
+        }
+        let Ok(entries) = fs::read_dir(&self.out_dir) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            if !is_dir
+                && !self.names.contains(&entry.file_name())
+                && fs::remove_file(entry.path()).is_err()
+            {
+                return false;
+            }
+        }
+        fs::remove_file(path).is_ok()
     }
 
     /// When [`Journal::recover`] fails: removes every file of the output
@@ -278,7 +302,11 @@ mod tests {
             names: vec!["liba.rlib".into(), "liba.rmeta".into(), "a".into()],
         };
         journal.write(&journal_path).unwrap();
-        assert_eq!(Journal::read(&journal_path).unwrap(), journal);
+        assert_eq!(Journal::read(&journal_path).unwrap(), Some(journal.clone()));
+        // 没有日志和读不出日志要分开：读不出时不知道挪开了什么
+        assert_eq!(Journal::read(&dir.path().join("none")).unwrap(), None);
+        fs::write(dir.path().join("short"), "/b/.cargo-build-lock\n").unwrap();
+        assert!(Journal::read(&dir.path().join("short")).is_err());
         // 中断时：rlib 挪开后 rustc 写了半个，rmeta 挪开后没写，a 还没挪；rustc 另写了 dep-info
         fs::write(out.join(format!("liba.rlib{ASIDE}")), b"restored").unwrap();
         fs::write(out.join("liba.rlib"), b"half").unwrap();

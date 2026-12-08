@@ -1,0 +1,172 @@
+# cargo-rust
+
+[English](README.md) · 简体中文 · [日本語](README.ja.md)
+
+**同一个项目的所有副本，每个 crate 只编一次的 Cargo。**
+
+git worktree、克隆、一组编程代理各自干活的副本：用 Cargo 时，每个副本都从头编一遍，每份产物各存一份。cargo-rust 加了一个各副本共用的编译结果库（store）。一个副本只编别的副本没用同样输入编过的部分，其余从库里恢复；恢复用的是文件克隆，不额外占硬盘（APFS、Btrfs、XFS）。
+
+项目不用改。每个副本照旧有自己的 `target` 目录，`--target-dir` 和工具链都不变，稳定版 Rust 1.95 及以上即可使用。
+
+![同一提交的 5 个 worktree：编译时间与硬盘占用](crates/cargo-rust-tools/bench/results/worktrees.svg)
+
+## 优化了什么
+
+实测数字来自下文[实测结果](#实测结果)。「默认」指刚装好时的状态；所有开关写在 `.cargo/config.toml` 的 `[cargo-rust]` 表里。
+
+| 优化 | 做什么 | 效果 | 默认 |
+|---|---|---|---|
+| **共享编译结果库** | 按输入（源码、依赖的产物、编译参数、环境变量、工具链）给每个编译单元算键，产物在库里只存一份，克隆到每个要用的副本 | 别处编过的提交，新开 worktree：90 秒 → 10–17 秒。5 个 worktree：43.1 GB → 7.7–17.1 GB | 开 |
+| **共享构建脚本的运行结果** | 把 build script 打印的内容和写进 `OUT_DIR` 的文件（含它编出的 C 代码）存进库 | 依赖的构建脚本只跑一次，不再每个副本各跑一次 | 注册表和 git 依赖默认开；自己的包列进 `build-scripts` 才开 |
+| **共享增量缓存**（`share-incremental`） | 各副本编工作区 crate 时直接用库里的 rustc 增量缓存，不再各建一份 | 新 worktree 里第一次改代码：43.8 秒 → 13.7 秒 | 随 `fast-dev` 开；限 Unix、rustc 1.100 及以上 |
+| **后台预热**（`warm-incremental`） | 增量缓存没法共享时，在后台以低优先级把恢复来的 crate 再编一遍，给本副本生成自己的缓存 | 预热完后第一次改代码走增量：22 个 crate 的工作区里 54 秒 → 6.8 秒 | 增量缓存不共享时开；Windows 上暂不支持 |
+| **撤销、切回旧分支** | 别的副本还在用的版本直接恢复；`keep-for-undo` 另外保留本副本之前的构建 | 撤销两处改动：12.0 秒 → 3.2 秒；开 `keep-for-undo` 是 1.2 秒，多占约 3.5 GB | 开；`keep-for-undo` 默认关 |
+| **`check`、`clippy`、`doc` 复用 `build`**（`check-reuse-build`） | `cargo build` 已编好的第三方库，直接给 `cargo check`、`cargo clippy`、`cargo doc` 和 rust-analyzer 用 | 依赖不用再检查一遍 | 开 |
+| **所有项目共用一个库** | `$CARGO_HOME` 所在卷上的项目共用 `$CARGO_HOME/cargo-rust/store` | 同一个依赖、同样的参数，所有项目只编一次 | 开 |
+| **并发构建只编一次** | 多个副本同时要编同一个单元时，一个编，其余等它编完直接恢复 | 多个代理同时构建，同一个单元不会被编好几遍 | 开 |
+| **精简调试信息**（`lean-dev`） | `dev` 档里工作区成员只留行号表，依赖不带调试信息；显式写了 `debug` 的以你的为准 | 开发构建更小，写盘、链接、入库都更少 | 随 `fast-dev` 开；只作用于 `dev` 档 |
+| **不重复存元数据**（`no-embed-metadata`） | `dev` 档里 `.rlib` 不再内嵌一份 `.rmeta` | 每个库都省硬盘和读写 | 随 `fast-dev` 开；只作用于 `dev` 档 |
+| **Cranelift**（`cranelift`） | nightly 且装了 `rustc-codegen-cranelift-preview` 时，`dev` 档的工作区成员用 Cranelift 生成代码，依赖仍用 LLVM | 自己的 crate 代码生成更快 | 随 `fast-dev` 开，条件满足才生效 |
+| **并行前端**（`parallel-frontend`） | 给 rustc 加 `-Zthreads=N` | 大 crate 可能更快；但产物可能每次不一样，缓存命中会变少 | 关 |
+| **自动清理** | 改代码途经的版本在构建完立即删；库上限 50 GiB；硬盘快满时清掉闲置副本占用的条目；修剪各副本的构建目录；macOS 上删掉 rustc 留在库旁边的目标文件 | 6 个 worktree 做完下文全部操作：16.2 GB，清理后 10.2 GB；Cargo 是 51.6 GB | 开 |
+
+`fast-dev = false` 关掉它统管的四项，只用稳定版 rustc 选项，调试信息按你的 profile 来。要发出去的发布构建（默认是 `dist` 档，见 `private-profiles`）从不读写共享库。
+
+## 实测结果
+
+在 [nsh](https://github.com/longbridge/nsh)（提交 `33b1b50`）上测：`nsh-cli` 的 dev 构建，762 个编译单元。机器是 Apple M4 Pro，14 核、48 GB；全部用 Rust 1.100.0，每组各用一个 Cargo home，同一台机器各跑一轮。硬盘按卷上减少的可用空间算，克隆只算一次。
+
+- **Cargo**：原版 1.100.0。
+- **cargo-rust，仅稳定选项**：只用稳定版 rustc 选项，调试信息按 profile，相当于 `fast-dev = false`。
+- **cargo-rust，共享 + 精简**：开 `share-incremental` 和精简调试信息（工作区 crate 只留行号表，依赖不带调试信息）。从 `v1.100.0-cr.5` 起这两项默认就开。
+
+这几轮用的是 cargo-rust `2cd73f020`。之后各副本改为直接使用库里的共享增量缓存（不再各拷一份），`fast-dev` 也改成默认开；基准还没有重测。
+
+同一提交的 5 个新 worktree，依次构建：
+
+| worktree | Cargo | cargo-rust，仅稳定选项 | cargo-rust，共享 + 精简 |
+|---|---:|---:|---:|
+| 1 | 90.5 秒 | 81.0 秒 | 83.2 秒 |
+| 2 | 90.1 秒 | 16.5 秒 | 9.9 秒 |
+| 3 | 90.0 秒 | 17.3 秒 | 9.7 秒 |
+| 4 | 89.7 秒 | 17.8 秒 | 9.7 秒 |
+| 5 | 89.5 秒 | 19.5 秒 | 9.8 秒 |
+| **合计** | **449.8 秒** | **152.1 秒** | **122.3 秒** |
+| **硬盘** | **43.1 GB** | **17.1 GB** | **7.7 GB** |
+
+![每个 worktree 的构建时间](crates/cargo-rust-tools/bench/results/builds.svg)
+
+接着在这些副本里干活（改代码取三次的中位数）：
+
+| 操作 | Cargo | cargo-rust，仅稳定选项 | cargo-rust，共享 + 精简 |
+|---|---:|---:|---:|
+| 改一个 crate（`nsh-core`） | 12.0 秒 | 11.2 秒 | 11.8 秒 |
+| 再改一次 | 11.9 秒 | 11.0 秒 | 11.6 秒 |
+| 撤销这两次改动 | 12.0 秒 | 3.2 秒 | 3.2 秒 |
+| 两个 worktree 同时改它，都编完 | 19.1 秒 | 16.7 秒 | 18.4 秒 |
+| 第 6 个 worktree 首次构建 | 87.7 秒 | 18.2 秒 | 10.7 秒 |
+| 建好马上改一处 | 11.9 秒 | 43.8 秒 | 13.7 秒 |
+| 后台工作结束后再改 | 11.6 秒 | 10.9 秒 | 12.4 秒 |
+| 什么都没改再构建 | 0.4 秒 | 0.4 秒 | 0.4 秒 |
+| 硬盘：6 个 worktree 做完以上全部 | 51.6 GB | 25.2 GB | 16.2 GB |
+| 同上，清理后 | 51.6 GB | 25.2 GB | 10.2 GB |
+
+![改代码、撤销、新 worktree](crates/cargo-rust-tools/bench/results/edits.svg)
+
+数字是怎么来的：
+
+- **后面几个 worktree。** cargo-rust 恢复了另外 761 个单元，包括构建脚本的运行结果和它们编的 C 代码。`nsh-cli` 把自己的路径编进了产物（`env!("CARGO_MANIFEST_DIR")`），所以两者都要在每个 worktree 里编它。crate 不往产物里写自己路径的项目，可以全部恢复。
+- **新 worktree 里第一次改代码。** rustc 只在命令行和生成缓存时一致才复用增量缓存，而稳定版去掉副本路径的办法（`--remap-path-prefix`）本身就带着副本路径。只用稳定选项时，恢复来的 crate 在新 worktree 里没有缓存，要等后台预热生成（这里 13 个 crate 约 110 秒）；在那之前改代码，涉及的 crate 要整编，就是那 43.8 秒。`share-incremental` 改用不稳定选项 `-Zremap-cwd-prefix=.` 编工作区 crate：只对正在编的那个 crate 设 `RUSTC_BOOTSTRAP`，并用 `-Zallow-features=` 关住所有特性门，各副本共用它的缓存。rustc 认不认这样的缓存，每个 rustc 版本试一次：1.100 认，1.95 不认，不认时退回稳定选项。
+- **撤销。** 别的副本还在用的直接恢复，只有本副本能用的（这里是 `nsh-cli`）重编。Cargo 要把改动涉及的全部重编。
+- **两个 worktree 同时编**，各在自己的 `target` 里。两边要同一个单元时，一边编，另一边恢复。
+- **硬盘。** 每个单元的每个版本在库里只存一份，克隆到用它的副本。「共享 + 精简」清理后的数字，是 `cargo rust gc` 收回闲置 10 分钟的增量缓存之后量的。
+
+## 和原版 Cargo 对比
+
+| | Cargo | cargo-rust |
+|---|---|---|
+| 别处编过的提交，新开 worktree | 全部重编 | 恢复；只编把自己路径写进产物的 crate |
+| 你自己的 crate | 每个 worktree 各编一份 | 共享，带构建脚本的也行 |
+| 依赖的构建脚本 | 每个 `target` 各跑一次 | 跑一次；每次恢复都核对它读过的东西 |
+| 自己包的构建脚本 | 每个 `target` 各跑一次 | 列出的包共享 |
+| 跨项目共享依赖 | 不共享 | 同一卷上的所有项目共享 |
+| `check` / `clippy` / `doc` | 各自编依赖 | 复用 build 的依赖；条目核对不过时退回普通检查 |
+| 产物放哪 | `./target` | Cargo 原来放哪就放哪；库和它们在同一卷 |
+| 凭什么判断能复用 | 文件修改时间 | rustc 和构建脚本报告的全部输入的内容，每次恢复都重新核对（256 位 BLAKE3） |
+| 新 worktree 的增量缓存 | 第一次改代码时生成 | 共享（只对正在编的 crate 设 `RUSTC_BOOTSTRAP`，特性门关住）；共享不了的在后台预热 |
+| dev 构建的调试信息 | 按 profile | 精简；`fast-dev = false` 按你的 profile |
+| 撤销改动 | 重编 | 只编把自己路径写进产物的；开 `keep-for-undo` 这部分也能恢复 |
+| macOS 上 rustc 留下的目标文件 | 越堆越多 | 库旁边的会删；程序旁边只留最后一次编译的 |
+| 清理 | 不清 | 自动，上限 50 GiB，硬盘快满时加紧清；在用副本要用的不删 |
+| 并发构建 | 各编各的 | 同一个单元一个编、其余恢复 |
+| 编了什么、为什么编 | — | `cargo rust why` |
+| 每个副本占多少硬盘 | — | `cargo rust usage` |
+| 更新 | rustup | 每天，从本仓库的发布拉取，校验 SSH 签名；可固定版本或关闭 |
+| 跟上游 | — | 跟进 Cargo 每个稳定版，以 Cargo 自己的测试集为门槛 |
+
+## 安装
+
+从[发布页](https://github.com/sunflowerfa/cargo-rust/releases)（macOS arm64、Linux x86_64、Windows x86_64）下载对应平台的压缩包，解开后运行
+
+```sh
+./cargo-rust install --from .
+```
+
+或者自己编：
+
+```sh
+cargo build --release -p cargo -p cargo-rust-tools
+target/release/cargo-rust install --from target/release
+```
+
+`install` 把 rustup 的 `cargo` 代理挪到一边（只改名：这个代理就是 rustup 本身），在原位置放一个启动器。启动器按 rustup 的规则选工具链（`cargo +toolchain`、`RUSTUP_TOOLCHAIN`、`rust-toolchain.toml`），再用那个工具链的 rustc 运行 cargo-rust；Rust 1.95 以前的工具链运行它自带的 Cargo。`rustup self update` 会把代理放回去，所以 `install` 会关掉 rustup 的自动自更新，并在 macOS 和 Linux 上装一个守护（LaunchAgent 或 systemd 用户路径单元，`$CARGO_HOME/bin` 有变化时触发；`--no-guard` 可跳过），把启动器放回原位。`cargo rust uninstall` 删掉守护，一切复原。
+
+`cargo rust update` 在 SSH 签名和校验和都通过后安装最新发布。cargo-rust 每天也会在后台自己查一次。`CARGO_RUST_UPDATE=0`，或在 `$CARGO_HOME/config.toml` 的 `[cargo-rust]` 里写 `update = false` 或某个版本号（`update = "v1.100.0-cr.5"`），可以关掉或固定版本。
+
+## 使用
+
+项目不用改。在 `$CARGO_HOME` 所在的卷上，所有项目共用 `$CARGO_HOME/cargo-rust/store`；在别的卷上，git 仓库用自己的 `.git/cargo-rust`。要让别的卷上的几个仓库共用一个库，在它们上层的 `.cargo/config.toml` 里指定：
+
+```toml
+[cargo-rust]
+store = "/path/on/the/same/volume"
+build-scripts = ["my-sys"]   # 构建脚本运行结果可以共享的自己的包
+max-size = "40GB"            # 库的上限，默认 50 GiB
+```
+
+| | |
+|---|---|
+| `cargo rust status` | 装的版本、守护状态、这里用的库 |
+| `cargo rust why` | 上次构建哪些单元是编的而不是恢复的，原因是什么 |
+| `cargo rust usage` | 库的大小，以及每个使用它的副本的大小 |
+| `cargo rust sources <程序>` | 链接进这个程序的单元各是在哪编的 |
+| `cargo rust gc` | 马上清理库（平时会自动运行）；`-n` 只列出会删什么 |
+| `CARGO_RUST=0 cargo …` | 这次构建不用库 |
+| `CARGO_RUST=stock cargo …` | 运行工具链自带的 Cargo |
+
+全部选项、构建脚本的规则、清理和增量缓存的细节、完整的限制清单，见 [crates/cargo-rust-tools/README.md](crates/cargo-rust-tools/README.md)（英文）。
+
+### 一台机器上跑多个代理
+
+每次构建都会占满所有核。多个代理同时构建时，给每个会话设 `CARGO_BUILD_JOBS` = 核数 ÷ 同时构建数。在 12 核、16 GB 的机器上同时从头编 3 份 Cargo，每份 4 个任务比每份 12 个少用 9.6% 的时间（只测了一轮，两边都没用到交换空间）。
+
+## 工作原理
+
+给一个单元运行 rustc 之前，cargo-rust 用这些内容给它算键：去掉副本路径后的 rustc 命令行、源码内容、依赖产物的内容、环境变量和工具链。库里有这个键的构建时，先拿这次构建时 rustc 报告的每个输入和本副本逐一核对，再把产物克隆进来、逐个核对哈希，然后回放 rustc 的输出信息。没有就编，编译期间输入没变才存进库。副本路径一律写成相对路径（`--remap-path-prefix`，构建脚本编的 C 代码用 `-ffile-prefix-map`）；产物里仍带着副本路径的单元，只在那个副本里恢复。构建脚本的运行结果也这样存，连同它打印的内容和写进 `OUT_DIR` 的文件。库和键的实现在 [crates/cargo-rust-store](crates/cargo-rust-store)。
+
+## 跟随上游 Cargo
+
+cargo-rust 就是 Cargo，新增的代码放在单独的文件里；改到的 Cargo 原有文件只差几十行。定时工作流在 Cargo 每个稳定版（`rust-1.N.0`）发布后合并进来，跑 Cargo 和 cargo-rust 两套测试，都过了就发布。每周还会试合一次 Cargo 的 `master`，提前看到冲突。历史只合并，不改写。
+
+## 限制
+
+- 把自己路径编进产物的 crate，每个副本都要编。
+- 共享增量缓存要求 Unix，且 rustc 认这样的缓存（1.100 认，1.95 不认）。其他情况下，恢复来的 crate 要等后台预热完才在本副本有增量缓存；Windows 上暂不预热。
+- 自己包的构建脚本，没列进 `build-scripts` 的每个副本都跑。脚本没声明就读的东西不在核对范围内，所以读过脚本再把包列进去。
+- 库必须和构建目录在同一个卷上，否则关闭共享并给出警告。
+
+完整清单见[这里](crates/cargo-rust-tools/README.md#limits)。
+
+## 许可证
+
+和 Cargo 一样：MIT 或 Apache-2.0，见 [LICENSE-MIT](LICENSE-MIT)、[LICENSE-APACHE](LICENSE-APACHE) 和 [LICENSE-THIRD-PARTY](LICENSE-THIRD-PARTY)。cargo-rust 是 [rust-lang/cargo](https://github.com/rust-lang/cargo) 的分支；Cargo 本身的用法见 [The Cargo Book](https://doc.rust-lang.org/cargo/)。

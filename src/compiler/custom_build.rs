@@ -601,7 +601,7 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
 
         // And now finally, run the build command itself!
         let timestamp = paths::set_invocation_time(&run_files.root)?;
-        let shared = share.take().and_then(|s| s.start(&cmd));
+        let mut shared = share.take().and_then(|s| s.start(&mut cmd));
         let restored = shared.as_ref().and_then(|s| s.restored().cloned());
         if restored.is_none() {
             state.running(&cmd);
@@ -613,7 +613,9 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
             if let Some(restored) = restored {
                 return Ok(restored);
             }
-            cmd.exec_with_streaming(
+            super::rust_share::exec_script(
+                &mut shared,
+                &mut cmd,
                 &mut |stdout| {
                     if let Some(error) = stdout.strip_prefix(CARGO_ERROR_SYNTAX) {
                         log_messages_in_case_of_panic.push((Severity::Error, error.to_owned()));
@@ -635,7 +637,6 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
                     }
                     Ok(())
                 },
-                true,
             )
             .with_context(|| {
                 let mut build_error_context =

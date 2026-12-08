@@ -68,7 +68,10 @@ impl Stop {
     }
 }
 
-pub fn warm(build: &Path) -> Result<()> {
+/// Warms the units listed in `build`; with the store they were restored
+/// from, `store`, the objects of their caches that other build directories
+/// using it hold the same are made clones of theirs.
+pub fn warm(build: &Path, store: Option<&Path>) -> Result<()> {
     // Windows 上被强杀的 warm 不会让 rustc 拿着锁：不预热，也不重放旧清单
     if cfg!(not(unix)) {
         return Ok(());
@@ -109,7 +112,7 @@ pub fn warm(build: &Path) -> Result<()> {
                 continue;
             }
             let done = match WarmUnit::read(&taken) {
-                Some(unit) => warm_unit(&unit, &journal, &stop),
+                Some(unit) => warm_unit(&unit, &journal, &stop, build, store, since),
                 None => Done::Skipped,
             };
             if let Done::Stopped = done {
@@ -126,7 +129,14 @@ pub fn warm(build: &Path) -> Result<()> {
     Ok(())
 }
 
-fn warm_unit(unit: &WarmUnit, journal_path: &Path, stop: &Stop) -> Done {
+fn warm_unit(
+    unit: &WarmUnit,
+    journal_path: &Path,
+    stop: &Stop,
+    build: &Path,
+    store: Option<&Path>,
+    since: SystemTime,
+) -> Done {
     let Some(out_dir) = unit.out_dir() else {
         return Done::Skipped;
     };
@@ -149,6 +159,30 @@ fn warm_unit(unit: &WarmUnit, journal_path: &Path, stop: &Stop) -> Done {
     let Some(names) = files_in(&out_dir) else {
         return Done::Skipped;
     };
+    // 无论是否传入 --store，都直接从任务本身的 -C incremental 路径判定是否落入
+    // shared-incremental 桶，强制持有外部共享租约并经 pre_exec 继承给 rustc 子进程
+    let _shared_lease = if let Some(inc_dir) = incremental_dir(&unit.args) {
+        let mentions_shared = inc_dir
+            .components()
+            .any(|c| c.as_os_str() == std::ffi::OsStr::new(cargo_rust_store::incremental::SHARED))
+            || store.is_some_and(|s| {
+                inc_dir.starts_with(s.join(cargo_rust_store::incremental::SHARED))
+            });
+        if mentions_shared {
+            let Some(owner_store) = cargo_rust_store::incremental::shared_store_root_of(&inc_dir)
+            else {
+                return Done::Skipped;
+            };
+            match cargo_rust_store::incremental::lock_shared_bucket_shared(&owner_store, &inc_dir) {
+                Ok(lease) => Some(lease),
+                Err(_) => return Done::Skipped,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let journal = Journal {
         lock: unit.lock.clone(),
         out_dir: out_dir.clone(),
@@ -163,7 +197,14 @@ fn warm_unit(unit: &WarmUnit, journal_path: &Path, stop: &Stop) -> Done {
             return Done::Skipped;
         }
     }
-    let done = match run(unit, stop, &build_lock) {
+    let witness = journal_path.with_file_name("warm.witness");
+    let ran = run(unit, stop, &build_lock, &witness, _shared_lease.as_ref());
+    // rustc 跑过就可能写了缓存（链接前就写好了，叫停也一样）：说不清的单元的保护期从这时
+    // 算，被叫停、过了几天才续上的也盖住。拿着构建锁做，和构建取锁的先后一样
+    if !matches!(ran, Ran::NotRun) {
+        refresh_unknown(build);
+    }
+    let done = match ran {
         Ran::NotRun => Done::Skipped,
         Ran::Finished => Done::Warmed,
         Ran::Stopped => Done::Stopped,
@@ -173,8 +214,167 @@ fn warm_unit(unit: &WarmUnit, journal_path: &Path, stop: &Stop) -> Done {
     };
     // 放不回去就留着日志，下一次构建开始前接着放
     journal.recover(journal_path);
+    if let (Done::Warmed, Some(store)) = (&done, store) {
+        share_objects(unit, build, store, since);
+    }
     drop(build_lock);
     done
+}
+
+/// [`cargo_rust_store::incremental::refresh_unknown`] now, holding the lock
+/// builds hold to write it. Neither that lock nor its directory is made: a
+/// build directory just cleaned is left so.
+fn refresh_unknown(build: &Path) {
+    let Ok(lock) = fs::OpenOptions::new()
+        .write(true)
+        .open(build.join("cargo-rust/units.lock"))
+    else {
+        return;
+    };
+    if lock.lock().is_ok() {
+        let _ = cargo_rust_store::incremental::refresh_unknown(
+            build,
+            cargo_rust_store::incremental::now(),
+        );
+    }
+}
+
+/// Makes the objects of the incremental cache rustc just wrote for `unit`
+/// clones of the same objects in the caches of the other build directories
+/// registered in `store`: about half of a cache, the rest (its dependency
+/// graph and query results) naming this checkout. Each is compared whole,
+/// then its clone compared again, then renamed in place: a rustc reading the
+/// cache meanwhile reads either file, the same.
+fn share_objects(unit: &WarmUnit, build: &Path, store: &Path, since: SystemTime) {
+    let Some(cache) = incremental_dir(&unit.args) else {
+        return;
+    };
+    let Some(crate_name) = arg_after(&unit.args, "--crate-name") else {
+        return;
+    };
+    let Ok(rel) = cache.strip_prefix(build) else {
+        return;
+    };
+    let others: Vec<PathBuf> = fs::read_dir(store.join("checkouts"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|f| cargo_rust_store::CheckoutUse::read(&f.path()))
+        .map(|u| PathBuf::from(u.build_dir))
+        .filter(|b| b != build && b.is_dir())
+        .collect();
+    let Ok(crates) = fs::read_dir(&cache) else {
+        return;
+    };
+    for dir in crates.flatten() {
+        let name = dir.file_name();
+        if !name
+            .to_string_lossy()
+            .starts_with(&format!("{crate_name}-"))
+        {
+            continue;
+        }
+        // 这次刚写的会话目录才是预热出来的
+        let Some(ours) = session_dir(&dir.path()).filter(|(_, t)| *t >= since) else {
+            continue;
+        };
+        for other in &others {
+            let Some((theirs, _)) = session_dir(&other.join(rel).join(&name)) else {
+                continue;
+            };
+            clone_same_objects(&ours.0, &theirs);
+        }
+    }
+}
+
+/// `-C incremental=<dir>` of a rustc invocation.
+fn incremental_dir(args: &[String]) -> Option<PathBuf> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let value = match a.as_str() {
+            "-C" | "--codegen" => it.next().map(String::as_str),
+            a => a.strip_prefix("-C"),
+        };
+        if let Some(dir) = value.and_then(|v| v.strip_prefix("incremental=")) {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    None
+}
+
+fn arg_after<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    let i = args.iter().position(|a| a == name)?;
+    args.get(i + 1).map(String::as_str)
+}
+
+/// The newest finished session of an incremental cache of a crate, and
+/// when it was written.
+fn session_dir(crate_dir: &Path) -> Option<(PathBuf, SystemTime)> {
+    fs::read_dir(crate_dir)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            // 还在写的会话以 -working 结尾
+            n.starts_with("s-") && !n.ends_with("-working") && e.path().is_dir()
+        })
+        .filter_map(|e| Some((e.path(), e.metadata().ok()?.modified().ok()?)))
+        .max_by_key(|(_, t)| *t)
+}
+
+fn clone_same_objects(ours: &Path, theirs: &Path) {
+    let Ok(files) = fs::read_dir(ours) else {
+        return;
+    };
+    for file in files.flatten() {
+        let path = file.path();
+        if path.extension().is_none_or(|e| e != "o") {
+            continue;
+        }
+        let other = theirs.join(file.file_name());
+        let same_size = match (fs::metadata(&path), fs::metadata(&other)) {
+            (Ok(a), Ok(b)) => a.len() == b.len() && a.ino_or_none() != b.ino_or_none(),
+            _ => false,
+        };
+        if !same_size {
+            continue;
+        }
+        let Ok(key) = cargo_rust_store::hash_file(&path) else {
+            continue;
+        };
+        if cargo_rust_store::hash_file(&other).ok() != Some(key) {
+            continue;
+        }
+        let tmp = path.with_extension("o.cargo-rust-tmp");
+        let _ = fs::remove_file(&tmp);
+        // 复制出来再核一次：那边的文件可能刚好被换掉
+        let cloned = fs::copy(&other, &tmp).is_ok()
+            && cargo_rust_store::hash_file(&tmp).ok() == Some(key)
+            && fs::rename(&tmp, &path).is_ok();
+        if !cloned {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// The inode of a file where there are inodes, to skip a file that already
+/// is the other.
+trait InoOrNone {
+    fn ino_or_none(&self) -> Option<u64>;
+}
+
+impl InoOrNone for fs::Metadata {
+    #[cfg(unix)]
+    fn ino_or_none(&self) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        Some(self.ino())
+    }
+
+    #[cfg(not(unix))]
+    fn ino_or_none(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// How a rustc run by `warm` ended.
@@ -190,8 +390,16 @@ enum Ran {
 
 /// Runs rustc. It inherits the lock of the build directory: if `warm` is
 /// killed, the lock is held until rustc and what it started end too, and
-/// only then can a build put the outputs back.
-fn run(unit: &WarmUnit, stop: &Stop, build_lock: &fs::File) -> Ran {
+/// only then can a build put the outputs back. It also inherits, alone, a
+/// lock on `witness`, which tells when every process it started is gone,
+/// without naming them by process or group ids that may be used again.
+fn run(
+    unit: &WarmUnit,
+    stop: &Stop,
+    build_lock: &fs::File,
+    witness: &Path,
+    shared_lease: Option<&cargo_rust_store::incremental::SharedIncLease>,
+) -> Ran {
     let mut rustc = Command::new(&unit.program);
     rustc.args(&unit.args);
     for name in JOBSERVER_ENV {
@@ -209,32 +417,93 @@ fn run(unit: &WarmUnit, stop: &Stop, build_lock: &fs::File) -> Ran {
     #[cfg(unix)]
     {
         // 自成一个进程组：叫停时连同它起的链接器一起停下
+        use std::os::fd::AsRawFd as _;
         use std::os::unix::process::CommandExt;
         rustc.process_group(0);
         if inherit(build_lock).is_err() {
             return Ran::NotRun;
         }
+        if let Some(lease) = shared_lease {
+            let Ok(fds) = lease.try_clone_fds() else {
+                return Ran::NotRun;
+            };
+            // 由 Command 的 pre_exec 闭包直接持有 Arc<OwnedFd> 直到子进程启动完毕
+            // SAFETY: async-signal-safe fcntl(F_SETFD, 0) in child only so rustc inherits
+            // the shared incremental lease even if warm is killed.
+            unsafe {
+                rustc.pre_exec(move || {
+                    for fd in &fds {
+                        if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
     }
     #[cfg(not(unix))]
-    let _ = build_lock;
-    let Ok(mut child) = rustc
+    let _ = (build_lock, shared_lease);
+    // 见证锁：新开一份只给子进程继承，父进程这边启动后就关掉；
+    // 之后另开一份能锁上，就说明 rustc 起的进程全都退出了
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(witness);
+    let Ok(held) = held else {
+        return Ran::NotRun;
+    };
+    if held.try_lock().is_err() {
+        return Ran::NotRun;
+    }
+    #[cfg(unix)]
+    if inherit(&held).is_err() {
+        return Ran::NotRun;
+    }
+    let spawned = rustc
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-    else {
+        .spawn();
+    drop(held);
+    let Ok(mut child) = spawned else {
         return Ran::NotRun;
     };
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return Ran::Finished,
+            // rustc 自己退出了（也可能是异常退出），已经回收：不再按组号发信号，
+            // 只等它起的进程都退出
+            Ok(Some(_)) => {
+                return if all_gone(witness) {
+                    Ran::Finished
+                } else {
+                    Ran::Unsure
+                };
+            }
             Ok(None) => {}
             Err(_) => return Ran::Unsure,
         }
         if stop.wait(Duration::from_millis(100)) {
-            return stop_all(&mut child);
+            return end_group(&mut child, witness);
         }
     }
+}
+
+/// Whether every process rustc started is gone, waiting up to five seconds:
+/// whether the lock on `witness` they inherited can be taken.
+fn all_gone(witness: &Path) -> bool {
+    for _ in 0..100 {
+        let free = fs::OpenOptions::new()
+            .write(true)
+            .open(witness)
+            .is_ok_and(|f| f.try_lock().is_ok());
+        if free {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
 }
 
 /// Lets the processes started from now on keep `file` open, and so the
@@ -255,37 +524,27 @@ fn inherit(file: &fs::File) -> std::io::Result<()> {
     }
 }
 
-/// Stops rustc and what it started: [`Ran::Stopped`] once the whole
-/// process group is known to be gone.
+/// Stops rustc and what it started: [`Ran::Stopped`] once they are known
+/// to be gone, see [`all_gone`].
 #[cfg(unix)]
-fn stop_all(child: &mut Child) -> Ran {
+fn end_group(child: &mut Child, witness: &Path) -> Ran {
+    // 还没回收 rustc：它的进程号和组号都还占着，发信号不会落到别的进程上
     let _ = child.kill();
-    let Ok(group) = i32::try_from(child.id()) else {
-        return Ran::Unsure;
-    };
-    // SAFETY: libc calls signalling the process group made for rustc.
-    unsafe {
-        libc::killpg(group, libc::SIGKILL);
-    }
-    if child.wait().is_err() {
-        return Ran::Unsure;
-    }
-    // 等整组都退出：链接器这类子进程退出前还拿着输出文件
-    for _ in 0..100 {
-        // SAFETY: as above; signal 0 only checks the group exists.
-        if unsafe { libc::killpg(group, 0) } != 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                return Ran::Stopped;
-            }
-            return Ran::Unsure;
+    if let Ok(group) = i32::try_from(child.id()) {
+        // SAFETY: a libc call signalling the process group made for rustc,
+        // whose leader is not reaped yet.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
-    Ran::Unsure
+    if child.wait().is_err() || !all_gone(witness) {
+        return Ran::Unsure;
+    }
+    Ran::Stopped
 }
 
 #[cfg(not(unix))]
-fn stop_all(child: &mut Child) -> Ran {
+fn end_group(child: &mut Child, _witness: &Path) -> Ran {
     match child.wait() {
         Ok(_) => Ran::Stopped,
         Err(_) => Ran::Unsure,
@@ -314,7 +573,7 @@ fn files_in(dir: &Path) -> Option<Vec<std::ffi::OsString>> {
 /// lock it held. The journal is read again once the lock is held: a build
 /// may have put the outputs back, and compiled the unit, meanwhile.
 fn recover(path: &Path) {
-    let Some(first) = Journal::read(path) else {
+    let Ok(Some(first)) = Journal::read(path) else {
         return;
     };
     let Ok(build_lock) = fs::OpenOptions::new().write(true).open(&first.lock) else {
@@ -323,7 +582,7 @@ fn recover(path: &Path) {
     if build_lock.lock().is_err() {
         return;
     }
-    if let Some(journal) = Journal::read(path).filter(|j| j.lock == first.lock) {
+    if let Ok(Some(journal)) = Journal::read(path).map(|j| j.filter(|j| j.lock == first.lock)) {
         journal.recover(path);
     }
 }
@@ -331,6 +590,45 @@ fn recover(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn objects_the_same_in_another_cache_become_its_clones() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (ours, theirs) = (dir.path().join("a"), dir.path().join("b"));
+        fs::create_dir_all(&ours).unwrap();
+        fs::create_dir_all(&theirs).unwrap();
+        for (name, a, b) in [
+            ("same.o", "x", "x"),
+            ("other.o", "x", "y"),
+            ("dep-graph.bin", "x", "x"),
+        ] {
+            fs::write(ours.join(name), a).unwrap();
+            fs::write(theirs.join(name), b).unwrap();
+        }
+        let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+        let before = [
+            ino(&ours.join("same.o")),
+            ino(&ours.join("other.o")),
+            ino(&ours.join("dep-graph.bin")),
+        ];
+        clone_same_objects(&ours, &theirs);
+        // 只换内容相同的 .o；换上来的是新文件，内容不变
+        assert_ne!(ino(&ours.join("same.o")), before[0]);
+        assert_eq!(fs::read_to_string(ours.join("same.o")).unwrap(), "x");
+        assert_eq!(ino(&ours.join("other.o")), before[1]);
+        assert_eq!(ino(&ours.join("dep-graph.bin")), before[2]);
+        assert!(!ours.join("same.o.cargo-rust-tmp").exists());
+        assert_eq!(
+            incremental_dir(&["-C".into(), "incremental=/b/inc".into()]),
+            Some(PathBuf::from("/b/inc"))
+        );
+        assert_eq!(
+            incremental_dir(&["-Cincremental=/b/inc".into()]),
+            Some(PathBuf::from("/b/inc"))
+        );
+    }
 
     #[test]
     fn a_directory_left_aside_is_not_warmed_again() {

@@ -5,11 +5,13 @@
 //!   units/<ab>/<pre-key>/
 //!     entries/<entry-key>/manifest.json
 //!     entries/<entry-key>/files/<output files>
+//!     entries/<entry-key>/stats.json   what the output files were checked as
 //!     inputs.json      files seen as inputs under this pre-key
 //!     lock             held while a unit with this pre-key compiles
 //!   tmp/               entries being written
 //! ```
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::hash::Key;
 use crate::manifest::Manifest;
+use crate::stat::Stat;
+
+/// The stats of the output files of an entry when they were known to hold
+/// the content its manifest lists.
+const STATS: &str = "stats.json";
 
 /// Entries of a pre-key looked at, newest first. More than this many
 /// versions of one unit are rarely worth verifying one by one.
@@ -31,6 +38,9 @@ pub struct Store {
 pub struct Entry {
     pub dir: PathBuf,
     pub manifest: Manifest,
+    /// The stats of its files when they were known to hold the content the
+    /// manifest lists, by name: a file with the same stat still does.
+    pub stats: BTreeMap<String, Stat>,
 }
 
 /// An entry being written, in `tmp/`.
@@ -178,6 +188,15 @@ impl Store {
             fs::rename(&target, &aside.dir)?;
             aside.discard();
         }
+        // 文件已只读，之后它们的 stat 不再变：恢复时 stat 没变就不用重读核对
+        let mut stats = BTreeMap::new();
+        for (name, _) in &manifest.files {
+            stats.insert(
+                name.clone(),
+                Stat::of(&staging.dir.join("files").join(name))?,
+            );
+        }
+        write_stats(&staging.dir, &stats)?;
         let manifest_path = staging.dir.join("manifest.json");
         fs::write(&manifest_path, serde_json::to_vec_pretty(manifest)?)?;
         make_read_only(&manifest_path)?;
@@ -259,6 +278,69 @@ impl Store {
             waited,
         })
     }
+
+    /// Records that a third-party `Build` unit identified by `sig` has a
+    /// confirmed store entry at `entry_rel` (relative to `self.root()`), so
+    /// subsequent `cargo check` / `clippy` / `doc` runs can safely reuse it.
+    pub fn record_built_dep(&self, sig: &Key, entry_rel: &str) -> io::Result<()> {
+        if !entry_rel.starts_with("units/") || entry_rel.contains("..") {
+            return Ok(());
+        }
+        let dir = self.root.join("built-deps");
+        fs::create_dir_all(&dir)?;
+        let hex = sig.to_hex();
+        let path = dir.join(&hex);
+        let tmp = dir.join(format!(".{hex}.{}.tmp", std::process::id()));
+        fs::write(&tmp, entry_rel.as_bytes())?;
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Whether a confirmed `Build` entry for `sig` currently exists in this
+    /// store (verifying the referenced `units/.../manifest.json` is still on
+    /// disk so GC'd or cleared entries fall back to cold `Check`).
+    pub fn has_built_dep(&self, sig: &Key) -> bool {
+        let path = self.root.join("built-deps").join(sig.to_hex());
+        let Ok(rel) = fs::read_to_string(&path) else {
+            return false;
+        };
+        let rel = rel.trim();
+        if !rel.starts_with("units/") || rel.contains("..") {
+            return false;
+        }
+        self.root.join(rel).join("manifest.json").is_file()
+    }
+
+    /// Removes stale `built-deps/` markers whose referenced store entry is no
+    /// longer present.
+    pub fn clean_stale_built_deps(&self) {
+        let dir = self.root.join("built-deps");
+        let Ok(list) = fs::read_dir(&dir) else {
+            return;
+        };
+        for item in list.flatten() {
+            let path = item.path();
+            if item
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with('.'))
+            {
+                continue;
+            }
+            let alive = fs::read_to_string(&path).is_ok_and(|rel| {
+                let rel = rel.trim();
+                rel.starts_with("units/")
+                    && !rel.contains("..")
+                    && self.root.join(rel).join("manifest.json").is_file()
+            });
+            if !alive {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 fn read_id(path: &Path) -> io::Result<String> {
@@ -275,17 +357,43 @@ impl Entry {
         let in_place = manifest.format == crate::FORMAT
             && name(Some(dir))? == manifest.entry_key().to_hex()
             && name(dir.parent().and_then(Path::parent))? == manifest.pre_key;
+        // 记不下或读不出的 stat 只是让恢复时重读核对
+        let stats = fs::read(dir.join(STATS))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         in_place.then(|| Entry {
             dir: dir.to_path_buf(),
             manifest,
+            stats,
         })
     }
 
     /// Whether every file of the entry has the content its manifest lists.
     pub fn intact(&self) -> bool {
         self.manifest.files.iter().all(|(name, hex)| {
-            crate::hash::hash_file(&self.file(name)).is_ok_and(|key| key.to_hex() == *hex)
+            self.unchanged(name)
+                || crate::hash::hash_file(&self.file(name)).is_ok_and(|key| key.to_hex() == *hex)
         })
+    }
+
+    /// Whether output file `name` has the stat it had when it was known to
+    /// hold the content the manifest lists, and so still holds it: what
+    /// changes a file changes its stat (its inode change time at least).
+    pub fn unchanged(&self, name: &str) -> bool {
+        self.stats
+            .get(name)
+            .is_some_and(|s| Stat::of(&self.file(name)).is_ok_and(|now| now == *s))
+    }
+
+    /// Records `stats`, of files read and found to hold the content the
+    /// manifest lists, for an entry stored without them; others' stats
+    /// are left as they are.
+    pub fn save_stats(&self, stats: BTreeMap<String, Stat>) -> io::Result<()> {
+        if !self.stats.is_empty() || stats.is_empty() {
+            return Ok(());
+        }
+        write_stats(&self.dir, &stats)
     }
 
     /// The stored copy of output file `name`.
@@ -311,6 +419,11 @@ impl Entry {
 }
 
 impl Staging {
+    /// Path of the staged copy of output file `name`.
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.dir.join("files").join(name)
+    }
+
     /// Stores a copy of `src` as output file `name`.
     pub fn add_file(&self, name: &str, src: &Path) -> io::Result<()> {
         let dst = self.dir.join("files").join(name);
@@ -334,6 +447,14 @@ impl Staging {
     pub fn discard(self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Writes `stats` as the [`STATS`] of the entry in `dir`, replacing it at
+/// once.
+fn write_stats(dir: &Path, stats: &BTreeMap<String, Stat>) -> io::Result<()> {
+    let tmp = dir.join(format!("{STATS}.{}", std::process::id()));
+    fs::write(&tmp, serde_json::to_vec(stats)?)?;
+    fs::rename(&tmp, dir.join(STATS))
 }
 
 fn make_read_only(path: &Path) -> io::Result<()> {
@@ -399,16 +520,23 @@ mod tests {
         let m = manifest(&pk, "aa");
         let (entry_dir, new) = store.publish(staging, &m).unwrap();
         assert!(new);
-        let entry = Entry {
-            dir: entry_dir,
-            manifest: m.clone(),
-        };
+        let entry = Entry::load(&entry_dir).unwrap();
         assert!(
             fs::metadata(entry.file("libx.rlib"))
                 .unwrap()
                 .permissions()
                 .readonly()
         );
+        // 入库时记下了 stat：没动过的文件不用重读就知道没坏
+        assert!(entry.unchanged("libx.rlib"));
+        // 没有 stat 的旧条目：核对过后补记
+        fs::rename(entry.dir.join(STATS), dir.path().join("stats.aside")).unwrap();
+        let old = Entry::load(&entry_dir).unwrap();
+        assert!(!old.unchanged("libx.rlib") && old.intact());
+        let stat = Stat::of(&old.file("libx.rlib")).unwrap();
+        old.save_stats([("libx.rlib".to_owned(), stat)].into())
+            .unwrap();
+        assert!(Entry::load(&entry_dir).unwrap().unchanged("libx.rlib"));
 
         // 同一输入再入库一次：已经有了
         let staging = store.stage().unwrap();
@@ -417,6 +545,7 @@ mod tests {
         // 库里那份被改坏了：换成这次的
         make_writable(&entry.file("libx.rlib")).unwrap();
         fs::write(entry.file("libx.rlib"), "damaged").unwrap();
+        assert!(!entry.unchanged("libx.rlib"));
         assert!(!entry.intact());
         let staging = store.stage().unwrap();
         staging.add_file("libx.rlib", &src).unwrap();
@@ -521,5 +650,27 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         drop(first);
         assert!(waiter.join().unwrap());
+    }
+
+    #[test]
+    fn built_dep_markers_track_live_entries_and_clean_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let sig = KeyHasher::new("t").str("ext-dep").finish();
+        assert!(!store.has_built_dep(&sig));
+
+        let entry_rel = "units/ab/deadbeef/entries/0123";
+        let entry_dir = store.root().join(entry_rel);
+        fs::create_dir_all(&entry_dir).unwrap();
+        fs::write(entry_dir.join("manifest.json"), b"{}").unwrap();
+
+        store.record_built_dep(&sig, entry_rel).unwrap();
+        assert!(store.has_built_dep(&sig));
+
+        // 模拟 GC 删除该条目：立即失效并能被 clean_stale_built_deps 清理
+        fs::remove_dir_all(&entry_dir).unwrap();
+        assert!(!store.has_built_dep(&sig));
+        store.clean_stale_built_deps();
+        assert!(!store.root().join("built-deps").join(sig.to_hex()).exists());
     }
 }

@@ -270,6 +270,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.0",
+ "rayon-core",
 ]
 
 [[package]]
@@ -527,6 +528,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "filetime",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -538,10 +540,14 @@ version = "0.1.0"
 dependencies = [
  "cargo-rust-store",
  "filetime",
+ "flate2",
  "home 0.5.12",
  "libc",
+ "rustc-stable-hash",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
+ "tar",
  "tempfile",
  "toml",
 ]

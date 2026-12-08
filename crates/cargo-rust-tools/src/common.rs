@@ -47,3 +47,24 @@ impl Layout {
 pub fn exe(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
+
+/// Embedded byte marker identifying `cargo-rust-launcher` binaries across
+/// upgrades so `install` and `guard-run` never mistake an older launcher for
+/// the rustup proxy.
+pub const LAUNCHER_MARKER: &[u8] = b"\0CARGO_RUST_LAUNCHER_V1\0";
+
+/// Legacy unique diagnostic string emitted by earlier `cargo-rust-launcher`
+/// builds predating [`LAUNCHER_MARKER`].
+const LEGACY_LAUNCHER_SIGNATURE: &[u8] = b"cargo-rust launcher: cannot run";
+
+/// Returns `true` if `bytes` contain the signature of any version of
+/// `cargo-rust-launcher`.
+#[allow(dead_code, reason = "used by cargo-rust, not by the launcher itself")]
+pub fn is_cargo_rust_launcher_bytes(bytes: &[u8]) -> bool {
+    contains_subslice(bytes, LAUNCHER_MARKER) || contains_subslice(bytes, LEGACY_LAUNCHER_SIGNATURE)
+}
+
+#[allow(dead_code, reason = "used by cargo-rust, not by the launcher itself")]
+pub fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
