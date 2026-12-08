@@ -1386,26 +1386,15 @@ pub(super) fn spelled(dirs: &[&Path]) -> Vec<String> {
 }
 
 /// The content key of the build script program at `path`, as the key of
-/// its run holds it. On Windows the linker writes the time of linking into
-/// the PE header, and the checksum with it: the same program linked in two
-/// checkouts differs in those two fields only, which are left out.
+/// its run holds it. On Windows, without what the linker writes anew each
+/// time it links (see [`super::pe`]), so the same program linked in two
+/// checkouts has one key.
 fn program_key(session: &Session, path: &Path) -> Option<Key> {
     if !cfg!(windows) {
         return Some(session.hash(path)?.0);
     }
     let mut bytes = fs::read(path).ok()?;
-    let at = |b: &[u8], i: usize| -> Option<usize> {
-        Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?) as usize)
-    };
-    if bytes.starts_with(b"MZ") {
-        let pe = at(&bytes, 0x3c)?;
-        if bytes.get(pe..pe + 4) == Some(b"PE\0\0".as_slice()) {
-            // COFF 头的 TimeDateStamp 在 PE 签名后 8 字节；可选头从签名后 24 字节开始，CheckSum 在其中第 64 字节
-            for field in [pe + 8, pe + 24 + 64] {
-                bytes.get_mut(field..field + 4)?.fill(0);
-            }
-        }
-    }
+    super::pe::clear_link_stamps(&mut bytes);
     Some(hash_bytes(&bytes))
 }
 

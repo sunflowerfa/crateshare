@@ -50,6 +50,7 @@ use crate::util::{CargoResult, GlobalContext, StableHasher};
 use crate::workspace::profiles::{Profile, ProfileRoot, Profiles};
 use crate::workspace::{PackageId, Target, Workspace};
 
+mod pe;
 mod script;
 mod seed;
 pub use script::{ScriptPlan, exec_script};

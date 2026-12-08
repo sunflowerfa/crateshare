@@ -666,6 +666,50 @@ fn build_script_runs_check_the_files_of_the_package() {
     assert_eq!(run(&b, "debug"), "extra\n");
 }
 
+/// Where the build script programs of `a` and `b` differ, byte by byte: the
+/// same program linked in two checkouts should differ only where the run
+/// keys leave it out.
+fn programs_differ(a: &Project, b: &Project) -> String {
+    let programs = |p: &Project| {
+        let mut found = Vec::new();
+        let mut stack = vec![p.root().join("target")];
+        while let Some(dir) = stack.pop() {
+            for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = e.path();
+                let name = e.file_name().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if name.starts_with("build_script_build")
+                    && matches!(
+                        path.extension().and_then(|x| x.to_str()),
+                        None | Some("exe")
+                    )
+                {
+                    let rel = path.strip_prefix(p.root()).unwrap().to_path_buf();
+                    found.push((rel, fs::read(&path).unwrap()));
+                }
+            }
+        }
+        found.sort();
+        found
+    };
+    let mut out = String::new();
+    for ((rel, x), (_, y)) in programs(a).into_iter().zip(programs(b)) {
+        let at: Vec<String> = (0..x.len().max(y.len()))
+            .filter(|&i| x.get(i) != y.get(i))
+            .take(24)
+            .map(|i| format!("{i:#x}"))
+            .collect();
+        out += &format!(
+            "{}: {} / {} bytes, differ at {at:?}\n",
+            rel.display(),
+            x.len(),
+            y.len()
+        );
+    }
+    out
+}
+
 #[cargo_test]
 fn build_script_runs_restore_the_whole_out_dir() {
     let (a, b) = script_checkouts(
@@ -699,7 +743,8 @@ fn build_script_runs_restore_the_whole_out_dir() {
         !stderr
             .lines()
             .any(|l| l.trim_start().starts_with("Running `") && l.contains("build_script_build")),
-        "{stderr}\n{why}"
+        "{stderr}\n{why}\n{}",
+        programs_differ(&a, &b)
     );
     assert_eq!(run(&b, "debug"), "generated\n");
     let mut markers = Vec::new();
