@@ -96,7 +96,7 @@ pub fn clean_checkout(
     let mut out = Cleaned::default();
     for profile in profile_dirs(build) {
         let _locks = if dry_run {
-            Vec::new()
+            ProfileLocks(Vec::new())
         } else {
             match lock_profile(&profile) {
                 Some(locks) => locks,
@@ -622,10 +622,24 @@ fn profile_dirs(build: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Cargo's lock files of a profile, held; released explicitly when dropped.
+/// Closing them is not enough: a process another thread is starting holds a
+/// copy of every open file until it runs its program, and the lock with it.
+struct ProfileLocks(Vec<fs::File>);
+
+impl Drop for ProfileLocks {
+    fn drop(&mut self) {
+        for file in &self.0 {
+            let _ = file.unlock();
+        }
+    }
+}
+
 /// Takes, without waiting, every lock file of Cargo in `profile`; `None`
 /// when a build holds one.
-fn lock_profile(profile: &Path) -> Option<Vec<fs::File>> {
-    let mut locks = Vec::new();
+fn lock_profile(profile: &Path) -> Option<ProfileLocks> {
+    // 中途拿不到时已拿到的也经 Drop 显式放开
+    let mut locks = ProfileLocks(Vec::new());
     for name in [".cargo-build-lock", ".cargo-lock"] {
         let path = profile.join(name);
         if !path.is_file() {
@@ -633,7 +647,7 @@ fn lock_profile(profile: &Path) -> Option<Vec<fs::File>> {
         }
         let file = fs::OpenOptions::new().write(true).open(&path).ok()?;
         file.try_lock().ok()?;
-        locks.push(file);
+        locks.0.push(file);
     }
     Some(locks)
 }

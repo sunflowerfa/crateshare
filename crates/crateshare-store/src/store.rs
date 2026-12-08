@@ -56,6 +56,19 @@ pub struct UnitLock {
     pub waited: bool,
 }
 
+impl Drop for UnitLock {
+    fn drop(&mut self) {
+        // 只关文件不够：别的线程正在起的进程运行程序之前持有所有打开文件的副本，锁也跟着留在那份副本上
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the store degrades to no locking where locks are unsupported"
+        )]
+        if let Some(file) = &self._file {
+            let _ = file.unlock();
+        }
+    }
+}
+
 impl Store {
     /// Opens the store in `dir`, creating it if needed.
     pub fn open(dir: &Path) -> io::Result<Store> {
