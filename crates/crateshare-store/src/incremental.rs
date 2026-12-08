@@ -444,8 +444,20 @@ impl SharedIncLease {
 /// Exclusive lock on a single shared incremental bucket, held while cleaning or
 /// removing directories inside that bucket.
 pub struct SharedBucketLock {
-    _root: fs::File,
-    _bucket: fs::File,
+    root: fs::File,
+    bucket: fs::File,
+}
+
+impl Drop for SharedBucketLock {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "crateshare-store does not depend on cargo::util::flock"
+    )]
+    fn drop(&mut self) {
+        // 只关文件不够：别的线程正在起的子进程在运行程序之前持有所有打开文件的副本，锁也跟着留下
+        let _ = self.bucket.unlock();
+        let _ = self.root.unlock();
+    }
 }
 
 /// Acquires a shared lease on `shared_bucket`: locks the stable store-level
@@ -500,20 +512,27 @@ pub fn try_lock_shared_bucket_exclusive(
     if root_lock.try_lock_shared().is_err() {
         return Ok(None);
     }
+    // 拿不到桶锁时已拿到的根锁也显式放开
+    let release = |e| {
+        let _ = root_lock.unlock();
+        e
+    };
     let Some((rustc_key, bucket)) = verify_shared_bucket(store_root, shared_bucket) else {
-        return Err(io::Error::new(
+        return Err(release(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid shared incremental bucket",
-        ));
+        )));
     };
     let bucket_lock =
-        open_bucket_lock_file(store_root, &bucket_lock_name(&rustc_key, &bucket), true)?;
+        open_bucket_lock_file(store_root, &bucket_lock_name(&rustc_key, &bucket), true)
+            .map_err(release)?;
     if bucket_lock.try_lock().is_err() {
+        let _ = root_lock.unlock();
         return Ok(None);
     }
     Ok(Some(SharedBucketLock {
-        _root: root_lock,
-        _bucket: bucket_lock,
+        root: root_lock,
+        bucket: bucket_lock,
     }))
 }
 
@@ -529,20 +548,27 @@ pub fn is_shared_bucket_locked_readonly(store_root: &Path, shared_bucket: &Path)
     };
     if let Ok(store_dir) = root_lock_dir(store_root) {
         match open_root_lock_in(store_dir, false) {
-            Ok(root_lock) => {
-                if matches!(
-                    root_lock.try_lock_shared(),
-                    Err(fs::TryLockError::WouldBlock)
-                ) {
-                    return true;
+            // 只是看看有没有人占着：拿到了就显式放开，免得别的线程正在起的子进程带着它
+            Ok(root_lock) => match root_lock.try_lock_shared() {
+                Ok(()) => {
+                    let _ = root_lock.unlock();
                 }
-            }
+                Err(fs::TryLockError::WouldBlock) => return true,
+                Err(fs::TryLockError::Error(_)) => {}
+            },
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return true,
         }
     }
     match open_bucket_lock_file(store_root, &bucket_lock_name(&rustc_key, &bucket), false) {
-        Ok(bucket_lock) => matches!(bucket_lock.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        Ok(bucket_lock) => match bucket_lock.try_lock() {
+            Ok(()) => {
+                let _ = bucket_lock.unlock();
+                false
+            }
+            Err(fs::TryLockError::WouldBlock) => true,
+            Err(fs::TryLockError::Error(_)) => false,
+        },
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(_) => true,
     }

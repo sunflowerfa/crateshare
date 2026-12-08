@@ -584,6 +584,8 @@ fn shared_inc_busy(dir: &Path, now: u64) -> bool {
             if file.try_lock().is_err() {
                 return true;
             }
+            // 只是看看忙不忙：显式放开，免得别的线程正在起的子进程带着它，挡住 rustc
+            let _ = file.unlock();
         }
     }
     false
