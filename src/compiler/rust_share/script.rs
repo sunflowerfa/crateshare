@@ -724,19 +724,7 @@ impl ScriptShare {
         let norm = |s: &OsStr| -> Option<String> { Some(roots.normalize(s.to_str()?)) };
         let mut h = KeyHasher::new("crateshare build script run");
         h.str(&session.rustc_version);
-        let (program, _) = session.hash(&self.script)?;
-        match cfg!(windows)
-            .then(|| self.program_entry(&program.to_hex()))
-            .flatten()
-        {
-            Some(entry) => {
-                h.str("program entry");
-                h.str(&entry);
-            }
-            None => {
-                h.key(&program);
-            }
-        }
+        h.key(&program_key(session, &self.script)?);
         h.str(&norm(self.pkg_root.as_os_str())?);
         if let Some(cwd) = cmd.get_cwd() {
             h.str(&norm(cwd.as_os_str())?);
@@ -761,41 +749,6 @@ impl ScriptShare {
         }
         h.str(&toolchain(session, cmd)?);
         Some(h.finish())
-    }
-
-    /// The store entry the build script program was compiled as or restored
-    /// from, as the key of its unit and the inputs that entry lists, when the
-    /// record of its unit says the file here, of content `content`, is that
-    /// entry's. On Windows the linker writes the time into every program, so
-    /// the same program compiled in two checkouts differs; this does not.
-    fn program_entry(&self, content: &str) -> Option<String> {
-        let session = &self.session;
-        let out_dir = self.script.parent()?;
-        let rel = out_dir
-            .strip_prefix(session.roots.build())
-            .ok()?
-            .to_str()?
-            .replace('\\', "/");
-        let name = self.script.file_name()?.to_str()?;
-        let record = session.unit_record(&rel)?;
-        if !record
-            .outputs
-            .iter()
-            .any(|(n, h)| n == name && h == content)
-        {
-            return None;
-        }
-        let entry_dir = PathBuf::from(record.entry.as_ref()?);
-        let unit_key = entry_dir.parent()?.parent()?.file_name()?.to_str()?;
-        let entry = Entry::load(&entry_dir)?;
-        let mut out = unit_key.to_owned();
-        for input in &entry.manifest.inputs {
-            out.push('\n');
-            out.push_str(&input.path);
-            out.push('\t');
-            out.push_str(input.hash.as_deref().unwrap_or("-"));
-        }
-        Some(out)
     }
 
     /// Restores the newest entry of `pre_key` whose inputs match this
@@ -1430,6 +1383,30 @@ pub(super) fn spelled(dirs: &[&Path]) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// The content key of the build script program at `path`, as the key of
+/// its run holds it. On Windows the linker writes the time of linking into
+/// the PE header, and the checksum with it: the same program linked in two
+/// checkouts differs in those two fields only, which are left out.
+fn program_key(session: &Session, path: &Path) -> Option<Key> {
+    if !cfg!(windows) {
+        return Some(session.hash(path)?.0);
+    }
+    let mut bytes = fs::read(path).ok()?;
+    let at = |b: &[u8], i: usize| -> Option<usize> {
+        Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?) as usize)
+    };
+    if bytes.starts_with(b"MZ") {
+        let pe = at(&bytes, 0x3c)?;
+        if bytes.get(pe..pe + 4) == Some(b"PE\0\0".as_slice()) {
+            // COFF 头的 TimeDateStamp 在 PE 签名后 8 字节；可选头从签名后 24 字节开始，CheckSum 在其中第 64 字节
+            for field in [pe + 8, pe + 24 + 64] {
+                bytes.get_mut(field..field + 4)?.fill(0);
+            }
+        }
+    }
+    Some(hash_bytes(&bytes))
 }
 
 /// The file of the program Cargo runs as `path`: on Windows, Cargo names
