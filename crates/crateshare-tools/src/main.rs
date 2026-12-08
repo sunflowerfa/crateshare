@@ -29,6 +29,8 @@ mod guard;
 mod report;
 mod update;
 mod warm;
+#[cfg(windows)]
+mod winjob;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;

@@ -12,7 +12,7 @@
 //!
 //! A build about to start leaves `warm.stop` (see the launcher). A stop
 //! left after this `warm` started makes it give up the unit being compiled
-//! (with every process rustc started, on Unix), put its outputs back and
+//! (with every process rustc started), put its outputs back and
 //! end; what is left is warmed after that build. It waits a moment before
 //! the first unit, so that a build run right after the one that started it
 //! takes the lock first.
@@ -72,8 +72,13 @@ impl Stop {
 /// from, `store`, the objects of their caches that other build directories
 /// using it hold the same are made clones of theirs.
 pub fn warm(build: &Path, store: Option<&Path>) -> Result<()> {
-    // Windows 上被强杀的 warm 不会让 rustc 拿着锁：不预热，也不重放旧清单
-    if cfg!(not(unix)) {
+    // warm 被强杀时，它起的进程不能在锁放开后接着写：Unix 上它们继承锁，Windows 上
+    // warm 进自己的作业对象、它们随 warm 一起结束；做不到就不预热，也不重放旧清单
+    #[cfg(windows)]
+    if crate::winjob::enter().is_err() {
+        return Ok(());
+    }
+    if cfg!(not(any(unix, windows))) {
         return Ok(());
     }
     let since = SystemTime::now();
@@ -392,7 +397,9 @@ enum Ran {
 /// killed, the lock is held until rustc and what it started end too, and
 /// only then can a build put the outputs back. It also inherits, alone, a
 /// lock on `witness`, which tells when every process it started is gone,
-/// without naming them by process or group ids that may be used again.
+/// without naming them by process or group ids that may be used again. On
+/// Windows, where locks are not inherited, rustc and what it started are in
+/// the job object of `warm` instead (see `winjob`): they end with it.
 fn run(
     unit: &WarmUnit,
     stop: &Stop,
@@ -492,6 +499,7 @@ fn run(
 
 /// Whether every process rustc started is gone, waiting up to five seconds:
 /// whether the lock on `witness` they inherited can be taken.
+#[cfg(not(windows))]
 fn all_gone(witness: &Path) -> bool {
     for _ in 0..100 {
         let free = fs::OpenOptions::new()
@@ -504,6 +512,13 @@ fn all_gone(witness: &Path) -> bool {
         std::thread::sleep(Duration::from_millis(50));
     }
     false
+}
+
+/// Whether every process rustc started is gone, waiting up to five seconds:
+/// whether `warm` is alone in its job object.
+#[cfg(windows)]
+fn all_gone(_witness: &Path) -> bool {
+    crate::winjob::others_gone(Duration::from_secs(5))
 }
 
 /// Lets the processes started from now on keep `file` open, and so the
@@ -543,7 +558,18 @@ fn end_group(child: &mut Child, witness: &Path) -> Ran {
     Ran::Stopped
 }
 
-#[cfg(not(unix))]
+/// Stops rustc and what it started, every process in the job object of
+/// `warm` but `warm`: [`Ran::Stopped`] once they are gone.
+#[cfg(windows)]
+fn end_group(child: &mut Child, _witness: &Path) -> Ran {
+    let gone = crate::winjob::end_others(Duration::from_secs(5));
+    if child.wait().is_err() || !gone {
+        return Ran::Unsure;
+    }
+    Ran::Stopped
+}
+
+#[cfg(not(any(unix, windows)))]
 fn end_group(child: &mut Child, _witness: &Path) -> Ran {
     match child.wait() {
         Ok(_) => Ran::Stopped,
@@ -650,7 +676,7 @@ mod tests {
             since: SystemTime::now() - Duration::from_secs(1),
         };
         assert!(!stop.asked());
-        fs::write(&file, b"").unwrap();
+        crate::common::touch(&file).unwrap();
         assert!(stop.asked());
     }
 }

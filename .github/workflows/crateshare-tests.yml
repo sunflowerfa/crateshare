@@ -21,6 +21,8 @@ defaults:
 
 env:
   CARGO_TEST_DISABLE_NIGHTLY: 1
+  # runner 上没装交叉编译目标；不设时 aaa_trigger_cross_compile_disabled_check 会报错
+  CFG_DISABLE_CROSS_TESTS: 1
 
 jobs:
   test:

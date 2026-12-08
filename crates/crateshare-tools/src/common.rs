@@ -57,6 +57,19 @@ impl Layout {
     }
 }
 
+/// Creates `path` if missing, keeping what it holds, and sets its
+/// modification time to now: rewriting an empty file with nothing leaves its
+/// time as it was on Windows.
+#[allow(dead_code, reason = "used by the launcher, and by the tests of warm")]
+pub fn touch(path: &Path) -> std::io::Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    file.set_modified(std::time::SystemTime::now())
+}
+
 pub fn exe(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }

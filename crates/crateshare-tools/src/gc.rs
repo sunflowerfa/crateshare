@@ -1134,7 +1134,19 @@ pub(crate) fn lower_priority() {
     }
 }
 
-#[cfg(not(unix))]
+/// Lowers the priority of this process, and of those it starts from now on.
+#[cfg(windows)]
+pub(crate) fn lower_priority() {
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
+    };
+    // SAFETY: a Win32 call on the current process.
+    unsafe {
+        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn lower_priority() {}
 
 /// Returns available and total space of the volume holding `path`.
@@ -1158,7 +1170,20 @@ fn disk_space(path: &Path) -> Option<DiskSpace> {
     (total > 0).then_some(DiskSpace { free, total })
 }
 
-#[cfg(not(unix))]
+/// Returns available and total space of the volume holding `path`.
+#[cfg(windows)]
+fn disk_space(path: &Path) -> Option<DiskSpace> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: `wide` is NUL-terminated, the out pointers point to locals.
+    let ok =
+        unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) };
+    (ok != 0 && total > 0).then_some(DiskSpace { free, total })
+}
+
+#[cfg(not(any(unix, windows)))]
 fn disk_space(_path: &Path) -> Option<DiskSpace> {
     None
 }

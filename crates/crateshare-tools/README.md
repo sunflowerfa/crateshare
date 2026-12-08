@@ -94,11 +94,11 @@ warning.
 | `cargo crateshare sources <program>` | the units linked into a program, and the checkout and commit each was built in |
 | `cargo crateshare why` | what the last build here compiled, or ran, rather than restored, and why: the file that changed, the dependency that changed, the flags or the toolchain |
 | `cargo crateshare usage` | the size of the store, and of each build directory using it: in all, restored from the store, incremental caches |
-| `crateshare.max-size` | the size `cargo crateshare gc` keeps the store's `units/` entries under (default `50 GiB`; `"none"` or `"unlimited"` disables the cap); on Unix, under low disk space (`< min(5%, 20 GiB)` free via `statvfs`), `gc` also evicts entries from checkouts idle for more than 6 hours until actual free space recovers |
+| `crateshare.max-size` | the size `cargo crateshare gc` keeps the store's `units/` entries under (default `50 GiB`; `"none"` or `"unlimited"` disables the cap); under low disk space (`< min(5%, 20 GiB)` free, via `statvfs` or `GetDiskFreeSpaceExW`), `gc` also evicts entries from checkouts idle for more than 6 hours until actual free space recovers |
 | `crateshare.max-unused` | what the entries no build directory uses may take, which decides whether going back to a branch built days ago still restores; by default one eighth of what the build directories use, at least 256 MiB |
 | `cargo crateshare gc` | remove what the checkouts in use do not need; `-n` to see what, without removing anything; `--max <size\|none>` for another limit |
 | `crateshare.warm-incremental = false` | do not warm the incremental caches of restored crates (used when `share-incremental` is off), see below |
-| `crateshare.share-incremental` | share incremental caches directly in the store across checkouts (with automatic cache reset and single retry on compiler ICE / corrupt session), through unstable rustc options, see below; on by default via `fast-dev` (Unix only) |
+| `crateshare.share-incremental` | share incremental caches directly in the store across checkouts (with automatic cache reset and single retry on compiler ICE / corrupt session), through unstable rustc options, see below; on by default via `fast-dev` |
 | `crateshare.fast-dev` | one-stop switch enabling `share-incremental`, `no-embed-metadata` (for `dev`-root profiles only; `release` and private profiles such as `dist` keep stock behavior), `lean-dev`, and (on nightly with Cranelift installed, for workspace members without LTO/coverage) `cranelift`, unless individually overridden; on by default (`fast-dev = false` restores stock debuginfo and strictly stable options) |
 | `crateshare.check-reuse-build` | reuse confirmed `cargo build` artifacts for `rlib`-only third-party (non-path) dependencies during `cargo check`, `cargo clippy`, `cargo doc`, and `rust-analyzer` when a matching `Build` entry already exists in the store; cold checks (including `cdylib`/`dylib`/`staticlib`, `#[link(kind = "static")]` without native libs, and forced rebuilds such as `cargo fix`) stay in `Check` mode, and any execution-time full-key miss, verification failure, or unshared fallback downgrades in place back to metadata-only `Check` independent of sharing session setup; on by default (`check-reuse-build = false` or `CRATESHARE_CHECK_REUSE_BUILD=0` turns it off) |
 | `crateshare.no-embed-metadata` | avoid embedding `.rmeta` inside `.rlib` (`-Zembed-metadata=no`, saving ~30% disk and I/O; works on stable rustc 1.95+ via per-crate `RUSTC_BOOTSTRAP` with `-Zallow-features=`, skipped on private profiles such as `dist`, when `RUSTC_BOOTSTRAP` is configured in process/manifest/`[env]`, when user `-Z`/`@argfile` flags are present, or when `RUSTC_WORKSPACE_WRAPPER` wraps a member unit needing it—for example when a workspace proc-macro depends on a normal workspace library during `cargo clippy`); on by default for `dev`-root profiles via `fast-dev` |
@@ -240,7 +240,7 @@ end, once an hour, or sooner when the builds since the last one stored
 more than half of `max-unused`.
 
 A crate restored from the store comes without its incremental cache,
-which rustc ties to the paths of the checkout that made it. On Unix, when
+which rustc ties to the paths of the checkout that made it. When
 `crateshare` is installed, a build that restored crates compiled
 incrementally (path packages, in profiles with `incremental`) lists them
 and, at its end, starts `cargo crateshare warm` in the background, at a lower
@@ -251,9 +251,13 @@ Cargo holds while it builds, with the restored outputs moved aside and
 put back after, unchanged. The objects of the cache that the caches of
 other build directories using the store hold the same (about half of a
 cache; its dependency graph and query results name the checkout) are then
-made clones of theirs, each compared whole before and after. rustc inherits that lock (a crate is skipped
-when it cannot), so if `warm` is killed meanwhile, the lock is held until
-the rustc it started ends too. Then the next build of that profile, which
+made clones of theirs, each compared whole before and after. On Unix rustc
+inherits that lock (a crate is skipped when it cannot), so if `warm` is
+killed meanwhile, the lock is held until the rustc it started ends too. On
+Windows, where a lock belongs to the process that took it, `warm` puts
+itself in a job object that kills every process in it when `warm` ends,
+killed or not, so nothing rustc started outlives the lock (when the job
+cannot be made, `warm` does nothing). Then the next build of that profile, which
 takes the same lock, first puts every output back from the journal
 `warm` wrote and removes what rustc wrote, whole or not, before it
 forgets the crates restored from a store that is gone; when an output
@@ -274,21 +278,21 @@ current directory or `CARGO_TARGET_DIR`); a `warm` that started before
 gives up the crate being compiled: it kills the process group of rustc
 while rustc is not yet reaped, and puts the outputs back once every
 process rustc started is gone (they alone hold a lock `warm` checks, so
-no process id is relied on). When rustc ends by itself, `warm` waits for
+no process id is relied on; on Windows, every process of its job object
+but `warm` is ended, and gone when `warm` is alone in it). When rustc ends by itself, `warm` waits for
 the processes it started the same way. When they are not gone five
 seconds after rustc, the outputs are left to the build, which gets the
 lock only when those processes have ended. What is left is warmed after
 that build. Only stops left after a `warm`
 started count, by their time, and none are removed. It waits two seconds
 before the first crate, so that a build run right after the one that
-started it takes the lock first. On Windows, a `warm` killed would not
-leave the lock held by its rustc, so crates are not warmed there yet. `cargo clean`
+started it takes the lock first. On Windows Cargo starts `warm` without
+the terminal's console, so that a Ctrl-C there does not reach it. `cargo clean`
 of the whole build directory does not wait for `warm`. It costs a
 compilation of those crates in the background, and the space of their
 caches.
 
-With `crateshare.share-incremental` (on by default via `fast-dev`, Unix only so
-spawned `rustc` children inherit OS lock descriptors), workspace crates
+With `crateshare.share-incremental` (on by default via `fast-dev`), workspace crates
 point `-C incremental=` directly at `<store>/v4/shared-incremental/<rustc-key>/<bucket>`
 instead of each checkout keeping a separate copy: a restored crate needs no
 warming, and a crate compiled in every checkout (one that embeds its own path)
@@ -313,7 +317,9 @@ feature gates. Access to each shared incremental bucket is coordinated by the
 store-level root lock `<store>/shared-incremental.lock` (outside `v4/`, so
 `cargo crateshare clear` never moves it) and per-bucket lock files in
 `<store>/v4/shared-incremental-locks/`: `rustc` holds shared leases inherited
-by the child process via `pre_exec` (units using shared incremental caches are
+by the child process via `pre_exec` on Unix; on Windows Cargo holds them until
+rustc ends, and rustc is killed with Cargo by the job object Cargo puts itself
+in (without that job, crates use the checkout's own caches) (units using shared incremental caches are
 not queued to `cargo crateshare warm`, and newer `warm` also requires the lease as
 defense in depth), while `gc`, `cargo crateshare clear`, and self-heal deletion
 require an exclusive lock (`gc -n` inspects locks read-only without creating
@@ -405,7 +411,7 @@ not stored.
   checkout until `cargo crateshare warm` made it, unless the checkout compiled it
   before or `share-incremental` started one. An edit before then compiles it, and the crates depending on it,
   in full. Crates only checked (`cargo check`, `cargo clippy`) are not
-  warmed, nor any crate on Windows.
+  warmed.
 - `cargo crateshare why` names what changed since the last build of a crate in
   this build directory; the first build of a crate here cannot tell, nor a
   build that found its key in the store but no entry whose inputs match

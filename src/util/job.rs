@@ -21,11 +21,22 @@ pub fn setup() -> Option<Setup> {
     unsafe { imp::setup() }
 }
 
+/// Whether the processes Cargo starts from now on are killed when Cargo is,
+/// by the job object [`setup`] put Cargo in: Windows only, and only while
+/// that job is Cargo's own.
+pub fn children_die_with_cargo() -> bool {
+    imp::children_die_with_cargo()
+}
+
 #[cfg(unix)]
 mod imp {
     use std::env;
 
     pub type Setup = ();
+
+    pub fn children_die_with_cargo() -> bool {
+        false
+    }
 
     pub unsafe fn setup() -> Option<()> {
         // There's a test case for the behavior of
@@ -52,6 +63,7 @@ mod imp {
     use std::mem;
     use std::ptr;
     use std::ptr::addr_of;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use tracing::info;
 
@@ -68,6 +80,13 @@ mod imp {
 
     pub struct Setup {
         job: Handle,
+    }
+
+    /// Set while Cargo is in the job it made, killing its processes on close.
+    static OWN_JOB: AtomicBool = AtomicBool::new(false);
+
+    pub fn children_die_with_cargo() -> bool {
+        OWN_JOB.load(Ordering::Acquire)
     }
 
     pub struct Handle {
@@ -121,6 +140,7 @@ mod imp {
             return None;
         }
 
+        OWN_JOB.store(true, Ordering::Release);
         Some(Setup { job })
     }
 
@@ -129,6 +149,7 @@ mod imp {
             // On normal exits (not ctrl-c), we don't want to kill any child
             // processes. The destructor here configures our job object to
             // **not** kill everything on close, then closes the job object.
+            OWN_JOB.store(false, Ordering::Release);
             unsafe {
                 let info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
                 info = mem::zeroed();

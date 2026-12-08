@@ -68,9 +68,8 @@ impl Seed {
         nightly: bool,
         user_bootstrap: bool,
     ) -> Option<Seed> {
-        // 仅在 Unix 上启用共享增量：通过 pre_exec 让 rustc 子进程继承锁描述符，
-        // 防止父进程被强杀后租约提前释放；无法保证此点的平台安全回退到私有缓存
-        if cfg!(not(unix)) {
+        // 租约要拿到 rustc 退出为止，Cargo 被强杀也一样；做不到时回退到私有缓存
+        if !super::lease_follows_rustc() {
             return None;
         }
         if ws_root != checkout || !build.starts_with(ws_root) {

@@ -1113,7 +1113,6 @@ fn incremental_sessions(dir: &Path) -> Vec<String> {
     out
 }
 
-#[cfg(unix)]
 #[cargo_test]
 fn incremental_caches_start_from_another_checkout() {
     let root = paths::root();
@@ -1159,7 +1158,6 @@ fn incremental_caches_start_from_another_checkout() {
     assert_eq!(run(&a, "debug"), "hello\n");
 }
 
-#[cfg(unix)]
 #[cargo_test]
 fn incremental_caches_start_from_those_kept_in_the_store() {
     let root = paths::root();
@@ -1188,7 +1186,6 @@ fn incremental_caches_start_from_those_kept_in_the_store() {
     assert_eq!(incremental_sessions(&shared_inc).len(), 2);
 }
 
-#[cfg(unix)]
 #[cargo_test]
 fn corrupted_shared_incremental_cache_heals_automatically() {
     let root = paths::root();

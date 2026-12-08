@@ -176,7 +176,7 @@ fn stop_warm(command: Option<&str>) {
         let dir = dir.join("crateshare");
         // 预热过的构建目录才留标记；不看有没有在跑，留着的标记只对之后启动的预热无效
         if dir.join("warm.lock").is_file() {
-            let _ = fs::write(dir.join("warm.stop"), b"");
+            let _ = common::touch(&dir.join("warm.stop"));
             return;
         }
     }

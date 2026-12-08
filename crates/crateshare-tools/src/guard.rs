@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::common::{Layout, exe, is_crateshare_launcher_bytes};
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const MACOS_LABEL: &str = "com.github.crateshare.guard";
 #[cfg(target_os = "linux")]
 const SYSTEMD_UNIT: &str = "crateshare-guard";
@@ -58,7 +58,7 @@ pub enum GuardStatus {
 }
 
 /// Escapes XML text content for a macOS LaunchAgent plist.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -76,14 +76,14 @@ pub(crate) fn xml_escape(s: &str) -> String {
 
 /// Escapes a path value for systemd directives like `PathChanged=`, where `%`
 /// introduces specifiers.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 pub(crate) fn systemd_escape_path(s: &str) -> String {
     s.replace('%', "%%")
 }
 
 /// Escapes an `ExecStart=` argument for systemd, doubling both `%` (specifiers)
 /// and `$` (environment variable expansion like `${USER}`).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 pub(crate) fn systemd_escape_arg(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -104,7 +104,7 @@ pub(crate) fn systemd_escape_arg(s: &str) -> String {
 
 /// Renders a macOS `LaunchAgent` plist watching `layout.bin` and running
 /// `<installed crateshare> guard-run`.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) fn render_macos_plist(layout: &Layout) -> String {
     let tool_xml = xml_escape(&layout.installed("cargo-crateshare").to_string_lossy());
     let bin_xml = xml_escape(&layout.bin.to_string_lossy());
@@ -124,7 +124,7 @@ pub(crate) fn render_macos_plist(layout: &Layout) -> String {
 }
 
 /// Renders Linux systemd user `.path` and `.service` unit files.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 pub(crate) fn render_systemd_units(layout: &Layout) -> (String, String) {
     let bin = systemd_escape_path(&layout.bin.to_string_lossy());
     let tool_arg = systemd_escape_arg(&layout.installed("cargo-crateshare").to_string_lossy());
@@ -706,7 +706,8 @@ fn status_platform(_layout: &Layout) -> GuardStatus {
     GuardStatus::Unsupported
 }
 
-#[cfg(test)]
+// 守护只在 macOS 和 Linux 上装，测的也只是这两种的渲染
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

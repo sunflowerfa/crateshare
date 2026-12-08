@@ -1077,8 +1077,8 @@ impl Session {
                 .join(format!("cargo-crateshare{}", std::env::consts::EXE_SUFFIX)),
         )
         .filter(|p| p.is_file());
-        // Windows 上 warm 被强杀后，它起的 rustc 不再拿着构建锁：先只在 Unix 上预热
-        let warm_dir = (cfg!(unix) && config.warm_incremental != Some(false) && gc_tool.is_some())
+        // warm 被强杀时它起的 rustc 也要停下或继续拿着构建锁，做不到的平台由 warm 自己放弃
+        let warm_dir = (config.warm_incremental != Some(false) && gc_tool.is_some())
             .then(|| private_dir.join("warm"));
         let nightly = bcx.rustc().version.pre.starts_with("nightly")
             || bcx.rustc().version.pre.starts_with("dev");
@@ -1410,14 +1410,22 @@ impl Session {
         let Some(tool) = &self.gc_tool else {
             return;
         };
-        let started = std::process::Command::new(tool)
-            .arg("warm")
+        let mut warm = std::process::Command::new(tool);
+        warm.arg("warm")
             .arg(self.roots.build())
             .arg(self.store.root())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            // 不挂在终端的控制台上：之后在终端里按 Ctrl-C 或关掉窗口，都不会落到它身上
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            warm.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        }
+        let started = warm.spawn();
         if let Err(e) = started {
             debug!("crateshare: cannot start warming incremental caches: {e}");
         }
@@ -2789,17 +2797,26 @@ fn attach_lease_to_cmd(
     Some(leased)
 }
 
+/// Whether a lease taken for a rustc stays held until that rustc ends, even
+/// if Cargo is killed: on Unix rustc inherits it, on Windows rustc is killed
+/// with Cargo by Cargo's job object.
+fn lease_follows_rustc() -> bool {
+    cfg!(unix) || crate::util::job::children_die_with_cargo()
+}
+
 #[cfg(not(unix))]
 fn attach_lease_to_cmd(
-    _cmd: &ProcessBuilder,
+    cmd: &ProcessBuilder,
     _lease: &crateshare_store::incremental::SharedIncLease,
 ) -> Option<ProcessBuilder> {
-    None
+    // rustc 不继承锁：Cargo 拿着租约等 rustc 退出，Cargo 被杀时作业对象连 rustc 一起结束
+    lease_follows_rustc().then(|| cmd.clone())
 }
 
 /// Runs `rustc` under the external shared incremental bucket lease,
 /// passing the lease descriptors to the spawned child on Unix via `pre_exec`
-/// so the lease stays held even if Cargo is killed. Forwards `--json=artifacts`
+/// so the lease stays held even if Cargo is killed (on Windows the child is
+/// killed with Cargo instead, see [`lease_follows_rustc`]). Forwards `--json=artifacts`
 /// notifications in real time while buffering diagnostics so a pre-downstream
 /// ICE or corrupted incremental session can heal once (exclusively clearing
 /// the crate's shared cache when idle, or falling back to `local_dir` without
