@@ -116,7 +116,7 @@ impl Seed {
     /// The local incremental directory, shared incremental directory in the
     /// store, and crate name of `rustc`, when it compiles a unit of the
     /// workspace incrementally without a wrapper, user `-Z` options,
-    /// argument files (`@path`), or user `RUSTC_BOOTSTRAP`.
+    /// argument files (`@path`), user `RUSTC_BOOTSTRAP`, or `RUSTC_LOG`.
     pub(super) fn applies(
         &self,
         rustc: &ProcessBuilder,
@@ -145,7 +145,10 @@ impl Seed {
                 Some(v) => own_no_embed_metadata && v == crate_name.as_str(),
             };
         let args_ok = has_only_own_unstable_args(rustc, own_no_embed_metadata, false);
-        let qualifies = rustc.get_cwd() == Some(self.ws_root.as_path()) && bootstrap_ok && args_ok;
+        // 带 RUSTC_LOG 写的缓存，下一次不带它编时 rustc 会在结尾崩一次：不写进各副本共用的那份
+        let logs = rustc.get_env(super::RUSTC_LOG).is_some();
+        let qualifies =
+            rustc.get_cwd() == Some(self.ws_root.as_path()) && bootstrap_ok && args_ok && !logs;
         if let Some(line) = line {
             let mut units = self.units.lock().unwrap();
             let yes = units.entry(format!("{line}\t{metadata}")).or_insert(true);

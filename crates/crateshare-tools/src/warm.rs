@@ -29,6 +29,10 @@ use crate::Result;
 /// Set by Cargo for rustc to share its job slots; this rustc runs alone.
 const JOBSERVER_ENV: &[&str] = &["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
 
+/// Makes rustc print its log, which nobody reads here; the compile after one
+/// that wrote an incremental cache with it set panics once as it ends.
+const RUSTC_LOG: &str = "RUSTC_LOG";
+
 /// How long to leave builds run right after the one that started `warm`.
 const GRACE: Duration = Duration::from_secs(2);
 
@@ -393,6 +397,25 @@ enum Ran {
     Unsure,
 }
 
+/// The rustc of `unit` as Cargo ran it, less what was for that build alone.
+fn command(unit: &WarmUnit) -> Command {
+    let mut rustc = Command::new(&unit.program);
+    rustc.args(&unit.args);
+    for name in JOBSERVER_ENV.iter().chain([&RUSTC_LOG]) {
+        rustc.env_remove(name);
+    }
+    for (name, value) in &unit.env {
+        match value {
+            Some(v) => rustc.env(name, v),
+            None => rustc.env_remove(name),
+        };
+    }
+    if let Some(cwd) = &unit.cwd {
+        rustc.current_dir(cwd);
+    }
+    rustc
+}
+
 /// Runs rustc. It inherits the lock of the build directory: if `warm` is
 /// killed, the lock is held until rustc and what it started end too, and
 /// only then can a build put the outputs back. It also inherits, alone, a
@@ -407,20 +430,7 @@ fn run(
     witness: &Path,
     shared_lease: Option<&crateshare_store::incremental::SharedIncLease>,
 ) -> Ran {
-    let mut rustc = Command::new(&unit.program);
-    rustc.args(&unit.args);
-    for name in JOBSERVER_ENV {
-        rustc.env_remove(name);
-    }
-    for (name, value) in &unit.env {
-        match value {
-            Some(v) => rustc.env(name, v),
-            None => rustc.env_remove(name),
-        };
-    }
-    if let Some(cwd) = &unit.cwd {
-        rustc.current_dir(cwd);
-    }
+    let mut rustc = command(unit);
     #[cfg(unix)]
     {
         // 自成一个进程组：叫停时连同它起的链接器一起停下
@@ -616,6 +626,28 @@ fn recover(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rustc_is_run_without_the_log_and_job_slots_of_the_build() {
+        let unit = WarmUnit {
+            program: "rustc".to_owned(),
+            args: vec!["--crate-name".to_owned(), "demo".to_owned()],
+            env: vec![("OUT_DIR".to_owned(), Some("out".to_owned()))],
+            cwd: None,
+            outputs: Vec::new(),
+            lock: String::new(),
+        };
+        let rustc = command(&unit);
+        let env: Vec<_> = rustc
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|v| v.to_str())))
+            .collect();
+        // 预热继承的是起它的那次构建的环境：日志和任务槽都不带给 rustc
+        for name in ["RUSTC_LOG", "CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
+            assert!(env.contains(&(name, None)), "{env:?}");
+        }
+        assert!(env.contains(&("OUT_DIR", Some("out"))), "{env:?}");
+    }
 
     #[cfg(unix)]
     #[test]

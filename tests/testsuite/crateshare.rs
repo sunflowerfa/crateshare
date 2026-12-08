@@ -1550,6 +1550,64 @@ fn incremental_caches_are_not_started_elsewhere_when_rustc_bootstrap_is_set() {
     assert_eq!(fs::read_dir(&warm).unwrap().count(), 2);
 }
 
+#[cargo_test]
+fn units_compiled_with_rustc_log_are_left_out() {
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[crateshare]\nstore = \"store\"\nshare-incremental = true\n",
+    )
+    .unwrap();
+    let (a, b, c) = (checkout("a", &[]), checkout("b", &[]), checkout("c", &[]));
+    let build = |p: &Project| {
+        let mut e = shared(p, "build");
+        e.env("CARGO_INCREMENTAL", "1");
+        e
+    };
+    let logged = |p: &Project| {
+        build(p).env("RUSTC_LOG", "rustc_session=info").run();
+        let text = fs::read_to_string(p.root().join("target/crateshare/last-build.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["not_published"]["`RUSTC_LOG` is set"], 2, "{text}");
+        // 增量缓存写在自己的构建目录里
+        let own = p.root().join("target/debug/incremental");
+        assert_eq!(incremental_sessions(&own).len(), 2);
+    };
+    // 带 RUSTC_LOG 写的增量缓存，下一次不带它编时 rustc 会在结尾崩一次：这样编的单元不入库，
+    // 也不写各副本共用的那份缓存
+    logged(&a);
+    assert_eq!(report(&a), (0, 0));
+    let store_root = fs::read_dir(root.join("store"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.join("checkouts").is_dir())
+        .unwrap();
+    let shared_sessions = || -> usize {
+        fs::read_dir(store_root.join("shared-incremental"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flat_map(|rustc| fs::read_dir(rustc.path()).into_iter().flatten().flatten())
+            .map(|bucket| incremental_sessions(&bucket.path()).len())
+            .sum()
+    };
+    assert_eq!(shared_sessions(), 0);
+
+    // 不带它的照常：自己编、入库，用共用的缓存
+    build(&b).run();
+    assert_eq!(report(&b), (0, 2));
+    assert_eq!(shared_sessions(), 2);
+    assert!(incremental_sessions(&b.root().join("target/debug/incremental")).is_empty());
+
+    // 库里有了也不恢复：要 rustc 真的跑才有日志
+    logged(&c);
+    assert_eq!(report(&c), (0, 0));
+    assert_eq!(shared_sessions(), 2);
+    assert_eq!(run(&c, "debug"), "hello\n");
+}
+
 #[cfg(unix)]
 #[cargo_test]
 fn incremental_caches_are_not_started_elsewhere_with_argument_files() {

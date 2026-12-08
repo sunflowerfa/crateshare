@@ -733,6 +733,14 @@ const RUSTC_ENV: &[&str] = &[
     "INCLUDE",
 ];
 
+/// Makes rustc print its log. A unit compiled with it is left out of the
+/// store, and of the incremental caches checkouts share: the log is printed
+/// only when rustc runs, and the compile after one that wrote an
+/// incremental cache with it set panics once as it ends (`trimmed_def_paths`
+/// called, no diagnostic emitted), which would then happen in another
+/// checkout.
+const RUSTC_LOG: &str = "RUSTC_LOG";
+
 /// Set by Cargo for rustc but different on every run (jobserver handles).
 const VOLATILE_ENV: &[&str] = &["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
 
@@ -1732,30 +1740,20 @@ impl UnitShare {
                 None
             }
         };
+        if rustc.get_env(RUSTC_LOG).is_some() {
+            // 上面已经记下它没用共用的增量缓存；不恢复也不入库，rustc 照常跑、照常打日志
+            self.leave_out(
+                rustc,
+                "`RUSTC_LOG` is set",
+                "`RUSTC_LOG` is set: rustc runs, to print its log",
+            );
+            return None;
+        }
         self.apply_parallel_frontend(&mut candidate, shared_inc.is_some());
         let (pre_key, deps, sketch) = match self.pre_key(&candidate) {
             Some(k) => k,
             None => {
-                for (from, to) in &self.session.remap {
-                    let mut arg = std::ffi::OsString::from("--remap-path-prefix=");
-                    arg.push(from);
-                    arg.push("=");
-                    arg.push(to);
-                    rustc.arg(arg);
-                }
-                if self.fallback_to_check {
-                    self.clear_non_check_outputs();
-                    degrade_rustc_to_check(
-                        rustc,
-                        self.own_no_embed_metadata,
-                        self.session.nightly,
-                        self.session.user_bootstrap,
-                    );
-                }
-                self.session
-                    .count(|r| *r.not_published.entry("not keyable").or_default() += 1);
-                self.session
-                    .compiled(&self.label, "its inputs cannot be keyed".to_owned());
+                self.leave_out(rustc, "not keyable", "its inputs cannot be keyed");
                 return None;
             }
         };
@@ -1826,6 +1824,31 @@ impl UnitShare {
         }
         self.session.compiled(&self.label, why);
         Some(self.started(pre_key, deps, None, lock, rustc, shared_inc, false))
+    }
+
+    /// Leaves the unit out of the store, counted as `counted`, with `why` it
+    /// is compiled here: `rustc` gets the stable options only, and is
+    /// downgraded to a metadata-only check when that is all the graph needs.
+    fn leave_out(&self, rustc: &mut ProcessBuilder, counted: &'static str, why: &str) {
+        for (from, to) in &self.session.remap {
+            let mut arg = std::ffi::OsString::from("--remap-path-prefix=");
+            arg.push(from);
+            arg.push("=");
+            arg.push(to);
+            rustc.arg(arg);
+        }
+        if self.fallback_to_check {
+            self.clear_non_check_outputs();
+            degrade_rustc_to_check(
+                rustc,
+                self.own_no_embed_metadata,
+                self.session.nightly,
+                self.session.user_bootstrap,
+            );
+        }
+        self.session
+            .count(|r| *r.not_published.entry(counted).or_default() += 1);
+        self.session.compiled(&self.label, why.to_owned());
     }
 
     /// Injects `-Zthreads=N` for parallel frontend compilation when enabled
