@@ -34,7 +34,13 @@ const GUARD: &str = "__CRATESHARE_LAUNCHER";
 static LAUNCHER_MARKER_EMBED: &[u8] = common::LAUNCHER_MARKER;
 
 fn main() {
-    let Some(layout) = Layout::new() else {
+    // 按启动器自己所在的位置找安装，不看 CARGO_HOME：它可以指向别处（CI 常按项目设），
+    // rustup 代理那时照样能跑，这里也得能跑；位置看不出来时才退回 CARGO_HOME
+    let layout = env::current_exe()
+        .ok()
+        .and_then(|exe| Layout::of_launcher(&exe))
+        .or_else(Layout::new);
+    let Some(layout) = layout else {
         fail("cannot find the Cargo home directory");
     };
     let args: Vec<OsString> = env::args_os().skip(1).collect();

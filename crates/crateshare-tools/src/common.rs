@@ -8,7 +8,7 @@
 //! $CARGO_HOME/crateshare/rustup-proxy/cargo the rustup proxy that was replaced
 //! ```
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct Layout {
     /// `$CARGO_HOME/bin`.
@@ -23,6 +23,19 @@ impl Layout {
         Some(Layout {
             bin: home.join("bin"),
             dir: home.join("crateshare"),
+        })
+    }
+
+    /// The install the launcher at `exe` (`$CARGO_HOME/bin/cargo`) belongs
+    /// to, found from where it is rather than from `CARGO_HOME`, which may
+    /// name another directory; `None` when `exe` is not in such an install.
+    #[allow(dead_code, reason = "used by the launcher only")]
+    pub fn of_launcher(exe: &Path) -> Option<Layout> {
+        let bin = exe.parent()?;
+        let dir = bin.parent()?.join("crateshare");
+        dir.is_dir().then(|| Layout {
+            bin: bin.to_path_buf(),
+            dir,
         })
     }
 
@@ -67,4 +80,28 @@ pub fn is_crateshare_launcher_bytes(bytes: &[u8]) -> bool {
 #[allow(dead_code, reason = "used by crateshare, not by the launcher itself")]
 pub fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(test)]
+mod launcher_layout_tests {
+    use super::*;
+
+    #[test]
+    fn of_launcher_finds_the_install_it_is_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        // 没有 crateshare 目录，就不是装好的位置，退回 CARGO_HOME
+        assert!(Layout::of_launcher(&home.join("bin").join("cargo")).is_none());
+        std::fs::create_dir_all(home.join("crateshare")).unwrap();
+        let layout = Layout::of_launcher(&home.join("bin").join("cargo")).unwrap();
+        assert_eq!(layout.bin, home.join("bin"));
+        assert_eq!(layout.dir, home.join("crateshare"));
+        assert_eq!(
+            layout.proxy(),
+            home.join("crateshare")
+                .join("rustup-proxy")
+                .join(exe("cargo"))
+        );
+    }
 }
