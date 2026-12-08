@@ -26,6 +26,7 @@ mod builds;
 mod common;
 mod gc;
 mod guard;
+mod preload;
 mod report;
 mod sshsig;
 mod update;
@@ -114,6 +115,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 &configured_private()?,
             )
         }
+        ["preload", file] => preload::preload(Path::new(file)),
         ["warm", build] => warm::warm(Path::new(build), None),
         ["warm", build, store] => warm::warm(Path::new(build), Some(Path::new(store))),
         ["update"] => update::update(&layout, None, opts.check, opts.auto),
@@ -146,6 +148,9 @@ usage: cargo crateshare <command>
   gc [--max <size|none>]  remove the entries the checkouts in use do not need,
                           down to the limit (`crateshare.max-size`, default 50GB);
                           -n to see; --old-formats removes stores of older formats
+  preload <library>       load a procedural macro a build restored, so that macOS
+                          checks it now rather than in the next compile (Cargo
+                          runs it as it restores one)
   warm <build-dir>        compile again the units a build there restored, for
                           their incremental caches (Cargo runs it after such
                           a build; `crateshare.warm-incremental = false` stops it)

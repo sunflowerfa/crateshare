@@ -2311,6 +2311,7 @@ impl UnitShare {
                     session.count(|r| r.restored += 1);
                     debug!("crateshare: restored {}", entry.dir.display());
                     self.list_warm(&entry, rustc);
+                    self.preload(&entry, rustc);
                     return Ok(replay);
                 }
                 Err(e) => {
@@ -2321,6 +2322,38 @@ impl UnitShare {
             }
         }
         Err(miss.unwrap_or_else(|| NOT_STORED.to_owned()))
+    }
+
+    /// Loads a procedural macro just restored from `entry` in the
+    /// background, on macOS. The system checks a library the first time a
+    /// file is loaded, about 0.2 s for each; restored files are new ones,
+    /// so the first compile using a dozen of them would wait seconds. The
+    /// check is kept per file and taken by rustc later, and checks run side
+    /// by side in separate processes, so loading each in its own process now
+    /// takes them off the next compile.
+    fn preload(&self, entry: &Entry, rustc: &ProcessBuilder) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let args = rustc.get_args().collect::<Vec<_>>();
+        let proc_macro = args
+            .windows(2)
+            .any(|w| w[0] == "--crate-type" && w[1] == "proc-macro");
+        let Some(tool) = self.session.gc_tool.as_ref().filter(|_| proc_macro) else {
+            return;
+        };
+        let libraries = entry
+            .manifest
+            .files
+            .iter()
+            .filter(|(name, _)| name.ends_with(std::env::consts::DLL_SUFFIX));
+        for (name, _) in libraries {
+            let mut load = std::process::Command::new(tool);
+            load.arg("preload").arg(self.out_dir.join(name));
+            if let Err(e) = spawn_background(&mut load) {
+                debug!("crateshare: cannot preload `{name}`: {e}");
+            }
+        }
     }
 
     /// Lists a unit just restored from `entry` to be compiled again in the
