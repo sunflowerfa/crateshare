@@ -1227,8 +1227,12 @@ mod tests {
     fn resolves_build_dir_matching_cargo_precedence_and_templates() {
         let tmp = tempfile::tempdir().unwrap();
         // Cargo 按解析过链接的当前目录找工作区：临时目录带链接时（macOS 默认的 /var/folders），
-        // 期望值也要用解析后的路径
+        // 期望值也要用解析后的路径。Windows 上解析出的是 \\?\ 开头的原样路径，其中 `/` 不算分隔符，
+        // 和模板展开的结果比不上，也没有这个问题，照旧用原路径
+        #[cfg(unix)]
         let root = tmp.path().canonicalize().unwrap();
+        #[cfg(not(unix))]
+        let root = tmp.path().to_path_buf();
         let ws = root.join("ws");
         let sub = ws.join("crates/app");
         let home = root.join("cargo-home");
