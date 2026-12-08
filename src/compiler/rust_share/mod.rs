@@ -1270,21 +1270,26 @@ impl Session {
         self.count(|r| r.compiled.push(Compiled { unit, why }));
     }
 
-    /// Why an input listed by a stored build does not match here.
-    fn differs(&self, path: &Path) -> String {
-        // 副本里的路径（库里记的是相对路径时也一样）按 `/` 分隔显示，各平台一样；副本外的照原样
+    /// `path` as `cargo crateshare why` shows it: relative to the checkout
+    /// and with `/` on every platform when it is inside, as it is otherwise.
+    fn shown(&self, path: &Path) -> String {
         let rel = path
             .strip_prefix(self.roots.checkout())
             .ok()
             .or_else(|| path.is_relative().then_some(path));
-        let shown = match rel {
+        match rel {
             Some(rel) => rel
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/"),
             None => path.display().to_string(),
-        };
+        }
+    }
+
+    /// Why an input listed by a stored build does not match here.
+    fn differs(&self, path: &Path) -> String {
+        let shown = self.shown(path);
         if path.exists() {
             format!("`{shown}` changed")
         } else {
@@ -2142,13 +2147,7 @@ impl UnitShare {
         }
         let root = self.package_files.as_ref().map(|(root, _)| root.as_path());
         let shown = |rel: &String| match root {
-            Some(root) => {
-                let path = root.join(rel);
-                path.strip_prefix(self.session.roots.checkout())
-                    .unwrap_or(&path)
-                    .display()
-                    .to_string()
-            }
+            Some(root) => self.session.shown(&root.join(rel)),
             None => rel.clone(),
         };
         let files: Vec<String> = new

@@ -255,17 +255,29 @@ fn verify(dir: &Path, key: &str) -> Result<()> {
         format!("{NAMESPACE} namespaces=\"{NAMESPACE}\" {key}\n"),
     )
     .map_err(|e| format!("cannot write `{}`: {e}", signers.display()))?;
-    let sums = fs::File::open(dir.join("SHA256SUMS")).map_err(|e| e.to_string())?;
-    let out = ssh_keygen()
+    let sums = fs::read(dir.join("SHA256SUMS")).map_err(|e| e.to_string())?;
+    let needed = |e: std::io::Error| {
+        format!(
+            "cannot check the signature of the release: ssh-keygen (OpenSSH 8.1 or later) is needed: {e}"
+        )
+    };
+    // 清单经管道交给它，写完就关上：Windows 自带的 OpenSSH 从重定向的文件读标准输入时会一直挂住
+    let mut child = ssh_keygen()
         .args(["-Y", "verify", "-I", NAMESPACE, "-n", NAMESPACE, "-f"])
         .arg(&signers)
         .arg("-s")
         .arg(dir.join("SHA256SUMS.sig"))
-        .stdin(sums)
-        .output()
-        .map_err(|e| {
-            format!("cannot check the signature of the release: ssh-keygen (OpenSSH 8.1 or later) is needed: {e}")
-        })?;
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(needed)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        // 写不进去（它已经退出）时照样等它的结果
+        let _ = stdin.write_all(&sums);
+    }
+    let out = child.wait_with_output().map_err(needed)?;
     if !out.status.success() {
         return Err(format!(
             "the signature of the release does not check: {}",
