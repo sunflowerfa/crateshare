@@ -4,8 +4,7 @@
 usage: python3 .github/readme/make.py   (from the repository root)
 
 Writes, next to this script, a light and a dark version of each image:
-hero-<theme>.svg, and stats-, flow- and bench-<lang>-<theme>.svg for each
-README language. The benchmark numbers are read from the results of
+hero-, stats-, flow- and bench-<lang>-<theme>.svg for each README language. The benchmark numbers are read from the results of
 crates/crateshare-tools/bench/worktrees.sh.
 """
 
@@ -170,13 +169,115 @@ def frame(w, h, c, r=16):
 # ---------------------------------------------------------------- hero
 
 
-def hero(c):
-    W, H = 1200, 270
+HERO = {
+    "en": dict(
+        tagline="Build each crate once. Restore it in every checkout.",
+        chips=("Fork of Cargo 1.100", "Stable Rust 1.95+", "macOS · Linux · Windows"),
+        added="WHAT IT ADDS TO CARGO",
+        features=(
+            ("store", "Shared unit store", "Worktrees restore, not rebuild"),
+            ("clone", "Zero-copy restores", "File clones on APFS, Btrfs, XFS"),
+            ("verify", "Verified by content", "Inputs re-hashed before reuse"),
+            ("script", "Build scripts run once", "And the C code they compile"),
+            ("steps", "Shared incremental", "First edit stays incremental"),
+            ("reuse", "check reuses build", "clippy, doc, rust-analyzer too"),
+            ("merge", "One compile per unit", "Two agents, one compile"),
+            ("clean", "Self-cleaning store", "Stays under 50 GiB by default"),
+        ),
+    ),
+    "zh": dict(
+        tagline="每个 crate 只编一次，在每个副本里恢复。",
+        chips=("Cargo 1.100 的分支", "稳定版 Rust 1.95+", "macOS · Linux · Windows"),
+        added="在 Cargo 之上新增",
+        features=(
+            ("store", "共享编译单元库", "新 worktree 直接恢复，不重编"),
+            ("clone", "克隆恢复", "APFS、Btrfs、XFS 上不占空间"),
+            ("verify", "按内容核验", "复用前全部输入重算哈希"),
+            ("script", "构建脚本只跑一次", "连同它们编译的 C 代码"),
+            ("steps", "共享增量缓存", "新副本第一次改动也是增量编译"),
+            ("reuse", "check 复用 build", "clippy、doc 也一样"),
+            ("merge", "并发构建只编一次", "多个代理同时编也不重复"),
+            ("clean", "自动清理", "库默认不超过 50 GiB"),
+        ),
+    ),
+    "ja": dict(
+        tagline="各 crate を一度だけビルドし、すべてのチェックアウトで復元。",
+        chips=("Cargo 1.100 のフォーク", "安定版 Rust 1.95+", "macOS · Linux · Windows"),
+        added="Cargo に加えたもの",
+        features=(
+            ("store", "共有ユニットストア", "新しい worktree は復元で済む"),
+            ("clone", "クローンで復元", "APFS・Btrfs・XFS で容量不要"),
+            ("verify", "内容で検証", "再利用前に全入力を再ハッシュ"),
+            ("script", "ビルドスクリプトは一度", "コンパイルする C コードも含む"),
+            ("steps", "共有インクリメンタル", "初回の編集もインクリメンタル"),
+            ("reuse", "check が build を再利用", "clippy・doc も同様"),
+            ("merge", "並行ビルドでも一度", "複数エージェントで共有"),
+            ("clean", "自動クリーンアップ", "既定で 50 GiB 以内"),
+        ),
+    ),
+}
+
+
+def glyph(kind, x, y, c):
+    """A 20 px line icon whose top-left corner is (x, y)."""
+    a = c["accent"]
+    st = f'fill="none" stroke="{a}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"'
+    if kind == "store":
+        return cube(x + 10, y + 10, 9.5, c["soft"], c["soft"], c["soft"], a, 1.8)
+    if kind == "clone":
+        return (
+            f'<rect x="{x + 1}" y="{y + 1}" width="12" height="12" rx="3" {st}/>'
+            f'<rect x="{x + 7}" y="{y + 7}" width="12" height="12" rx="3" fill="{c["soft"]}" stroke="{a}" stroke-width="1.8"/>'
+        )
+    if kind == "verify":
+        return (
+            f'<path d="M{x + 10} {y + 1} L{x + 18} {y + 4} V{y + 10} C{x + 18} {y + 15} {x + 14} {y + 18} {x + 10} {y + 19} '
+            f'C{x + 6} {y + 18} {x + 2} {y + 15} {x + 2} {y + 10} V{y + 4} Z" {st}/>'
+            f'<path d="M{x + 6.5} {y + 10} L{x + 9} {y + 12.5} L{x + 13.5} {y + 7.5}" {st}/>'
+        )
+    if kind == "script":
+        return (
+            f'<rect x="{x + 1}" y="{y + 2}" width="18" height="16" rx="3" {st}/>'
+            f'<path d="M{x + 5} {y + 8} L{x + 8} {y + 10.5} L{x + 5} {y + 13}" {st}/>'
+            f'<path d="M{x + 10.5} {y + 13} H{x + 15}" {st}/>'
+        )
+    if kind == "steps":
+        return (
+            f'<path d="M{x + 1} {y + 18} H{x + 6} V{y + 13} H{x + 11} V{y + 8} H{x + 16} V{y + 3} H{x + 19}" {st}/>'
+        )
+    if kind == "reuse":
+        return (
+            f'<path d="M{x + 3} {y + 9} A7 7 0 0 1 {x + 16} {y + 6}" {st}/>'
+            f'<path d="M{x + 16.5} {y + 1.5} V{y + 6.5} H{x + 11.5}" {st}/>'
+            f'<path d="M{x + 17} {y + 11} A7 7 0 0 1 {x + 4} {y + 14}" {st}/>'
+            f'<path d="M{x + 3.5} {y + 18.5} V{y + 13.5} H{x + 8.5}" {st}/>'
+        )
+    if kind == "merge":
+        return (
+            f'<path d="M{x + 1} {y + 3} C{x + 8} {y + 3} {x + 8} {y + 10} {x + 13} {y + 10}" {st}/>'
+            f'<path d="M{x + 1} {y + 10} H{x + 13}" {st}/>'
+            f'<path d="M{x + 1} {y + 17} C{x + 8} {y + 17} {x + 8} {y + 10} {x + 13} {y + 10}" {st}/>'
+            f'<circle cx="{x + 16}" cy="{y + 10}" r="3" fill="{a}"/>'
+            + "".join(f'<circle cx="{x + 1.5}" cy="{y + yy}" r="1.6" fill="{a}"/>' for yy in (3, 10, 17))
+        )
+    if kind == "clean":
+        return (
+            f'<path d="M{x + 2} {y + 5} H{x + 18}" {st}/>'
+            f'<path d="M{x + 7.5} {y + 5} V{y + 2.5} H{x + 12.5} V{y + 5}" {st}/>'
+            f'<path d="M{x + 4} {y + 5} L{x + 5} {y + 18.5} H{x + 15} L{x + 16} {y + 5}" {st}/>'
+            f'<path d="M{x + 8.5} {y + 9} V{y + 15} M{x + 11.5} {y + 9} V{y + 15}" {st}/>'
+        )
+    raise ValueError(kind)
+
+
+def hero(lang, c):
+    h = HERO[lang]
+    W, H = 1200, 490
     b = [frame(W, H, c, 20)]
-    # 右侧：一只实心大箱子是库，四周的空心小箱子是各副本，虚线连向它
+    # 右上：一只实心大箱子是库，四周的空心小箱子是各副本，虚线连向它
     b.append('<g opacity="0.95">')
-    hub = (985, 135)
-    sats = [(848, 80), (872, 205), (1118, 74), (1110, 200)]
+    hub = (985, 128)
+    sats = [(848, 73), (872, 198), (1118, 67), (1110, 193)]
     for sx, sy in sats:
         b.append(
             f'<line x1="{sx}" y1="{sy}" x2="{hub[0]}" y2="{hub[1]}" stroke="{c["accent3"]}" '
@@ -186,20 +287,37 @@ def hero(c):
         b.append(cube(sx, sy, 20, c["bg"], c["bg"], c["bg"], c["accent3"], 1.5))
     b.append(cube(hub[0], hub[1], 52, c["accent3"], c["accent"], c["accent2"]))
     b.append("</g>")
-    # 左侧：标识、字标、标语、标签
-    b.append(cube(78, 98, 26, c["accent3"], c["accent"], c["accent2"]))
+    # 左上：标识、字标、标语、标签
+    b.append(cube(78, 91, 26, c["accent3"], c["accent"], c["accent2"]))
     b.append(
-        f'<text x="122" y="122" font-size="68" font-weight="700" letter-spacing="-2.5">'
+        f'<text x="122" y="115" font-size="68" font-weight="700" letter-spacing="-2.5">'
         f'<tspan fill="{c["fg"]}">crate</tspan><tspan fill="{c["accent"]}">share</tspan></text>'
     )
-    b.append(text(56, 172, "Build each crate once. Restore it in every checkout.", 25, c["fg2"]))
+    b.append(text(56, 163, h["tagline"], 25, c["fg2"]))
     x = 56
-    for label in ("Fork of Cargo 1.100", "Stable Rust 1.95+", "macOS · Linux · Windows"):
+    for label in h["chips"]:
         w = tw(label, 15) + 28
-        b.append(rect(x, 198, w, 32, 16, c["card"], c["border"]))
-        b.append(text(x + w / 2, 219, label, 15, c["fg2"], 500, "middle"))
+        b.append(rect(x, 186, w, 32, 16, c["card"], c["border"]))
+        b.append(text(x + w / 2, 207, label, 15, c["fg2"], 500, "middle"))
         x += w + 10
-    return svg(W, H, "crateshare", "en", "".join(b), c)
+    # 下半：在 Cargo 之上新增的功能，两行四格
+    top = 252
+    b.append(f'<line x1="40" y1="{top}" x2="{W - 40}" y2="{top}" stroke="{c["border"]}" stroke-width="1"/>')
+    spacing = 1.6 if lang == "en" else 0.5
+    b.append(text(40, top + 34, h["added"], 13, c["accent"], 700, spacing=spacing))
+    gap, cols = 12, 4
+    tile_w = (W - 80 - gap * (cols - 1)) / cols
+    tile_h = 70
+    for i, (kind, name, sub) in enumerate(h["features"]):
+        tx = 40 + (i % cols) * (tile_w + gap)
+        ty = top + 52 + (i // cols) * (tile_h + gap)
+        b.append(rect(tx, ty, tile_w, tile_h, 12, c["card"], c["border"]))
+        b.append(rect(tx + 14, ty + 17, 36, 36, 9, c["soft"]))
+        b.append(glyph(kind, tx + 22, ty + 25, c))
+        b.append(text(tx + 64, ty + 31, name, 16, c["fg"], 650))
+        b.append(text(tx + 64, ty + 52, sub, 13.5, c["fg2"]))
+    title = "crateshare: " + h["tagline"] + " " + "; ".join(n for _, n, _ in h["features"])
+    return svg(W, H, title, lang, "".join(b), c)
 
 
 # ---------------------------------------------------------------- stats
@@ -361,8 +479,8 @@ def bench(lang, c, r):
 def main():
     r = load_bench()
     for theme, c in THEMES.items():
-        (HERE / f"hero-{theme}.svg").write_text(hero(c))
         for lang in TEXT:
+            (HERE / f"hero-{lang}-{theme}.svg").write_text(hero(lang, c))
             (HERE / f"stats-{lang}-{theme}.svg").write_text(stats(lang, c))
             (HERE / f"flow-{lang}-{theme}.svg").write_text(flow(lang, c))
             (HERE / f"bench-{lang}-{theme}.svg").write_text(bench(lang, c, r))

@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/readme/hero-dark.svg">
-    <img alt="crateshare：每个 crate 只编一次，在每个副本里恢复" src=".github/readme/hero-light.svg" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset=".github/readme/hero-zh-dark.svg">
+    <img alt="crateshare：每个 crate 只编一次，在每个副本里恢复。在 Cargo 之上新增：共享编译单元库、以文件克隆恢复、按内容核验、构建脚本只跑一次、共享增量缓存、check 与 clippy 复用 build、并发构建只编一次、自动清理。" src=".github/readme/hero-zh-light.svg" width="100%">
   </picture>
 </p>
 

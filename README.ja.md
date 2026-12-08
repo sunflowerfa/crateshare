@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/readme/hero-dark.svg">
-    <img alt="crateshare：各 crate を一度だけビルドし、すべてのチェックアウトで復元する" src=".github/readme/hero-light.svg" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset=".github/readme/hero-ja-dark.svg">
+    <img alt="crateshare：各 crate を一度だけビルドし、すべてのチェックアウトで復元する。Cargo に加えたもの：共有ユニットストア、ファイルクローンによる復元、内容による検証、一度だけ動くビルドスクリプト、共有インクリメンタルキャッシュ、build を再利用する check と clippy、並行ビルドでも一度だけのコンパイル、自動クリーンアップ。" src=".github/readme/hero-ja-light.svg" width="100%">
   </picture>
 </p>
 

@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/readme/hero-dark.svg">
-    <img alt="crateshare: build each crate once, restore it in every checkout" src=".github/readme/hero-light.svg" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset=".github/readme/hero-en-dark.svg">
+    <img alt="crateshare: build each crate once, restore it in every checkout. What it adds to Cargo: a shared unit store, zero-copy restores as file clones, verification by content, build scripts that run once, shared incremental caches, check and clippy reusing build, one compile per unit across parallel agents, and a self-cleaning store." src=".github/readme/hero-en-light.svg" width="100%">
   </picture>
 </p>
 
