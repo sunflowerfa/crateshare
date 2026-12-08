@@ -1089,6 +1089,7 @@ impl Session {
                     &store,
                     ws.root(),
                     &checkout,
+                    &outside_workspace(bcx, &checkout),
                     build,
                     &bcx.rustc().path,
                     &bcx.rustc().verbose_version,
@@ -1271,14 +1272,18 @@ impl Session {
 
     /// Why an input listed by a stored build does not match here.
     fn differs(&self, path: &Path) -> String {
-        // 副本里的路径按 `/` 分隔显示，各平台一样；副本外的照原样
-        let shown = match path.strip_prefix(self.roots.checkout()) {
-            Ok(rel) => rel
+        // 副本里的路径（库里记的是相对路径时也一样）按 `/` 分隔显示，各平台一样；副本外的照原样
+        let rel = path
+            .strip_prefix(self.roots.checkout())
+            .ok()
+            .or_else(|| path.is_relative().then_some(path));
+        let shown = match rel {
+            Some(rel) => rel
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/"),
-            Err(_) => path.display().to_string(),
+            None => path.display().to_string(),
         };
         if path.exists() {
             format!("`{shown}` changed")
@@ -1391,16 +1396,12 @@ impl Session {
         let Some(store) = self.store.root().parent() else {
             return;
         };
-        let started = std::process::Command::new(tool)
-            .args(["gc", "--auto"])
+        let mut gc = std::process::Command::new(tool);
+        gc.args(["gc", "--auto"])
             .args((!full).then_some("--after-build"))
             .arg("--store")
-            .arg(store)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        if let Err(e) = started {
+            .arg(store);
+        if let Err(e) = spawn_background(&mut gc) {
             debug!("crateshare: cannot start cleaning the store: {e}");
         }
     }
@@ -1421,23 +1422,48 @@ impl Session {
         let mut warm = std::process::Command::new(tool);
         warm.arg("warm")
             .arg(self.roots.build())
-            .arg(self.store.root())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            // 不挂在终端的控制台上：之后在终端里按 Ctrl-C 或关掉窗口，都不会落到它身上
-            use std::os::windows::process::CommandExt as _;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            warm.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-        }
-        let started = warm.spawn();
-        if let Err(e) = started {
+            .arg(self.store.root());
+        if let Err(e) = spawn_background(&mut warm) {
             debug!("crateshare: cannot start warming incremental caches: {e}");
         }
     }
+}
+
+/// Starts `cmd`, a `cargo crateshare` command left running after the build,
+/// with no standard streams. On Windows a process inherits every handle of
+/// its parent that is inheritable, as the standard streams Cargo was given
+/// are: a pipe would stay open until the command ends, and whatever reads
+/// Cargo's output would wait for it. They are made not inheritable first
+/// (for the processes Cargo starts, the standard library makes inheritable
+/// copies), and the command is kept off the terminal's console, so that
+/// Ctrl-C there or closing the window does not reach it.
+fn spawn_background(cmd: &mut std::process::Command) -> io::Result<()> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use windows_sys::Win32::Foundation::{
+            HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+        };
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: changes a flag of this process's own standard handles.
+            unsafe {
+                let handle = GetStdHandle(which);
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    cmd.spawn().map(drop)
 }
 
 impl Drop for Session {
@@ -3197,6 +3223,17 @@ impl Started {
                 _ => return Ok(Err("an output is missing")),
             }
         }
+        // 共享增量的单元只有工作区里的路径变成了相对的：副本里工作区外的目录照原样，
+        // 产物里出现就绑定本副本
+        if bound.is_none() && self.shared_inc.is_some() {
+            if let Some(seed) = &session.seed {
+                for name in seed.outside() {
+                    if !needles.contains(name) {
+                        needles.push(name.clone());
+                    }
+                }
+            }
+        }
         let dep_info_text = roots.normalize(&paths::read(&dep_info_path)?);
         Ok(Ok(PreparedPublish {
             session: Arc::clone(session),
@@ -3502,6 +3539,37 @@ fn checkout_root(bcx: &BuildContext<'_, '_>) -> Option<PathBuf> {
     }
     // 一路退到根目录说明路径依赖散在各处，不算一个副本
     checkout.parent().is_some().then_some(checkout)
+}
+
+/// The directories of `checkout` outside the workspace holding the path
+/// packages of the build, each the highest one not holding the workspace:
+/// `../engine` for `../engine/crates/*`.
+fn outside_workspace(bcx: &BuildContext<'_, '_>, checkout: &Path) -> Vec<PathBuf> {
+    let ws_root = bcx.ws.root();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for id in bcx.packages.package_ids() {
+        let source = id.source_id();
+        if !source.is_path() {
+            continue;
+        }
+        let Ok(mut dir) = source.url().to_file_path() else {
+            continue;
+        };
+        if dir.starts_with(ws_root) || !dir.starts_with(checkout) {
+            continue;
+        }
+        while let Some(parent) = dir.parent() {
+            if !parent.starts_with(checkout) || ws_root.starts_with(parent) {
+                break;
+            }
+            dir = parent.to_path_buf();
+        }
+        if !dirs.iter().any(|d| dir.starts_with(d)) {
+            dirs.retain(|d| !d.starts_with(&dir));
+            dirs.push(dir);
+        }
+    }
+    dirs
 }
 
 /// The directory path packages are hashed relative to in their metadata

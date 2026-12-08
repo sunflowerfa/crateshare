@@ -7,6 +7,11 @@
 //! unit of the workspace is the same in every checkout, so checkouts share one
 //! incremental directory under `<store>/v3/shared-incremental/` directly.
 //!
+//! The workspace may lie below the checkout root, when path packages are
+//! beside it (`../engine`). Paths there are not made relative by
+//! `-Zremap-cwd-prefix`: an output of such a unit naming one is bound to
+//! the checkout, see [`Seed::outside`].
+//!
 //! The unstable options need `RUSTC_BOOTSTRAP`, given for the crate being
 //! compiled only, with `-Zallow-features=` so that a crate cannot use a
 //! feature gate it could not use on stable. Whether rustc keeps a cache
@@ -49,19 +54,25 @@ pub(super) struct Seed {
     nightly: bool,
     /// Whether the user set `RUSTC_BOOTSTRAP` in the environment.
     user_bootstrap: bool,
+    /// The spellings of the directories of the checkout outside the
+    /// workspace holding path packages.
+    outside: Vec<String>,
     /// The units compiled incrementally in this build, by `<crate>\t<-C
     /// metadata>`, and whether they used the shared incremental cache.
     units: std::sync::Mutex<std::collections::BTreeMap<String, bool>>,
 }
 
 impl Seed {
-    /// `None` unless the workspace is the checkout, the build directory is
-    /// in it, and `rustc` keeps a cache made in another directory.
+    /// `None` unless the workspace is in the checkout, the build directory
+    /// is in the workspace, and `rustc` keeps a cache made in another
+    /// directory. `outside` are the directories of the checkout outside the
+    /// workspace holding path packages.
     #[expect(clippy::too_many_arguments, reason = "build session context")]
     pub(super) fn new(
         store: &Store,
         ws_root: &Path,
         checkout: &Path,
+        outside: &[PathBuf],
         build: &Path,
         rustc: &Path,
         version: &str,
@@ -72,7 +83,7 @@ impl Seed {
         if !super::lease_follows_rustc() {
             return None;
         }
-        if ws_root != checkout || !build.starts_with(ws_root) {
+        if !ws_root.starts_with(checkout) || !build.starts_with(ws_root) {
             return None;
         }
         let key = rustc_key(rustc, version);
@@ -88,8 +99,18 @@ impl Seed {
             rustc: rustc.to_path_buf(),
             nightly,
             user_bootstrap,
+            outside: super::script::spelled(
+                &outside.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+            ),
             units: Default::default(),
         })
+    }
+
+    /// What an output of a unit using a shared incremental cache may not
+    /// hold to be restored elsewhere: the directories of the checkout outside
+    /// the workspace, which `-Zremap-cwd-prefix` leaves as they are.
+    pub(super) fn outside(&self) -> &[String] {
+        &self.outside
     }
 
     /// The local incremental directory, shared incremental directory in the

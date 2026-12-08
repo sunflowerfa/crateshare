@@ -307,8 +307,12 @@ relative to the workspace root: unstable options, given through
 `-Zallow-features=` so that no feature gate opens. Whether rustc keeps a cache
 made in another directory this way is tried once per rustc on a small crate,
 and kept in the store (`probes/`): Rust 1.100 does, 1.95 does not, and the
-stable options are used then. It applies when the workspace root is the
-checkout's and the build directory is inside it, to crates compiled by rustc
+stable options are used then. It applies when the workspace is inside the
+checkout and the build directory inside the workspace. When the workspace
+lies below the checkout root, beside path packages (`../engine`), paths in
+those packages' directories are not made relative: a crate whose output
+names one is bound to the checkout, and the path packages themselves, which
+Cargo compiles from their own directories, are warmed instead. It applies to crates compiled by rustc
 itself (not through a wrapper), whose command line has no foreign `-Z` option
 (alone, combined with short flags as in `-gZ`, or as `--Z`) and no argument
 file (`@path`), when `RUSTC_BOOTSTRAP` is not configured in the environment or

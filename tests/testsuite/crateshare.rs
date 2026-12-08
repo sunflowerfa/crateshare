@@ -688,9 +688,19 @@ fn build_script_runs_restore_the_whole_out_dir() {
     b.change_file("bar/input.txt", "edited");
     shared(&b, "build").run();
     b.change_file("bar/input.txt", "generated");
-    shared(&b, "build -v")
-        .with_stderr_does_not_contain("[RUNNING] `[..]/build_script_build`")
-        .run();
+    // 带上恢复过程的日志：没恢复时连同记下的原因一起打出来
+    let out = shared(&b, "build -v")
+        .env("CARGO_LOG", "cargo::compiler::rust_share=debug")
+        .exec_with_output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let why = fs::read_to_string(b.root().join("target/crateshare/last-build.json")).unwrap();
+    assert!(
+        !stderr
+            .lines()
+            .any(|l| l.trim_start().starts_with("Running `") && l.contains("build_script_build")),
+        "{stderr}\n{why}"
+    );
     assert_eq!(run(&b, "debug"), "generated\n");
     let mut markers = Vec::new();
     let mut stack = vec![b.root().join("target")];
@@ -1156,6 +1166,112 @@ fn incremental_caches_start_from_another_checkout() {
     incremental(&b, "build").run();
     assert_eq!(run(&b, "debug"), "hello from b\n");
     assert_eq!(run(&a, "debug"), "hello\n");
+}
+
+#[cargo_test]
+fn incremental_caches_are_shared_by_a_workspace_beside_path_packages() {
+    // 工作区在 app/，路径依赖在旁边的 engine/：副本根是上一级，工作区里的 crate 照样共用增量缓存
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[crateshare]\nstore = \"store\"\nshare-incremental = true\n",
+    )
+    .unwrap();
+    let make = |dir: &str| {
+        project_in(dir)
+            .file("app/Cargo.toml", "[workspace]\nmembers = [\"main\"]\n")
+            .file(
+                "app/main/Cargo.toml",
+                r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                engine = { path = "../../engine" }
+                "#,
+            )
+            .file(
+                "app/main/src/main.rs",
+                r#"fn main() { println!("{}", engine::show(engine::name())); }"#,
+            )
+            .file(
+                "engine/Cargo.toml",
+                &format!("[workspace]\n{}", BAR_MANIFEST.replace("bar", "engine")),
+            )
+            .file(
+                "engine/src/lib.rs",
+                r#"
+                pub fn name() -> &'static str { "engine" }
+                pub fn show<T: std::fmt::Display>(t: T) -> String { format!("{t}") }
+                "#,
+            )
+            .build()
+    };
+    let (a, b) = (make("a"), make("b"));
+    let build = |p: &Project| {
+        let mut e = p.cargo("build");
+        e.cwd(p.root().join("app"))
+            .env("CRATESHARE", "1")
+            .env("CARGO_INCREMENTAL", "1");
+        e
+    };
+    let app_report = |p: &Project| {
+        let text =
+            fs::read_to_string(p.root().join("app/target/crateshare/last-build.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        (
+            v["restored"].as_u64().unwrap(),
+            v["published"].as_u64().unwrap(),
+        )
+    };
+    let run_app = |p: &Project| {
+        let out = std::process::Command::new(p.root().join("app/target/debug/app"))
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    build(&a).run();
+    assert_eq!(app_report(&a), (0, 2));
+    build(&b).run();
+    assert_eq!(app_report(&b), (2, 0));
+    assert_eq!(run_app(&b), "engine\n");
+
+    let reg = registrations(&root);
+    let starts = reg[0]["starts_at"].as_str().unwrap().to_owned();
+    let store_root = fs::read_dir(root.join("store"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.join("checkouts").is_dir())
+        .unwrap();
+    let shared_inc = store_root.join(&starts).join("debug%2Fincremental");
+    let app_sessions = |dir: &Path| {
+        incremental_sessions(dir)
+            .into_iter()
+            .filter(|s| s.starts_with("app-"))
+            .count()
+    };
+    assert_eq!(app_sessions(&shared_inc), 1);
+    assert_eq!(
+        app_sessions(&a.root().join("app/target/debug/incremental")),
+        0
+    );
+    assert_eq!(
+        app_sessions(&b.root().join("app/target/debug/incremental")),
+        0
+    );
+
+    // 在 b 里改了照常编，a 不受影响
+    b.change_file(
+        "app/main/src/main.rs",
+        r#"fn main() { println!("{} from b", engine::show(engine::name())); }"#,
+    );
+    build(&b).run();
+    assert_eq!(run_app(&b), "engine from b\n");
+    assert_eq!(run_app(&a), "engine\n");
 }
 
 #[cargo_test]

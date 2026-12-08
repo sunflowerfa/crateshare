@@ -1359,8 +1359,14 @@ fn unsupported_outputs(out_dir: &Path) -> Option<&'static str> {
 /// The spellings of the checkout and build roots an output may hold: as
 /// given and resolved, and on Windows with either separator.
 fn roots_spelled(checkout: &Path, build: &Path) -> Vec<String> {
+    spelled(&[checkout, build])
+}
+
+/// The spellings of `dirs` an output may hold: as given and resolved, and
+/// on Windows with either separator.
+pub(super) fn spelled(dirs: &[&Path]) -> Vec<String> {
     let mut out = Vec::new();
-    for root in [checkout, build] {
+    for root in dirs.iter().copied() {
         let resolved = fs::canonicalize(root).ok();
         for p in std::iter::once(root).chain(resolved.as_deref()) {
             let s = p.to_string_lossy().into_owned();
