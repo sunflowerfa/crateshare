@@ -2260,13 +2260,20 @@ impl UnitShare {
     /// dynamic library in a directory of this build where no unit is a
     /// Rust `dylib`: a `cdylib`, which rustc never links (it looks for
     /// crates in these directories), and which on macOS names its own path.
-    /// Those of other directories are kept.
+    /// Those of other directories are kept. A directory that does not exist
+    /// holds none.
     fn artifacts(&self, dir: &Path, links: bool) -> Option<Vec<(String, Key)>> {
         // 每次重读目录并对每个产物文件核对 Stat（命中 ContentIndex 读锁免重算 BLAKE3），
         // 避免原地改写或低精度文件系统同秒替换目录项导致目录 mtime 捷径读到过期摘要
         let rust_dylib = !self.session.no_rust_dylib.contains(dir);
         let mut out = Vec::new();
-        for entry in fs::read_dir(dir).ok()?.flatten() {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            // 带 `--target` 的单元还有一个本机产物目录，按单元分目录后它通常不存在，rustc 也只是跳过
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(out),
+            Err(_) => return None,
+        };
+        for entry in entries.flatten() {
             let path = entry.path();
             let ext = path.extension().and_then(OsStr::to_str).unwrap_or("");
             let wanted = match ext {

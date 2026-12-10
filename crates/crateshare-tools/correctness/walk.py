@@ -20,6 +20,10 @@ it expands in, `option_env!`, a feature, and a crate embedding the path of
 its checkout, which must never be restored in another checkout.
 
 usage: walk.py --cargo <crateshare> [--steps 60] [--seed 1] [--checkouts 3] [--dir DIR]
+               [--target TRIPLE]
+
+`--target` builds for that target, which must run here: the host's own
+follows the same path as a cross build.
 
 Exits with status 1 on the first difference, printing how to reproduce it.
 """
@@ -192,6 +196,7 @@ class Walk:
         self.steps = args.steps
         self.n = args.checkouts
         self.fresh_checks = 0
+        self.target = args.target
 
     def log(self, msg):
         print(msg, flush=True)
@@ -261,7 +266,7 @@ class Walk:
         return artifacts, r.stderr
 
     def run_app(self, c):
-        r = subprocess.run([str(c.ws / "target/debug/app")], capture_output=True, text=True)
+        r = subprocess.run([str(c.ws / "target" / (self.target or "") / "debug/app")], capture_output=True, text=True)
         return r.stdout.replace(str(c.path), "<checkout>")
 
     def apply(self, op, pair):
@@ -302,7 +307,8 @@ class Walk:
 
     def fail(self, step, what):
         self.log(f"FAIL step {step}: {what}")
-        self.log(f"reproduce: walk.py --cargo {self.cargo} --seed {self.seed} --steps {step + 1} --checkouts {self.n}")
+        target = f" --target {self.target}" if self.target else ""
+        self.log(f"reproduce: walk.py --cargo {self.cargo} --seed {self.seed} --steps {step + 1} --checkouts {self.n}{target}")
         self.log(f"files kept in {self.dir}")
         sys.exit(1)
 
@@ -392,7 +398,11 @@ def main():
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--checkouts", type=int, default=3)
     p.add_argument("--dir")
-    Walk(p.parse_args()).run()
+    p.add_argument("--target")
+    args = p.parse_args()
+    if args.target:
+        os.environ["CARGO_BUILD_TARGET"] = args.target
+    Walk(args).run()
 
 
 if __name__ == "__main__":

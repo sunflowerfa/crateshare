@@ -9,7 +9,7 @@ use std::path::Path;
 use crate::prelude::*;
 use crate::utils::cargo_exe;
 use cargo_test_support::registry::Package;
-use cargo_test_support::{Execs, Project, ProjectBuilder, paths, project_in};
+use cargo_test_support::{Execs, Project, ProjectBuilder, paths, project_in, rustc_host};
 
 const MANIFEST: &str = r#"
     [package]
@@ -106,6 +106,66 @@ fn restores_units_built_in_another_checkout() {
     shared(&b, "build")
         .with_stderr_does_not_contain("[COMPILING] [..]")
         .run();
+}
+
+#[cargo_test]
+fn units_built_for_a_target_are_shared() {
+    // 带 `--target` 时 rustc 还会收到一个本机产物目录，多半不存在：不能因此整个单元不共享。
+    // 目标就用本机的，不用装交叉编译工具链也走这条路
+    let files = [
+        (
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                bar = { path = "bar" }
+                mac = { path = "mac" }
+            "#,
+        ),
+        (
+            "src/main.rs",
+            r#"fn main() { println!("{} {}", bar::greet(), mac::seven!()); }"#,
+        ),
+        (
+            "mac/Cargo.toml",
+            r#"
+                [package]
+                name = "mac"
+                version = "0.1.0"
+                edition = "2021"
+
+                [lib]
+                proc-macro = true
+            "#,
+        ),
+        (
+            "mac/src/lib.rs",
+            r#"
+                #[proc_macro]
+                pub fn seven(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                    "7".parse().unwrap()
+                }
+            "#,
+        ),
+    ];
+    let (a, b) = checkouts(&files);
+    let target = rustc_host();
+    let build = format!("build --target {target}");
+    let built = format!("{target}/debug");
+    shared(&a, &build).run();
+    assert_eq!(report(&a), (0, 3), "{}", not_stored(&a));
+    shared(&b, &build).run();
+    assert_eq!(report(&b), (3, 0), "{}", not_stored(&b));
+    assert_eq!(run(&b, &built), "hello 7\n");
+
+    // 依赖改了，用它的单元要跟着重编，不能拿旧的
+    b.change_file("bar/src/lib.rs", &BAR.replace("hello", "changed"));
+    shared(&b, &build).run();
+    assert_eq!(run(&b, &built), "changed 7\n");
 }
 
 #[cargo_test]
