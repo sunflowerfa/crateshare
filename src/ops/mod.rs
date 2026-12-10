@@ -49,7 +49,7 @@ pub use self::registry::search;
 pub use self::registry::yank;
 pub use self::resolve::{
     WorkspaceResolve, add_overrides, get_resolved_packages, resolve_with_previous, resolve_ws,
-    resolve_ws_with_opts,
+    resolve_ws_unifying, resolve_ws_with_opts,
 };
 
 pub mod cargo_add;

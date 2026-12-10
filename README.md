@@ -98,6 +98,7 @@ restored there. The store and its keys are in
 | **`check` / `clippy` / `doc` reuse `build`** | Dependencies already built are not checked again | on |
 | **One store for all projects** | A dependency is built once for every project on the volume | on |
 | **Concurrent builds compile once** | When two checkouts need a unit at once, one compiles it, the other restores it | on |
+| **One build of a crate for every `-p`** | Testing one package, then another, does not compile what they share twice | off; `unify-features = true` |
 | **Lean debug info** | Smaller `dev` builds: line tables for your crates, none for dependencies | on (`fast-dev`), `dev` only |
 | **No duplicate metadata** | A `.rlib` no longer carries a second copy of its `.rmeta` | on (`fast-dev`), `dev` only |
 | **Cranelift** | Faster code generation for your crates on nightly | on (`fast-dev`) when installed |
@@ -120,6 +121,7 @@ Every switch goes in `[crateshare]` of a `.cargo/config.toml`.
 | **`check`, `clippy`, `doc` reuse `build`** | Third-party libraries already built by `cargo build` serve `cargo check`, `cargo clippy`, `cargo doc` and rust-analyzer | Dependencies are not checked a second time | `check-reuse-build = false` |
 | **One store for all projects** | Every project on the volume of `$CARGO_HOME` shares `$CARGO_HOME/crateshare/store` | A dependency built with the same flags is built once | `store = "<path>"` |
 | **Concurrent builds compile once** | When several checkouts need the same unit at the same time, one compiles it and the others restore it | Agents building in parallel do not compile a unit twice | — |
+| **One build of a crate for every `-p`** | Builds of tests, examples and benches unify features across the whole workspace, so `-p a` and `-p b` use the same build of a crate below both. Builds without them (`--bins`), builds given feature flags and private profiles keep the features of what they select | An edit, then five commands testing or building different packages, in a 50-package workspace: 20.3 s → 16.1 s | `unify-features = true`, off by default |
 | **Lean debug info** | In `dev` profiles: line tables for workspace members, no debug info for dependencies; an explicit `debug` setting wins | Less to write, link and store | `lean-dev` |
 | **No duplicate metadata** | In `dev` profiles, a `.rlib` no longer embeds a second copy of its `.rmeta` | Less disk and I/O for every library | `no-embed-metadata` |
 | **Cranelift** | On nightly with `rustc-codegen-cranelift-preview` installed, workspace members in `dev` profiles compile with Cranelift; dependencies stay on LLVM | Faster code generation | `cranelift` |

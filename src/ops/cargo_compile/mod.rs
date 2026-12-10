@@ -325,7 +325,7 @@ pub fn create_bcx<'a, 'gctx>(
         logger.log(LogMessage::ResolutionStarted { elapsed });
     }
 
-    let resolve = ops::resolve_ws_with_opts(
+    let resolve = ops::resolve_ws_unifying(
         ws,
         &mut target_data,
         &build_config.requested_kinds,
@@ -334,6 +334,12 @@ pub fn create_bcx<'a, 'gctx>(
         has_dev_units,
         ForceAllTargets::No,
         dry_run,
+        crate::compiler::rust_share::feature_unification(
+            ws,
+            build_config.requested_profile,
+            cli_features,
+            has_dev_units,
+        ),
     )?;
     let WorkspaceResolve {
         mut pkg_set,

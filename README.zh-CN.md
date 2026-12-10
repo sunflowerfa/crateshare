@@ -74,6 +74,7 @@ crateshare-$tag-$target/cargo-crateshare install --from crateshare-$tag-$target
 | **`check` / `clippy` / `doc` 复用 `build`** | 编过的依赖不再检查一遍 | 开 |
 | **所有项目共用一个库** | 同一卷上的所有项目，一个依赖只编一次 | 开 |
 | **并发构建只编一次** | 两个副本同时要同一个单元，一个编、另一个恢复 | 开 |
+| **换 `-p` 不重编** | 先测一个包、再测另一个包，共同依赖的 crate 不编第二份 | 关；`unify-features = true` 打开 |
 | **精简调试信息** | `dev` 构建更小：自己的 crate 只留行号表，依赖不带调试信息 | 开（`fast-dev`），只作用于 `dev` |
 | **不重复存元数据** | `.rlib` 不再内嵌第二份 `.rmeta` | 开（`fast-dev`），只作用于 `dev` |
 | **Cranelift** | nightly 上自己的 crate 代码生成更快 | 开（`fast-dev`），装了才生效 |
@@ -96,6 +97,7 @@ crateshare-$tag-$target/cargo-crateshare install --from crateshare-$tag-$target
 | **`check`、`clippy`、`doc` 复用 `build`** | `cargo build` 已编好的第三方库，直接给 `cargo check`、`cargo clippy`、`cargo doc` 和 rust-analyzer 用 | 依赖不用再检查一遍 | `check-reuse-build = false` |
 | **所有项目共用一个库** | `$CARGO_HOME` 所在卷上的项目共用 `$CARGO_HOME/crateshare/store` | 同一个依赖、同样的参数，只编一次 | `store = "<路径>"` |
 | **并发构建只编一次** | 多个副本同时要编同一个单元时，一个编，其余等它编完直接恢复 | 多个代理同时构建，同一个单元不会编两遍 | — |
+| **换 `-p` 不重编** | 构建测试、示例、基准时，功能开关按整个工作区统一，`-p a` 和 `-p b` 用同一份下层 crate。不含这些的构建（`--bins`）、命令行带功能开关的构建和 `private-profiles` 里的档位，仍只按选中的包算 | 50 个包的工作区里改一行，再依次跑 5 条测试或构建不同包的命令：20.3 秒 → 16.1 秒 | `unify-features = true`，默认关 |
 | **精简调试信息** | `dev` 档里工作区成员只留行号表，依赖不带调试信息；显式写了 `debug` 的以你的为准 | 写盘、链接、入库都更少 | `lean-dev` |
 | **不重复存元数据** | `dev` 档里 `.rlib` 不再内嵌一份 `.rmeta` | 每个库都省硬盘和读写 | `no-embed-metadata` |
 | **Cranelift** | nightly 且装了 `rustc-codegen-cranelift-preview` 时，`dev` 档的工作区成员用 Cranelift 生成代码，依赖仍用 LLVM | 代码生成更快 | `cranelift` |

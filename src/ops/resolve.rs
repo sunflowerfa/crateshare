@@ -159,7 +159,32 @@ pub fn resolve_ws_with_opts<'gctx>(
     force_all_targets: ForceAllTargets,
     dry_run: bool,
 ) -> CargoResult<WorkspaceResolve<'gctx>> {
-    let feature_unification = ws.resolve_feature_unification();
+    resolve_ws_unifying(
+        ws,
+        target_data,
+        requested_targets,
+        cli_features,
+        specs,
+        has_dev_units,
+        force_all_targets,
+        dry_run,
+        ws.resolve_feature_unification(),
+    )
+}
+
+/// [`resolve_ws_with_opts`], unifying features as `feature_unification` says
+/// rather than as the workspace is configured.
+pub fn resolve_ws_unifying<'gctx>(
+    ws: &Workspace<'gctx>,
+    target_data: &mut RustcTargetData<'gctx>,
+    requested_targets: &[CompileKind],
+    cli_features: &CliFeatures,
+    specs: &[PackageIdSpec],
+    has_dev_units: HasDevUnits,
+    force_all_targets: ForceAllTargets,
+    dry_run: bool,
+    feature_unification: FeatureUnification,
+) -> CargoResult<WorkspaceResolve<'gctx>> {
     let specs_to_resolve = match feature_unification {
         FeatureUnification::Workspace => &ops::Packages::All(Vec::new()).to_package_id_specs(ws)?,
         FeatureUnification::Selected | FeatureUnification::Package => specs,

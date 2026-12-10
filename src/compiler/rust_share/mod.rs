@@ -45,7 +45,8 @@ use crate::compiler::{
     BuildConfig, BuildContext, BuildRunner, CompileKind, CompileMode, CrateType, Executor,
     FileFlavor, Unit, fingerprint,
 };
-use crate::context::ConfigRelativePath;
+use crate::context::{ConfigRelativePath, FeatureUnification};
+use crate::resolver::{CliFeatures, HasDevUnits};
 use crate::util::interning::InternedString;
 use crate::util::{CargoResult, GlobalContext, StableHasher};
 use crate::workspace::profiles::{Profile, ProfileRoot, Profiles};
@@ -122,6 +123,9 @@ struct Config {
     /// Use the Cranelift codegen backend for local host crates in `dev`-root
     /// profiles on nightly rustc when `rustc_codegen_cranelift` is installed.
     cranelift: Option<bool>,
+    /// Whether builds of tests, examples and benches unify features across
+    /// the whole workspace, see [`feature_unification`] (off unless `true`).
+    unify_features: Option<bool>,
     /// Read by `cargo crateshare gc`; named here so Cargo does not warn about it.
     #[allow(dead_code, reason = "read by the gc tool")]
     max_size: Option<serde::de::IgnoredAny>,
@@ -246,6 +250,42 @@ fn is_private_profile(config: &Config, profiles: &Profiles) -> bool {
         None => DEFAULT_PRIVATE_PROFILES.iter().any(|p| {
             *p == requested.as_str() || *p == dir_name.as_str() || *p == base.name.as_str()
         }),
+    }
+}
+
+/// How a build unifies features. With `crateshare.unify-features`, one with
+/// dev units (tests, examples, benches) does so across the whole workspace:
+/// otherwise `-p a` and `-p b` may each enable other features of a dependency
+/// both have, and an edit below them is compiled once for each selection.
+///
+/// Builds without dev units, such as `--bins`, and those of private profiles
+/// keep the features of what they select: what ships gets no feature from a
+/// package beside it. So do builds given feature flags, which would otherwise
+/// apply to every member having a feature of that name.
+pub fn feature_unification(
+    ws: &Workspace<'_>,
+    requested_profile: InternedString,
+    cli_features: &CliFeatures,
+    has_dev_units: HasDevUnits,
+) -> FeatureUnification {
+    let configured = ws.resolve_feature_unification();
+    if !matches!(configured, FeatureUnification::Selected) || has_dev_units == HasDevUnits::No {
+        return configured;
+    }
+    // --workspace 选中全部成员，本来就按全工作区统一；带功能开关时保持原样，两者结果一致
+    if !cli_features.features.is_empty()
+        || cli_features.all_features
+        || !cli_features.uses_default_features
+    {
+        return configured;
+    }
+    let Some(config) = active_config(ws.gctx()).filter(|c| c.unify_features == Some(true)) else {
+        return configured;
+    };
+    // 档位名写错时这里不报，随后建 Profiles 的地方会报
+    match Profiles::new(ws, requested_profile) {
+        Ok(profiles) if !is_private_profile(&config, &profiles) => FeatureUnification::Workspace,
+        _ => configured,
     }
 }
 

@@ -2654,3 +2654,105 @@ fn parallel_builds_deduplicate_cold_unit_compilation() {
     assert_eq!(run(&a, "debug"), "hello\n");
     assert_eq!(run(&b, "debug"), "hello\n");
 }
+
+/// A workspace whose members `a` and `b` depend on `dep`, `b` with its
+/// feature `loud`; programs and tests print whether `dep` has it.
+fn unifying(config: &str) -> Project {
+    let member = |name: &str, features: &str| {
+        format!(
+            r#"
+                [package]
+                name = "{name}"
+                version = "0.1.0"
+                edition = "2021"
+
+                [features]
+                extra = []
+
+                [dependencies]
+                dep = {{ path = "../dep"{features} }}
+            "#
+        )
+    };
+    let main = r#"
+        fn main() { println!("loud={} extra={}", dep::LOUD, cfg!(feature = "extra")); }
+        #[test] fn t() { println!("loud={} extra={}", dep::LOUD, cfg!(feature = "extra")); }
+    "#;
+    project_in("unify")
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                members = ["a", "b", "dep"]
+                resolver = "2"
+
+                [profile.dist]
+                inherits = "release"
+            "#,
+        )
+        .file(
+            ".cargo/config.toml",
+            &format!("[crateshare]\nstore = \"../../store\"\n{config}"),
+        )
+        .file("a/Cargo.toml", &member("a", ""))
+        .file("a/src/main.rs", main)
+        .file("b/Cargo.toml", &member("b", r#", features = ["loud"]"#))
+        .file("b/src/main.rs", main)
+        .file(
+            "dep/Cargo.toml",
+            r#"
+                [package]
+                name = "dep"
+                version = "0.1.0"
+                edition = "2021"
+
+                [features]
+                loud = []
+            "#,
+        )
+        .file(
+            "dep/src/lib.rs",
+            r#"pub const LOUD: bool = cfg!(feature = "loud");"#,
+        )
+        .build()
+}
+
+#[cargo_test]
+fn unify_features_compiles_a_dependency_once_for_all_tests() {
+    let p = unifying("unify-features = true\n");
+    shared(&p, "test -p a -- --nocapture")
+        .with_stdout_contains("loud=true extra=false")
+        .run();
+    // 换一个包测，依赖不再编第二份
+    shared(&p, "test -p b -- --nocapture")
+        .with_stdout_contains("loud=true extra=false")
+        .with_stderr_does_not_contain("[COMPILING] dep v0.1.0 ([ROOT]/unify/foo/dep)")
+        .run();
+}
+
+#[cargo_test]
+fn unify_features_leaves_programs_private_profiles_and_feature_flags_alone() {
+    let p = unifying("unify-features = true\n");
+    shared(&p, "run -p a")
+        .with_stdout_data("loud=false extra=false\n")
+        .run();
+    shared(&p, "test -p a --profile dist -- --nocapture")
+        .with_stdout_contains("loud=false extra=false")
+        .run();
+    shared(&p, "test -p a --features extra -- --nocapture")
+        .with_stdout_contains("loud=false extra=true")
+        .run();
+}
+
+#[cargo_test]
+fn features_are_not_unified_by_default() {
+    let p = unifying("");
+    shared(&p, "test -p a -- --nocapture")
+        .with_stdout_contains("loud=false extra=false")
+        .run();
+    let p = unifying("unify-features = true\n");
+    shared(&p, "test -p a -- --nocapture")
+        .env("CRATESHARE", "0")
+        .with_stdout_contains("loud=false extra=false")
+        .run();
+}
