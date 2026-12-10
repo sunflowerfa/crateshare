@@ -45,9 +45,15 @@ pub(crate) const INCREMENTAL_KEPT_FOR: u64 = 14 * DAY;
 /// caches from other checkouts': a cache started again costs seconds.
 const STARTED_INCREMENTAL_KEPT_FOR: u64 = 10 * 60;
 const OLD_LAYOUT_KEPT_FOR: u64 = 7 * DAY;
-/// Maximum incremental cache directories kept per crate name in a profile or
-/// shared incremental directory, most recently used first.
+/// Incremental cache directories kept per crate name in a profile or shared
+/// incremental directory, most recently used first, whenever they were used.
 const KEEP_INCREMENTAL: usize = 2;
+/// Those used this recently are in rotation, and kept up to
+/// [`KEEP_IN_ROTATION`]: the library, its unit tests, `cargo clippy` and each
+/// selection of packages enabling other features have one each, and an edit
+/// tested by several commands uses them in turn.
+const IN_ROTATION_FOR: u64 = DAY;
+const KEEP_IN_ROTATION: usize = 16;
 /// Active `-working` sessions modified within this window are skipped while
 /// cleaning shared incremental directories.
 const WORKING_GRACE: u64 = 60 * 60;
@@ -138,7 +144,7 @@ pub fn clean_checkout(
                 .and_then(started_line)
                 .is_some_and(|l| started.contains(&l))
         };
-        // 增量缓存按 crate 名分组排序，每个 crate 最多保留最近 KEEP_INCREMENTAL 份，
+        // 增量缓存按 crate 名分组排序，每个 crate 保留几份见 over_count，
         // 避免特性/元数据变化反复新建目录把 target/incremental 撑到数十 GB
         let mut inc_dirs: Vec<(PathBuf, u64)> = Vec::new();
         for (path, kind) in candidates(&profile) {
@@ -193,7 +199,8 @@ pub fn clean_checkout(
             } else {
                 INCREMENTAL_KEPT_FOR
             };
-            if rank < KEEP_INCREMENTAL && now.saturating_sub(at) <= kept_for {
+            let age = now.saturating_sub(at);
+            if !over_count(rank, age) && age <= kept_for {
                 continue;
             }
             let bytes = tree_bytes(&path);
@@ -445,8 +452,8 @@ fn clean_start(dir: &Path, now: u64, dry_run: bool) -> usize {
 }
 
 /// Cleans the shared incremental cache directories in `store` (`shared-incremental/`):
-/// keeps at most [`KEEP_INCREMENTAL`] most recently touched directories per crate
-/// within each profile bucket, and removes any older than [`INCREMENTAL_KEPT_FOR`].
+/// removes, within each profile bucket, those beyond what a crate may keep (see
+/// [`over_count`]) and any older than [`INCREMENTAL_KEPT_FOR`].
 /// Directories locked by a running rustc or holding a recent `-working` session
 /// are skipped. Returns the number of crate cache directories removed.
 pub fn clean_shared_incremental(store: &Path, now: u64, dry_run: bool) -> usize {
@@ -518,7 +525,8 @@ pub fn clean_shared_incremental(store: &Path, now: u64, dry_run: bool) -> usize 
                         r
                     })
                     .unwrap_or(0);
-                if rank < KEEP_INCREMENTAL && now.saturating_sub(at) <= INCREMENTAL_KEPT_FOR {
+                let age = now.saturating_sub(at);
+                if !over_count(rank, age) && age <= INCREMENTAL_KEPT_FOR {
                     continue;
                 }
                 if shared_inc_busy(&path, now) {
@@ -537,6 +545,20 @@ pub fn clean_shared_incremental(store: &Path, now: u64, dry_run: bool) -> usize 
         }
     }
     removed
+}
+
+/// Whether the incremental cache directory ranked `rank` among those of its
+/// crate, the most recently used being 0, last used `age` seconds ago, is one
+/// too many.
+fn over_count(rank: usize, age: u64) -> bool {
+    // 只按份数砍会删掉正在轮换的：清理每隔几次构建就跑，下一条命令要用的那份刚好没了，
+    // 等于从头编
+    let keep = if age <= IN_ROTATION_FOR {
+        KEEP_IN_ROTATION
+    } else {
+        KEEP_INCREMENTAL
+    };
+    rank >= keep
 }
 
 /// Crate name prefix of an incremental directory `<crate>-<stable_id>`.
@@ -1019,8 +1041,9 @@ mod tests {
         fs::create_dir_all(&p).unwrap();
         fs::write(p.join(".cargo-build-lock"), b"").unwrap();
         let now = crate::gc::now();
-        // 同一个 crate 堆了 5 份增量目录，都在 14 天内：只留最新的 2 份
-        for (i, secs_ago) in [500, 400, 300, 200, 100].into_iter().enumerate() {
+        // 同一个 crate 堆了 5 份增量目录，都在 14 天内，一天没用的只排进前 2 份才留
+        let old = [DAY + 500, DAY + 400, DAY + 300, 200, 100];
+        for (i, secs_ago) in old.into_iter().enumerate() {
             let c = p.join(format!("incremental/app-h{i}"));
             let s = c.join(format!("s-t{i}-r-h"));
             fs::create_dir_all(&s).unwrap();
@@ -1048,13 +1071,46 @@ mod tests {
     }
 
     #[test]
+    fn incremental_dirs_in_rotation_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = dir.path().join("target");
+        fs::create_dir_all(build.join("debug")).unwrap();
+        fs::write(build.join("debug/.cargo-build-lock"), b"").unwrap();
+        let store = dir.path().join("v4");
+        let now = crate::gc::now();
+        // 同一个 crate 今天轮着用了 18 份：留最近 16 份，两处一样
+        let places = [
+            build.join("debug/incremental"),
+            store.join(SHARED).join("k1").join("debug%2Fincremental"),
+        ];
+        for place in &places {
+            for i in 0..18 {
+                let c = place.join(format!("app-h{i}"));
+                fs::create_dir_all(&c).unwrap();
+                let t = FileTime::from_unix_time((now - 60 * (i + 1)) as i64, 0);
+                set_file_mtime(&c, t).unwrap();
+            }
+        }
+        assert_eq!(clean(&build, &[], now, false, None).incremental, 2);
+        assert_eq!(clean_shared_incremental(&store, now, false), 2);
+        for place in &places {
+            assert!(place.join("app-h15").exists());
+            assert!(!place.join("app-h16").exists());
+            assert!(!place.join("app-h17").exists());
+        }
+    }
+
+    #[test]
     fn shared_incremental_dirs_are_capped_and_skip_locked() {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("v4");
         fs::create_dir_all(&store).unwrap();
         let bucket = store.join(SHARED).join("k1").join("debug%2Fincremental");
         let now = crate::gc::now();
-        for (i, secs_ago) in [500, 400, 300, 100].into_iter().enumerate() {
+        for (i, secs_ago) in [DAY + 500, DAY + 400, DAY + 300, 100]
+            .into_iter()
+            .enumerate()
+        {
             let c = bucket.join(format!("app-h{i}"));
             let s = c.join(format!("s-t{i}-r-h"));
             fs::create_dir_all(&s).unwrap();
@@ -1114,7 +1170,10 @@ mod tests {
         )
         .unwrap();
         let now = crate::gc::now();
-        for (i, secs_ago) in [500, 400, 300, 100].into_iter().enumerate() {
+        for (i, secs_ago) in [DAY + 500, DAY + 400, DAY + 300, 100]
+            .into_iter()
+            .enumerate()
+        {
             let c = bucket.join(format!("app-h{i}"));
             let s = c.join(format!("s-t{i}-r-h"));
             fs::create_dir_all(&s).unwrap();

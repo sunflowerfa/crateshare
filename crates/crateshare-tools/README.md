@@ -335,9 +335,11 @@ fails with an ICE or corrupted incremental session before unblocking downstream
 (`.rmeta`), crateshare clears that crate's shared cache when the bucket is
 idle (or retries in the checkout's private incremental directory without
 touching shared caches when another build holds a lease) and retries once.
-`gc` trims each bucket under the exclusive bucket lock to at most the 2 most
-recently used directories per crate (removing directories unused for two
-weeks), and also cleans any legacy `incremental-starts/` left by older
+`gc` trims each bucket under the exclusive bucket lock to the directories each
+crate used within a day, at most 16, and otherwise its 2 most recently used
+(removing directories unused for two weeks): the library, its unit tests,
+`cargo clippy` and each selection of packages enabling other features have one
+each, and an edit tested by several commands uses them in turn. It also cleans any legacy `incremental-starts/` left by older
 versions.
 
 `gc` then cleans the build directories registered that are still there,
@@ -345,13 +347,13 @@ so they do not grow without end either. Each build marks the directory of
 every unit of its graph used, fresh or not; in each profile directory,
 `gc` removes the unit directories no build used for a week (a month in
 private profiles, never restored from the store), incremental caches
-beyond the 2 most recently used directories per crate (or unused for two
-weeks, or unused for a day in checkouts that have not built for a day unless
+beyond those each crate used within a day, at most 16, or its 2 most recently
+used (or unused for two weeks, or unused for a day in checkouts that have not built for a day unless
 wrapper-protected), and what the old layout of Cargo left
 (`deps`, `.fingerprint`, `build/<package>-<hash>`) unused for a week; in
 the unit directories it keeps, it removes the object files rustc left
 beside a library (see below). Shared incremental caches in the store
-(`shared-incremental/`) are trimmed the same way (at most 2 per crate per
+(`shared-incremental/`) are trimmed the same way (per crate and
 profile bucket, skipping directories locked by a running rustc). A unit removed is restored from the store,
 or compiled, when a build needs it again. A profile directory is skipped while any Cargo holds it: `gc`
 takes, without waiting, both the lock Cargo takes now and the one older
