@@ -466,6 +466,12 @@ fn install_platform(layout: &Layout) -> GuardOutcome {
     {
         return GuardOutcome::Unavailable(format!("cannot create guard sentinel: {e}"));
     }
+    let wanted = render_macos_plist(layout);
+    // 每重写、重新登记一次，macOS 就当它是新的后台项目，弹一次「可在后台运行」的通知：更新只换了
+    // 程序，登记没变又还在，就不动它
+    if holds(&plist, &wanted) && macos_loaded() {
+        return GuardOutcome::Installed(plist);
+    }
     // 先卸载旧的注册，避免 launchctl bootstrap 因已加载返回错误
     unload_macos_plist(&plist);
     if let Some(parent) = plist.parent() {
@@ -473,7 +479,7 @@ fn install_platform(layout: &Layout) -> GuardOutcome {
             return GuardOutcome::Unavailable(format!("cannot create LaunchAgents dir: {e}"));
         }
     }
-    if let Err(e) = fs::write(&plist, render_macos_plist(layout)) {
+    if let Err(e) = fs::write(&plist, wanted) {
         return GuardOutcome::Unavailable(format!("cannot write plist: {e}"));
     }
     let uid = unsafe { libc::geteuid() };
@@ -557,6 +563,25 @@ fn install_platform(layout: &Layout) -> GuardOutcome {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn install_platform(_layout: &Layout) -> GuardOutcome {
     GuardOutcome::Skipped("unsupported platform")
+}
+
+/// Whether the file at `path` holds `text`.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn holds(path: &Path, text: &str) -> bool {
+    fs::read(path).is_ok_and(|found| found == text.as_bytes())
+}
+
+/// Whether launchd has the guard loaded in this login session.
+#[cfg(target_os = "macos")]
+fn macos_loaded() -> bool {
+    // SAFETY: a libc call without arguments, which cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    Command::new("launchctl")
+        .args(["print", &format!("gui/{uid}/{MACOS_LABEL}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 #[cfg(target_os = "macos")]
@@ -735,6 +760,15 @@ mod tests {
         assert!(plist.contains("my &amp; cargo/bin"));
         assert!(plist.contains("my &amp; cargo/crateshare/bin/cargo-crateshare"));
         assert!(plist.contains("<string>guard-run</string>"));
+        // 同一个安装位置每次写出的都一样：更新时凭它认出登记没变
+        assert_eq!(plist, render_macos_plist(&layout));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("guard.plist");
+        assert!(!holds(&file, &plist));
+        fs::write(&file, &plist).unwrap();
+        assert!(holds(&file, &plist));
+        fs::write(&file, plist.replace("guard-run", "other")).unwrap();
+        assert!(!holds(&file, &plist));
 
         let (p_unit, s_unit) = render_systemd_units(&layout);
         assert!(p_unit.contains("PathChanged=/Users/%%u/${USER}/my & cargo/bin"));
