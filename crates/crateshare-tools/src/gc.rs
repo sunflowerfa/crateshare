@@ -1099,12 +1099,14 @@ fn older_formats(dir: &Path) -> Vec<PathBuf> {
         if !older || !path.join("units").is_dir() {
             continue;
         }
-        // 改了名没删完的残余也是库自己的
+        // 改了名没删完的残余也是库自己的；访达打开过的目录里会多一个 .DS_Store
         let only_store = fs::read_dir(&path).is_ok_and(|l| {
             l.flatten().all(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|n| STORE_NAMES.contains(&n) || n.starts_with(".crateshare-gone-"))
+                e.file_name().to_str().is_some_and(|n| {
+                    STORE_NAMES.contains(&n)
+                        || n.starts_with(".crateshare-gone-")
+                        || n == ".DS_Store"
+                })
             })
         });
         if only_store {
@@ -1259,6 +1261,9 @@ mod tests {
         assert_eq!(older_formats(dir.path()), [old.clone()]);
         // 改了名没删完的残余不妨碍认出旧库
         fs::create_dir_all(old.join(".crateshare-gone-1-1")).unwrap();
+        assert_eq!(older_formats(dir.path()), [old.clone()]);
+        // 访达写的 .DS_Store 也不妨碍
+        fs::write(old.join(".DS_Store"), b"").unwrap();
         assert_eq!(older_formats(dir.path()), [old.clone()]);
         // 认不出来的东西：不当旧库
         fs::write(old.join("notes.txt"), b"").unwrap();
