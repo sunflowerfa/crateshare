@@ -17,8 +17,9 @@
 //! previous any more) and no other uses are removed once it registered,
 //! recent or not, when it stopped using them within an hour of their build,
 //! or only it could restore them: the versions edits went through. A build
-//! that stopped using entries starts a `gc` for them; one restored since is
-//! kept. The entries only build directories that are gone used are removed
+//! that stopped using entries starts a `gc` for them, at most once in five
+//! minutes; one restored since is kept. The directory of a unit left without
+//! entries is removed once nothing changed in it for an hour. The entries only build directories that are gone used are removed
 //! at once, as are those no build directory uses and nothing used for a
 //! month, and those no build directory uses that only the checkout that
 //! built them can restore. The other entries no build directory uses are
@@ -579,7 +580,7 @@ fn clean(
     };
     // 登记读得出来才动旧格式库
     list_or_remove_old_formats(dir, dry_run, old_formats, true, say)?;
-    let entries = list_entries(store);
+    let (entries, bare) = list_entries(store, now);
     let checkouts = registered
         .into_iter()
         .map(|(file, used)| {
@@ -616,6 +617,12 @@ fn clean(
                 String::new()
             }
         ));
+        if !bare.is_empty() {
+            say(format!(
+                "would remove {} directories of units without entries",
+                bare.len()
+            ));
+        }
         if !after_build {
             clean_builds(store, &checkouts, private_profiles, now, true, say);
         }
@@ -705,6 +712,15 @@ fn clean(
             ""
         }
     ));
+    let bare = bare
+        .iter()
+        .filter(|unit| store.remove_bare_unit(unit).unwrap_or(false))
+        .count();
+    if bare > 0 {
+        say(format!(
+            "removed {bare} directories of units without entries"
+        ));
+    }
     if let Some(bytes) = plan.over_limit {
         // 保留的条目本身就超了上限：不删，只提醒
         eprintln_warning(&format!(
@@ -802,21 +818,33 @@ pub(crate) fn modified(path: &Path) -> Option<u64> {
     fs::metadata(path).and_then(|m| m.modified()).ok().map(secs)
 }
 
-/// Every entry of the store, with its size and when it was last used.
-fn list_entries(store: &Store) -> Vec<EntryInfo> {
-    let mut out = Vec::new();
+/// Every entry of the store, with its size and when it was last used, and
+/// the directories of units that hold none and were not changed for an hour.
+fn list_entries(store: &Store, now: u64) -> (Vec<EntryInfo>, Vec<PathBuf>) {
+    let (mut out, mut bare) = (Vec::new(), Vec::new());
     let Ok(prefixes) = fs::read_dir(store.root().join("units")) else {
-        return out;
+        return (out, bare);
     };
     for prefix in prefixes.flatten() {
         let Ok(units) = fs::read_dir(prefix.path()) else {
             continue;
         };
         for unit in units.flatten() {
-            let Ok(list) = fs::read_dir(unit.path().join("entries")) else {
-                continue;
+            let mut list = match fs::read_dir(unit.path().join("entries")) {
+                Ok(list) => list.flatten().peekable(),
+                Err(e) => {
+                    // 条目删掉后剩下的锁和输入清单：不清的话越积越多，每次清理都要走一遍
+                    if e.kind() == io::ErrorKind::NotFound && idle(&unit.path(), now) {
+                        bare.push(unit.path());
+                    }
+                    continue;
+                }
             };
-            for entry in list.flatten() {
+            if list.peek().is_none() && idle(&unit.path(), now) {
+                bare.push(unit.path());
+                continue;
+            }
+            for entry in list {
                 let dir = entry.path();
                 let Some(rel) = store.relative(&dir) else {
                     continue;
@@ -834,7 +862,10 @@ fn list_entries(store: &Store) -> Vec<EntryInfo> {
                 });
                 out.push(EntryInfo {
                     rel,
-                    bytes: tree_bytes(&dir),
+                    bytes: loaded
+                        .as_ref()
+                        .and_then(Entry::recorded_bytes)
+                        .unwrap_or_else(|| tree_bytes(&dir)),
                     used_at: modified(&dir).unwrap_or(0).max(built_at),
                     built_at,
                     program,
@@ -843,7 +874,12 @@ fn list_entries(store: &Store) -> Vec<EntryInfo> {
             }
         }
     }
-    out
+    (out, bare)
+}
+
+/// Whether the directory of a unit was not changed for an hour.
+fn idle(unit: &Path, now: u64) -> bool {
+    modified(unit).is_some_and(|t| now.saturating_sub(t) > HOUR)
 }
 
 pub(crate) fn tree_bytes(dir: &Path) -> u64 {
@@ -1065,7 +1101,7 @@ fn list_or_remove_old_formats(
 /// The stores of older formats in `dir`: directories `v<N>` holding only
 /// what a store holds.
 fn older_formats(dir: &Path) -> Vec<PathBuf> {
-    const STORE_NAMES: [&str; 17] = [
+    const STORE_NAMES: [&str; 18] = [
         "units",
         "tmp",
         "id",
@@ -1073,6 +1109,7 @@ fn older_formats(dir: &Path) -> Vec<PathBuf> {
         "checkouts.lock",
         "built-deps",
         "gc-stamp",
+        "gc-after-stamp",
         "gc.lock",
         "gc-spare",
         "gc-added",
@@ -1268,6 +1305,33 @@ mod tests {
         // 认不出来的东西：不当旧库
         fs::write(old.join("notes.txt"), b"").unwrap();
         assert!(older_formats(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn units_left_without_entries_are_listed_once_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let units = store.root().join("units").join("ab");
+        // 删掉条目后剩下的两种样子：没有 entries，或它是空的
+        for unit in ["ab01", "ab02"] {
+            fs::create_dir_all(units.join(unit)).unwrap();
+            fs::write(units.join(unit).join("lock"), b"").unwrap();
+            fs::write(units.join(unit).join("inputs.json"), b"[]").unwrap();
+        }
+        fs::create_dir(units.join("ab02").join("entries")).unwrap();
+        let entry = units.join("ab03").join("entries").join("e");
+        fs::create_dir_all(entry.join("files")).unwrap();
+        fs::write(entry.join("files").join("libx.rlib"), b"rlib").unwrap();
+        let (entries, bare) = list_entries(&store, now());
+        assert_eq!((entries.len(), bare.len()), (1, 0));
+        // 没有记下大小的条目照样逐个文件量
+        assert_eq!(entries[0].bytes, 4);
+        let (entries, mut bare) = list_entries(&store, now() + 2 * HOUR);
+        bare.sort();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(bare, [units.join("ab01"), units.join("ab02")]);
+        assert!(bare.iter().all(|u| store.remove_bare_unit(u).unwrap()));
+        assert!(entry.exists());
     }
 
     #[test]

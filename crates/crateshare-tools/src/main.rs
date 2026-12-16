@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::{Layout, exe, is_crateshare_launcher_bytes};
-use crateshare_store::{FORMAT, Units, hash_file, load_units};
+use crateshare_store::{FORMAT, Store, Units, hash_file, load_units};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -373,12 +373,12 @@ fn status(layout: &Layout, opts: &Opts) -> Result<()> {
     }
     match find_store(opts)? {
         Found::Store(dir) => {
-            let (entries, bytes) = measure(&dir.join(format!("v{FORMAT}")));
-            println!(
-                "store: {} ({entries} units, {})",
-                dir.display(),
-                size(bytes)
-            );
+            // 只看已有的库，不新建
+            match Store::open_existing(&dir) {
+                Ok(Some(store)) => println!("store: {} ({})", dir.display(), measure(&store)),
+                Ok(None) => println!("store: {} (empty)", dir.display()),
+                Err(e) => println!("store: {} (cannot be read: {e})", dir.display()),
+            }
         }
         Found::Off(why) => println!("store: none here ({why})"),
     }
@@ -1009,12 +1009,15 @@ fn clear(opts: &Opts) -> Result<()> {
         println!("{} is empty", dir.display());
         return Ok(());
     }
-    let (entries, bytes) = measure(&current);
+    // 读不出来的库也能清空：只是说不出里面有多少
+    let held = match Store::open_existing(&dir) {
+        Ok(Some(store)) => measure(&store).to_string(),
+        _ => "a store that cannot be read".to_owned(),
+    };
     if !opts.yes {
         println!(
-            "{} holds {entries} units ({}); run with --yes to remove them",
-            dir.display(),
-            size(bytes)
+            "{} holds {held}; run with --yes to remove them",
+            dir.display()
         );
         return Ok(());
     }
@@ -1043,39 +1046,48 @@ fn clear(opts: &Opts) -> Result<()> {
     fs::rename(&current, &doomed).map_err(|e| format!("cannot clear `{}`: {e}", dir.display()))?;
     drop(_shared_root_lock);
     remove_tree(&doomed).map_err(|e| format!("cannot remove `{}`: {e}", doomed.display()))?;
-    println!(
-        "removed {entries} units ({}) from {}",
-        size(bytes),
-        dir.display()
-    );
+    println!("removed {held} from {}", dir.display());
     Ok(())
 }
 
-/// The number of entries in a store directory and the bytes of their files.
-/// Restored copies share blocks with the entries on file systems that clone,
-/// so this is more than the disk space the store alone takes.
-pub(crate) fn measure(dir: &Path) -> (u64, u64) {
-    let (mut entries, mut bytes) = (0, 0);
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(list) = fs::read_dir(&d) else {
-            continue;
-        };
-        for e in list.flatten() {
-            let Ok(meta) = e.metadata() else {
-                continue;
-            };
-            if meta.is_dir() {
-                stack.push(e.path());
-            } else {
-                bytes += meta.len();
-                if e.file_name() == "manifest.json" {
-                    entries += 1;
-                }
+/// What a store holds. Restored copies share blocks with the entries on file
+/// systems that clone, so this is more than the disk space the store alone
+/// takes.
+pub(crate) struct Held {
+    units: usize,
+    /// Of the entries: what `crateshare.max-size` limits.
+    bytes: u64,
+    /// Of the incremental caches the checkouts share.
+    incremental: u64,
+}
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} units, {}", self.units, size(self.bytes))?;
+        if self.incremental > 0 {
+            write!(f, "; incremental caches, {}", size(self.incremental))?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn measure(store: &Store) -> Held {
+    // 只问文件属性，不读清单：几万个小文件的内容不在系统缓存里时，读一遍比问属性慢一倍
+    let (mut units, mut bytes) = (0, 0);
+    let dirs = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten();
+    for prefix in dirs(&store.root().join("units")) {
+        for unit in dirs(&prefix.path()) {
+            for entry in dirs(&unit.path().join("entries")) {
+                units += 1;
+                bytes += gc::tree_bytes(&entry.path());
             }
         }
     }
-    (entries, bytes)
+    Held {
+        units,
+        bytes,
+        incremental: gc::tree_bytes(&store.root().join(crateshare_store::incremental::SHARED)),
+    }
 }
 
 /// Removes a cleared store directory, whose files may be read-only, without

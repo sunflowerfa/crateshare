@@ -6,7 +6,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crateshare_store::{FORMAT, Origin, Store, load_units};
+use crateshare_store::{Origin, Store, load_units};
 use serde::Deserialize;
 
 use crate::Result;
@@ -99,8 +99,7 @@ fn find_build_dir() -> Result<PathBuf> {
 /// registered in it.
 pub fn usage(dir: &Path) -> Result<()> {
     let store = Store::open(dir).map_err(|e| format!("cannot open the store: {e}"))?;
-    let (units, bytes) = measure(&dir.join(format!("v{FORMAT}")));
-    println!("store {}: {units} units, {}", dir.display(), size(bytes));
+    println!("store {}: {}", dir.display(), measure(&store));
     let Some(mut registered) = store.checkouts() else {
         return Err("cannot read the registrations of the store".to_owned());
     };

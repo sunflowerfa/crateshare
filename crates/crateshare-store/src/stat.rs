@@ -83,6 +83,22 @@ impl Stat {
         Ok(stat)
     }
 
+    /// Whether `file`, open, is still the file at `path`: not once it was
+    /// removed, or another was put in its place.
+    pub(crate) fn is_at(file: &std::fs::File, path: &Path) -> bool {
+        let Ok(metadata) = file.metadata() else {
+            return false;
+        };
+        #[cfg_attr(not(windows), expect(unused_mut, reason = "changed on Windows"))]
+        let mut open = Stat::from_metadata(&metadata);
+        #[cfg(windows)]
+        if let Some((dev, ino, _)) = identity(file) {
+            open.dev = dev;
+            open.ino = ino;
+        }
+        Stat::of(path).is_ok_and(|there| (there.dev, there.ino) == (open.dev, open.ino))
+    }
+
     /// Without the device and inode on Windows, and with the write time as
     /// the change time there: [`Stat::of`] tells them.
     pub fn from_metadata(m: &Metadata) -> Stat {

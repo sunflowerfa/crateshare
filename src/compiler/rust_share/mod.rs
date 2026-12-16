@@ -1396,6 +1396,10 @@ impl Session {
     }
 }
 
+/// The least time between two cleanings of the store alone, started by builds
+/// that stopped using entries.
+const CLEAN_AFTER_BUILD_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 impl Session {
     /// Counts the size of an entry this build stored.
     fn stored(&self, entry: &Path) {
@@ -1410,7 +1414,9 @@ impl Session {
 
     /// Starts `cargo crateshare gc --auto` in the background, at most once an
     /// hour, or sooner once the builds since the last one stored more than
-    /// half of what the entries no build directory uses may take.
+    /// half of what the entries no build directory uses may take. In between,
+    /// a build that stopped using entries has the store alone cleaned, at
+    /// most once in [`CLEAN_AFTER_BUILD_EVERY`].
     fn start_gc(&self, replaced: bool) {
         let Some(tool) = &self.gc_tool else {
             return;
@@ -1440,14 +1446,25 @@ impl Session {
         } else if stored > 0 {
             let _ = fs::write(root.join("gc-added"), added.to_string());
         }
-        // 之前的 gc 连清五遍后留下的请求也接着做
-        let pending = root.join("gc-again").exists() || root.join("gc-full").exists();
-        if !full && !replaced && !pending {
-            return;
-        }
         if replaced {
             // 正在跑的 gc 看到它会再清一遍，这次起的 gc 拿不到锁也不会漏掉
             let _ = fs::write(root.join("gc-again"), b"");
+        }
+        // 每次清理都要走一遍整个库：连着改代码时隔几分钟才清一次，请求留在 gc-again 里，由之后的
+        // 构建接着做；其间存得太多时，上面按 gc-spare 提前整清
+        let after_stamp = root.join("gc-after-stamp");
+        let rested = fs::metadata(&after_stamp)
+            .and_then(|m| m.modified())
+            .map_or(true, |t| {
+                t.elapsed().map_or(true, |e| e > CLEAN_AFTER_BUILD_EVERY)
+            });
+        // 之前的 gc 连清五遍后留下的请求也接着做
+        let asked = root.join("gc-full").exists() || (rested && root.join("gc-again").exists());
+        if !full && !asked {
+            return;
+        }
+        if !full {
+            let _ = fs::write(&after_stamp, b"");
         }
         let Some(store) = self.store.root().parent() else {
             return;

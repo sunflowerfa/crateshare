@@ -25,6 +25,10 @@ use crate::stat::Stat;
 /// the content its manifest lists.
 const STATS: &str = "stats.json";
 
+/// Times the lock of a unit is taken again when `gc` removed it meanwhile.
+/// Bounded for file systems whose files do not keep their number.
+const LOCK_TRIES: usize = 16;
+
 /// Entries of a pre-key looked at, newest first. More than this many
 /// versions of one unit are rarely worth verifying one by one.
 const MAX_CANDIDATES: usize = 32;
@@ -257,12 +261,33 @@ impl Store {
     /// Locks `pre_key` for compiling, waiting while another build holds it.
     pub fn lock(&self, pre_key: &Key) -> io::Result<UnitLock> {
         let dir = self.unit(pre_key);
-        fs::create_dir_all(&dir)?;
+        let path = dir.join("lock");
+        let mut waited = false;
+        // 清理会删掉没有条目的单元目录，连同锁文件：打开或等锁时它被删了，锁住的就是一个没人
+        // 再看得到的文件，要重新来
+        for _ in 0..LOCK_TRIES {
+            let mut lock = match Self::lock_file(&dir, &path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            waited |= lock.waited;
+            if lock._file.as_ref().is_none_or(|f| Stat::is_at(f, &path)) {
+                lock.waited = waited;
+                return Ok(lock);
+            }
+        }
+        let mut lock = Self::lock_file(&dir, &path)?;
+        lock.waited |= waited;
+        Ok(lock)
+    }
+
+    fn lock_file(dir: &Path, path: &Path) -> io::Result<UnitLock> {
+        fs::create_dir_all(dir)?;
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join("lock"))?;
+            .open(path)?;
         #[expect(
             clippy::disallowed_methods,
             reason = "the store degrades to no locking where locks are unsupported"
@@ -290,6 +315,46 @@ impl Store {
             _file: Some(file),
             waited,
         })
+    }
+
+    /// Removes the directory of a unit in `units/` that holds no entry, with
+    /// its lock and the inputs seen. Returns whether it did: not when it
+    /// holds an entry, or a build holds its lock.
+    pub fn remove_bare_unit(&self, unit: &Path) -> io::Result<bool> {
+        let path = unit.join("lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        // 锁不上（有构建在用，或文件系统不支持锁）就不删，也不等
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a unit whose lock cannot be taken is left alone"
+        )]
+        if file.try_lock().is_err() {
+            return Ok(false);
+        }
+        let lock = UnitLock {
+            _file: Some(file),
+            waited: false,
+        };
+        if lock._file.as_ref().is_none_or(|f| !Stat::is_at(f, &path)) {
+            return Ok(false);
+        }
+        match fs::remove_dir(unit.join("entries")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Ok(false),
+            _ => {}
+        }
+        for file in fs::read_dir(unit)?.flatten() {
+            if file.file_name() != "lock" {
+                fs::remove_file(file.path())?;
+            }
+        }
+        fs::remove_file(&path)?;
+        drop(lock);
+        // 这时又有构建来用：它重新建了锁文件，目录删不掉，留给它
+        Ok(fs::remove_dir(unit).is_ok())
     }
 
     /// Records that a third-party `Build` unit identified by `sig` has a
@@ -380,6 +445,16 @@ impl Entry {
             manifest,
             stats,
         })
+    }
+
+    /// The size of its output files, as recorded when they were stored;
+    /// `None` when it was not recorded for all of them.
+    pub fn recorded_bytes(&self) -> Option<u64> {
+        self.manifest
+            .files
+            .iter()
+            .map(|(name, _)| self.stats.get(name).map(|s| s.size))
+            .sum()
     }
 
     /// Whether every file of the entry has the content its manifest lists.
@@ -663,6 +738,52 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         drop(first);
         assert!(waiter.join().unwrap());
+    }
+
+    #[test]
+    fn units_without_entries_are_removed_and_locked_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let pk = KeyHasher::new("t").str("unit").finish();
+        let unit = store.unit(&pk);
+        store.remember_inputs(&pk, &["a".into()]).unwrap();
+        let held = store.lock(&pk).unwrap();
+        // 有构建拿着锁：不删，也不等
+        assert!(!store.remove_bare_unit(&unit).unwrap());
+        // 有条目：不删
+        drop(held);
+        fs::create_dir_all(unit.join("entries").join("e")).unwrap();
+        assert!(!store.remove_bare_unit(&unit).unwrap());
+        assert_eq!(store.known_inputs(&pk), ["a"]);
+        // 条目没了：连同锁和输入清单一起删，之后照样能锁
+        fs::remove_dir(unit.join("entries").join("e")).unwrap();
+        assert!(store.remove_bare_unit(&unit).unwrap());
+        assert!(!unit.exists());
+        assert!(!store.lock(&pk).unwrap().waited);
+        assert!(unit.join("lock").exists());
+    }
+
+    // Windows 上锁着的文件删掉后目录要等句柄关了才删得掉，这里模拟不出来
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_removed_while_waited_for_is_taken_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let pk = KeyHasher::new("t").str("unit").finish();
+        let unit = store.unit(&pk);
+        let first = store.lock(&pk).unwrap();
+        let root = dir.path().to_path_buf();
+        let waiter = std::thread::spawn(move || {
+            let store = Store::open(&root).unwrap();
+            let lock = store.lock(&pk).unwrap();
+            let there = Stat::is_at(lock._file.as_ref().unwrap(), &store.unit(&pk).join("lock"));
+            (lock.waited, there)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // 像清理那样，拿着锁删掉整个目录
+        fs::remove_dir_all(&unit).unwrap();
+        drop(first);
+        assert_eq!(waiter.join().unwrap(), (true, true));
     }
 
     #[test]

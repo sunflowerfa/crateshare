@@ -90,7 +90,7 @@ warning.
 | `crateshare.private-profiles` | profiles never shared, `["dist"]` by default: builds that ship do not depend on the store |
 | `crateshare.build-scripts` | path packages whose build script runs are shared, by name or `name@version`, see below; none by default |
 | `crateshare.unshared-build-scripts` | packages whose build script runs are never shared, by name or `name@version`; `["*"]` for all |
-| `cargo crateshare status` | the release installed, whether crateshare is installed, and the store used here |
+| `cargo crateshare status` | the release installed, whether crateshare is installed, and the store used here: its units, their size, which `max-size` limits, and that of the shared incremental caches |
 | `cargo crateshare sources <program>` | the units linked into a program, and the checkout and commit each was built in |
 | `cargo crateshare why` | what the last build here compiled, or ran, rather than restored, and why: the file that changed, the dependency that changed, the flags or the toolchain |
 | `cargo crateshare usage` | the size of the store, and of each build directory using it: in all, restored from the store, incremental caches |
@@ -214,7 +214,8 @@ versions edits went through are those it stopped using within an hour of
 their build, or that only it could restore: `gc` removes them once no
 build directory uses them, without waiting ten minutes, unless restored
 since. A build that stopped using entries starts a `gc` of the store alone
-at its end (`--after-build`; the build directories are left to the hourly
+at its end, at most once in five minutes (until then the request waits for a
+later build) (`--after-build`; the build directories are left to the hourly
 one). A `gc` leaves its request in the store (`gc-again`, or `gc-full`
 for the store and the build directories) before it tries the lock: when
 another holds it, that one does it once done, looking again after it lets
@@ -237,7 +238,8 @@ be read, or the store itself cannot, `gc` removes nothing, old formats
 included. The registration of a removed build
 directory is dropped once its entries are dealt with. One `gc` runs at a
 time, holding a lock in the store directory; `-n` takes no lock and
-writes nothing. Stores of older formats, never read again, are
+writes nothing. The directory of a unit left without
+entries is removed once nothing changed in it for an hour. Stores of older formats, never read again, are
 listed, and removed only with `--old-formats`. When `crateshare` is
 installed, a build that shared units starts `gc` in the background at its
 end, once an hour, or sooner when the builds since the last one stored

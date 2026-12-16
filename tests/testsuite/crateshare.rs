@@ -1169,6 +1169,41 @@ fn by_default_what_an_edit_replaced_goes_after_the_build() {
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    // 接着又改：刚清过，这次不再起，只把请求留给之后的构建
+    let store = fs::read_dir(paths::root().join("store"))
+        .unwrap()
+        .flatten()
+        .map(|s| s.path())
+        .find(|s| s.join("gc-after-stamp").exists())
+        .unwrap();
+    let cleanings = || {
+        fs::read_to_string(&log)
+            .unwrap()
+            .matches("--after-build")
+            .count()
+    };
+    let before = cleanings();
+    fs::remove_file(store.join("gc-again")).unwrap();
+    a.change_file("bar/src/lib.rs", &BAR.replace("hello", "hello 2"));
+    shared(&a, "build").run();
+    assert!(store.join("gc-again").exists());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(cleanings(), before);
+    // 隔够了时间，没改动到条目的构建也把留下的请求做掉
+    let stamp = fs::File::options()
+        .write(true)
+        .open(store.join("gc-after-stamp"))
+        .unwrap();
+    stamp
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(600))
+        .unwrap();
+    a.change_file("bar/src/lib.rs", &BAR.replace("hello", "hello 3"));
+    shared(&a, "build").run();
+    let started = std::time::Instant::now();
+    while cleanings() == before {
+        assert!(started.elapsed().as_secs() < 30, "no gc started later");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 #[cfg(unix)]
