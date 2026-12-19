@@ -383,7 +383,7 @@ mod rustdoc;
 use crate::util::data_structures::HashMap;
 use std::collections::hash_map::Entry;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::fs::File;
 use std::hash::{self, Hash, Hasher};
@@ -1632,12 +1632,24 @@ fn calculate_normal(
 
     // Figure out what the outputs of our unit is, and we'll be storing them
     // into the fingerprint as well.
-    let outputs = build_runner
+    let mut outputs: Vec<PathBuf> = build_runner
         .outputs(unit)?
         .iter()
         .filter(|output| !matches!(output.flavor, FileFlavor::DebugInfo | FileFlavor::Auxiliary))
         .map(|output| output.path.clone())
         .collect();
+    // crateshare: a third-party `rlib` unit promoted to `Build` that this graph only consumes
+    // for its `.rmeta` is downgraded in place to a metadata-only check when its store entry
+    // misses (see `rust_share::check_fallback_plan`), which leaves no `.rlib` on disk. Requiring
+    // the `.rlib` would make the unit, and everything downstream of it, dirty on every run.
+    // A `cargo build` graph does not meet the condition and still requires it.
+    if super::rust_share::downgradable_to_check(build_runner, unit)
+        && outputs
+            .iter()
+            .any(|p| p.extension() == Some(OsStr::new("rmeta")))
+    {
+        outputs.retain(|p| p.extension() == Some(OsStr::new("rmeta")));
+    }
 
     // Fill out a bunch more information that we'll be tracking typically
     // hashed to take up less space on disk as we just need to know when things

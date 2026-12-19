@@ -2746,6 +2746,163 @@ fn check_and_doc_reuse_build_external_dependencies() {
         .run();
 }
 
+/// Compiles `sdkdemo` as a static library into a `good` directory and leaves
+/// a `bad` one empty: a build script pointing `rustc` at `bad` cannot link it.
+fn sdk_dirs(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let good = root.join("sdk_good");
+    let bad = root.join("sdk_bad");
+    fs::create_dir_all(&good).unwrap();
+    fs::create_dir_all(&bad).unwrap();
+    let src = root.join("sdkdemo.rs");
+    fs::write(
+        &src,
+        "#[unsafe(no_mangle)] pub extern \"C\" fn sdkdemo_val() -> u32 { 77 }\n",
+    )
+    .unwrap();
+    let status = std::process::Command::new("rustc")
+        .args([
+            "--crate-type=staticlib",
+            "--crate-name=sdkdemo",
+            "--out-dir",
+        ])
+        .arg(&good)
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to compile staticlib sdkdemo");
+    (good, bad)
+}
+
+#[cargo_test]
+fn check_with_a_target_reuses_build_entries_and_settles_when_they_miss() {
+    // 带 `--target` 时库是目标单元（本机三元组也一样），build 脚本与过程宏才是本机单元：
+    // check 同样复用 build 的条目；条目对不上而退回只检查的库，之后不再每次重检，也能被别的副本直接恢复
+    Package::new("xt_leaf", "0.1.0")
+        .file("src/lib.rs", "pub fn leaf() -> u32 { 7 }")
+        .publish();
+    Package::new("xt_mid", "0.1.0")
+        .dep("xt_leaf", "0.1.0")
+        .file("src/lib.rs", "pub fn mid() -> u32 { xt_leaf::leaf() + 1 }")
+        .publish();
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[crateshare]\nstore = \"store\"\n",
+    )
+    .unwrap();
+    let target = rustc_host();
+    let build = format!("build --target {target}");
+    let check = format!("check --target {target}");
+
+    // 1. 一个副本 build，另一个全新副本 check：两个外部库都从 build 的条目恢复，只检查本地代码
+    let manifest = r#"
+        [package]
+        name = "app"
+        version = "0.1.0"
+        edition = "2021"
+        [dependencies]
+        xt_mid = "0.1.0"
+    "#;
+    let a = project_in("xt_a")
+        .file("Cargo.toml", manifest)
+        .file("src/lib.rs", "pub fn run() -> u32 { xt_mid::mid() }")
+        .build();
+    let b = project_in("xt_b")
+        .file("Cargo.toml", manifest)
+        .file("src/lib.rs", "pub fn run() -> u32 { xt_mid::mid() + 10 }")
+        .build();
+    shared(&a, &build).run();
+    shared(&b, &check).run();
+    assert_eq!(report(&b), (2, 1), "{}", not_stored(&b));
+    shared(&b, &check)
+        .with_stderr_does_not_contain("[CHECKING] [..]")
+        .with_stderr_does_not_contain("[COMPILING] [..]")
+        .run();
+
+    // 2. build 脚本换了 SDK 目录，完整键对不上：库退回只检查并成功
+    let (good, bad) = sdk_dirs(&root);
+    Package::new("xt_sdk", "0.1.0")
+        .file(
+            "build.rs",
+            r#"
+            fn main() {
+                println!("cargo:rerun-if-env-changed=DEMO_SDK_DIR");
+                if let Ok(dir) = std::env::var("DEMO_SDK_DIR") {
+                    println!("cargo:rustc-link-search=native={dir}");
+                }
+            }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+            #[link(name = "sdkdemo", kind = "static")]
+            unsafe extern "C" {
+                pub fn sdkdemo_val() -> u32;
+            }
+            pub fn value() -> u32 {
+                unsafe { sdkdemo_val() }
+            }
+            "#,
+        )
+        .publish();
+    let sdk_manifest = r#"
+        [package]
+        name = "sdk_app"
+        version = "0.1.0"
+        edition = "2021"
+        [dependencies]
+        xt_sdk = "0.1.0"
+    "#;
+    let sdk_a = project_in("xt_sdk_a")
+        .file("Cargo.toml", sdk_manifest)
+        .file(
+            "src/main.rs",
+            "fn main() { println!(\"{}\", xt_sdk::value()); }",
+        )
+        .build();
+    let sdk_b = project_in("xt_sdk_b")
+        .file("Cargo.toml", sdk_manifest)
+        .file(
+            "src/main.rs",
+            "fn main() { println!(\"{}\", xt_sdk::value() + 1); }",
+        )
+        .build();
+    shared(&sdk_a, &build).env("DEMO_SDK_DIR", &good).run();
+    shared(&sdk_a, &check).env("DEMO_SDK_DIR", &bad).run();
+
+    // 3. 退回的库没有 `.rlib`，以往每次 check 都因此重检它；现在无改动时不再重编
+    shared(&sdk_a, &check)
+        .env("DEMO_SDK_DIR", &bad)
+        .with_stderr_does_not_contain("[CHECKING] [..]")
+        .with_stderr_does_not_contain("[COMPILING] [..]")
+        .run();
+
+    // 4. 退回时检查的结果也入库：另一个全新副本直接恢复，不再自己检查一遍
+    shared(&sdk_b, &check).env("DEMO_SDK_DIR", &bad).run();
+    let compiled = last_build(&sdk_b)["compiled"].to_string();
+    assert!(!compiled.contains("xt_sdk 0.1.0 (lib)"), "{compiled}");
+    assert_eq!(report(&sdk_b).1, 1, "{compiled}");
+
+    // 5. 退回的库不会被真正的 build 当作新鲜的：空目录里 build 失败，换回有效目录照常链接运行
+    shared(&sdk_a, &build)
+        .env("DEMO_SDK_DIR", &bad)
+        .with_status(101)
+        .with_stderr_contains("[ERROR] could not find native static library `sdkdemo`[..]")
+        .run();
+    shared(&sdk_a, &build).env("DEMO_SDK_DIR", &good).run();
+    let bin = sdk_a
+        .root()
+        .join("target")
+        .join(&target)
+        .join("debug")
+        .join("sdk_app");
+    let out = std::process::Command::new(bin).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "77\n");
+}
+
 #[cfg(unix)]
 #[cargo_test]
 fn parallel_builds_deduplicate_cold_unit_compilation() {

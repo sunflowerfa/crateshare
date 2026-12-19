@@ -384,6 +384,18 @@ fn only_rmeta_needed_in_graph(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -
     has_consumer
 }
 
+/// Whether `unit` is a third-party `rlib`-only `Build` unit that this graph
+/// consumes only for its `.rmeta`: a promoted `cargo check` / `clippy` / `doc`
+/// dependency. Executing it may downgrade it to a metadata-only check
+/// ([`check_fallback_plan`]), which leaves it without its `.rlib`.
+pub(crate) fn downgradable_to_check(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    !unit.pkg.package_id().source_id().is_path()
+        && !unit.is_std
+        && matches!(unit.mode, CompileMode::Build)
+        && is_rlib_only(&unit.target)
+        && only_rmeta_needed_in_graph(build_runner, unit)
+}
+
 /// Downgrades a `Build` invocation of a promoted external `rlib` dependency
 /// back to metadata-only `Check` (`--emit=dep-info,metadata`) when its store
 /// entry misses or fails verification at execution time.
@@ -501,12 +513,7 @@ pub fn check_fallback_plan(
     outputs: &[OutputFile],
     rustc_dep_info: &Path,
 ) -> Option<CheckFallbackPlan> {
-    if unit.pkg.package_id().source_id().is_path()
-        || unit.is_std
-        || !matches!(unit.mode, CompileMode::Build)
-        || !is_rlib_only(&unit.target)
-        || !only_rmeta_needed_in_graph(build_runner, unit)
-    {
+    if !downgradable_to_check(build_runner, unit) {
         return None;
     }
     let non_check_outputs = outputs
@@ -1773,6 +1780,9 @@ pub struct UnitShare {
     /// needs `.rmeta` (e.g. `check`/`clippy`/`doc`), allowing execution-time
     /// downgrade back to `--emit=dep-info,metadata` if full-key restore misses.
     fallback_to_check: bool,
+    /// Whether [`UnitShare::start`] downgraded this unit to a metadata-only
+    /// check and keyed it afresh, so it is shared as a check unit from then on.
+    downgraded: bool,
 }
 
 /// What rustc printed when it built a restored unit, to print again.
@@ -1806,8 +1816,9 @@ pub struct Started {
     /// if rustc trips over a corrupted session before unblocking downstream.
     shared_inc: Option<(PathBuf, PathBuf, String)>,
     /// Whether this promoted `Build` unit downgraded to metadata-only `Check`
-    /// at execution time after a full-key restore miss, so [`Started::finish`]
-    /// must not publish partial outputs or record `built-deps`.
+    /// at execution time after a full-key restore miss and could not be keyed
+    /// again, so [`Started::finish`] must not publish partial outputs or
+    /// record `built-deps`.
     degraded_to_check: bool,
 }
 
@@ -1910,6 +1921,7 @@ impl UnitShare {
             own_no_embed_metadata,
             built_dep_sig,
             fallback_to_check,
+            downgraded: false,
             session,
             out_dir: out_dir.to_path_buf(),
             outputs: names,
@@ -1924,7 +1936,11 @@ impl UnitShare {
     /// lock and records its known inputs for [`Started::finish`]. `None` if
     /// the unit cannot be keyed.
     #[tracing::instrument(skip_all)]
-    pub fn start(self, rustc: &mut ProcessBuilder, invocation_time: FileTime) -> Option<Started> {
+    pub fn start(
+        mut self,
+        rustc: &mut ProcessBuilder,
+        invocation_time: FileTime,
+    ) -> Option<Started> {
         // 先在候选副本上准备共享增量与并行前端参数，确认 pre_key 成功（即后续必然走
         // Runner 的租约执行路径）后才提交回 rustc；若查键失败返回 None，绝不让 rustc
         // 带着无租约的 -C incremental=<shared_dir> 执行
@@ -1958,7 +1974,7 @@ impl UnitShare {
             return None;
         }
         self.apply_parallel_frontend(&mut candidate, shared_inc.is_some());
-        let (pre_key, deps, sketch) = match self.pre_key(&candidate) {
+        let (mut pre_key, mut deps, mut sketch) = match self.pre_key(&candidate) {
             Some(k) => k,
             None => {
                 self.leave_out(rustc, "not keyable", "its inputs cannot be keyed");
@@ -2001,21 +2017,43 @@ impl UnitShare {
                 self.session.nightly,
                 self.session.user_bootstrap,
             );
-            let previous = self.swap_sketch(&sketch);
-            if why == NOT_STORED {
-                why = self.explain(previous.as_ref(), &sketch);
-            }
-            self.session.compiled(&self.label, why);
-            return Some(self.started(
-                pre_key,
-                deps,
-                None,
-                None,
-                rustc,
-                invocation_time,
-                None,
-                true,
-            ));
+            // 退回后只产出 `.rmeta` 与 dep-info，从这里起按普通检查单元共享：用退回后的参数另算一把键，
+            // 先恢复、未命中就编完入库。否则这个单元只检查、不入库，每个新目录都要重新检查一遍。
+            // 它不是 Build 条目，不能记 `built-deps`，也不能要求 `.rlib`
+            self.fallback_to_check = false;
+            self.downgraded = true;
+            self.built_dep_sig = None;
+            self.outputs.retain(|(name, _)| name.ends_with(".rmeta"));
+            let Some((check_key, check_deps, check_sketch)) = self.pre_key(rustc) else {
+                // 退回后的键算不出：和以前一样只检查、不入库
+                self.session.compiled(&self.label, why);
+                return Some(self.started(
+                    pre_key,
+                    deps,
+                    None,
+                    None,
+                    rustc,
+                    invocation_time,
+                    None,
+                    true,
+                ));
+            };
+            (pre_key, deps, sketch) = (check_key, check_deps, check_sketch);
+            why = match self.restore(&pre_key, &deps, rustc) {
+                Ok(replay) => {
+                    return Some(self.started(
+                        pre_key,
+                        deps,
+                        Some(replay),
+                        None,
+                        rustc,
+                        invocation_time,
+                        None,
+                        false,
+                    ));
+                }
+                Err(why) => why,
+            };
         }
         let lock = self.session.store.lock(&pre_key).ok();
         if lock.as_ref().is_some_and(|l| l.waited) {
@@ -3563,7 +3601,7 @@ impl Started {
     /// Whether the unit was already downgraded to metadata-only `Check` inside
     /// [`UnitShare::start`].
     pub fn degraded_to_check(&self) -> bool {
-        self.degraded_to_check
+        self.degraded_to_check || self.share.downgraded
     }
 
     /// Stores the unit after rustc built it successfully. Never fails the

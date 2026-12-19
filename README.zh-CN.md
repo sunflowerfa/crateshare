@@ -94,7 +94,7 @@ crateshare-$tag-$target/cargo-crateshare install --from crateshare-$tag-$target
 | **共享增量缓存** | 各副本编工作区 crate 时直接用库里的 rustc 增量缓存，不再各建一份 | 新 worktree 里第一次改代码：43.8 秒 → 13.7 秒 | `share-incremental` |
 | **后台预热** | 增量缓存没法共享时，在后台以低优先级把恢复来的 crate 再编一遍，给本副本生成自己的缓存 | 预热后第一次改代码：22 个 crate 的工作区里 54 秒 → 6.8 秒 | `warm-incremental = false` |
 | **撤销、切回旧分支** | 别的副本还在用的版本直接恢复；`keep-for-undo` 另外保留本副本之前的构建 | 撤销两处改动：12.0 秒 → 3.2 秒；开 `keep-for-undo` 是 1.2 秒，多占约 3.5 GB | `keep-for-undo = true` |
-| **`check`、`clippy`、`doc` 复用 `build`** | `cargo build` 已编好的第三方库，直接给 `cargo check`、`cargo clippy`、`cargo doc` 和 rust-analyzer 用 | 依赖不用再检查一遍 | `check-reuse-build = false` |
+| **`check`、`clippy`、`doc` 复用 `build`** | `cargo build` 已编好的第三方库，直接给 `cargo check`、`cargo clippy`、`cargo doc` 和 rust-analyzer 用；条目对不上的库只检查一次，检查结果也入库 | 依赖不用再检查一遍 | `check-reuse-build = false` |
 | **所有项目共用一个库** | `$CARGO_HOME` 所在卷上的项目共用 `$CARGO_HOME/crateshare/store` | 同一个依赖、同样的参数，只编一次 | `store = "<路径>"` |
 | **并发构建只编一次** | 多个副本同时要编同一个单元时，一个编，其余等它编完直接恢复 | 多个代理同时构建，同一个单元不会编两遍 | — |
 | **换 `-p` 不重编** | 构建测试、示例、基准时，功能开关按整个工作区统一，`-p a` 和 `-p b` 用同一份下层 crate。不含这些的构建（`--bins`）、命令行带功能开关的构建和 `private-profiles` 里的档位，仍只按选中的包算 | 50 个包的工作区里改一行，再依次跑 5 条测试或构建不同包的命令：20.3 秒 → 16.1 秒 | `unify-features = true`，默认关 |
@@ -190,7 +190,7 @@ crateshare-$tag-$target/cargo-crateshare install --from crateshare-$tag-$target
 | 依赖的构建脚本 | 每个 `target` 各跑一次 | 跑一次；每次恢复都核对它读过的东西 |
 | 自己包的构建脚本 | 每个 `target` 各跑一次 | 列出的包共享 |
 | 跨项目共享依赖 | 不共享 | 同一卷上的所有项目共享 |
-| `check` / `clippy` / `doc` | 各自编依赖 | 复用 build 的依赖；条目核对不过时退回普通检查 |
+| `check` / `clippy` / `doc` | 各自编依赖 | 复用 build 的依赖；条目核对不过时，该库只检查一次，检查结果也入库 |
 | 产物放哪 | `./target` | Cargo 原来放哪就放哪；库和它们在同一卷 |
 | 凭什么判断能复用 | 文件修改时间 | rustc 和构建脚本报告的全部输入的内容，每次恢复都重新核对（256 位 BLAKE3） |
 | 新 worktree 的增量缓存 | 第一次改代码时生成 | 共享（只对正在编的 crate 设 `RUSTC_BOOTSTRAP`，特性门关住）；共享不了的在后台预热 |

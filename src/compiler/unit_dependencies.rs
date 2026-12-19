@@ -1298,16 +1298,27 @@ impl<'a, 'gctx> State<'a, 'gctx> {
         let features_for = unit_for.map_to_features_for(IS_NO_ARTIFACT_DEP);
         let features = self.activated_features(pkg_id, features_for);
         let rustflags = &self.target_data.info(kind).rustflags;
-        let sig = super::rust_share::external_build_sig(
-            pkg_id,
-            lib,
-            &profile,
-            kind,
-            &features,
-            rustflags,
-            &self.target_data.rustc.verbose_version,
-        );
-        let shareable = store.has_built_dep(&sig)
+        let sig_of = |profile: &Profile| {
+            super::rust_share::external_build_sig(
+                pkg_id,
+                lib,
+                profile,
+                kind,
+                &features,
+                rustflags,
+                &self.target_data.rustc.verbose_version,
+            )
+        };
+        let mut built = store.has_built_dep(&sig_of(&profile));
+        if !built && profile.strip.is_deferred() && !profile.debuginfo.is_turned_on() {
+            // 建完单元图后，Cargo 才把调试信息都关着的单元的 `strip` 定为 `debuginfo`
+            // （`rebuild_unit_graph_shared`）：`cargo build` 记下的是定稿后的档位，这里手里还是未定稿的，
+            // 不再按定稿后的查一遍，这些库永远升不了 Build
+            let mut settled = profile.clone();
+            settled.strip = settled.strip.strip_debuginfo();
+            built = store.has_built_dep(&sig_of(&settled));
+        }
+        let shareable = built
             && self
                 .package_deps(pkg_id, kind, false, false, unit_for)
                 .into_iter()

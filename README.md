@@ -118,7 +118,7 @@ Every switch goes in `[crateshare]` of a `.cargo/config.toml`.
 | **Shared incremental caches** | Checkouts compile workspace crates against rustc incremental caches kept in the store, instead of each starting its own | First edit in a fresh worktree: 13.7 s instead of 43.8 s | `share-incremental` |
 | **Background warming** | Where incremental caches are not shared, compiles the restored crates again in the background, at low priority, so the checkout gets its own cache | First edit after warming: 54 s → 6.8 s in a 22-crate workspace | `warm-incremental = false` |
 | **Undo and going back to a branch** | Restores the versions other checkouts still use; `keep-for-undo` also keeps this checkout's previous builds | Undoing two edits: 12.0 s → 3.2 s; 1.2 s with `keep-for-undo`, for about 3.5 GB more | `keep-for-undo = true` |
-| **`check`, `clippy`, `doc` reuse `build`** | Third-party libraries already built by `cargo build` serve `cargo check`, `cargo clippy`, `cargo doc` and rust-analyzer | Dependencies are not checked a second time | `check-reuse-build = false` |
+| **`check`, `clippy`, `doc` reuse `build`** | Third-party libraries already built by `cargo build` serve `cargo check`, `cargo clippy`, `cargo doc` and rust-analyzer; a library whose entry does not match is checked once and that check is stored | Dependencies are not checked a second time | `check-reuse-build = false` |
 | **One store for all projects** | Every project on the volume of `$CARGO_HOME` shares `$CARGO_HOME/crateshare/store` | A dependency built with the same flags is built once | `store = "<path>"` |
 | **Concurrent builds compile once** | When several checkouts need the same unit at the same time, one compiles it and the others restore it | Agents building in parallel do not compile a unit twice | — |
 | **One build of a crate for every `-p`** | Builds of tests, examples and benches unify features across the whole workspace, so `-p a` and `-p b` use the same build of a crate below both. Builds without them (`--bins`), builds given feature flags and private profiles keep the features of what they select | An edit, then five commands testing or building different packages, in a 50-package workspace: 20.3 s → 16.1 s | `unify-features = true`, off by default |
@@ -265,7 +265,7 @@ and its results are in
 | Build scripts of dependencies | run in each `target` | run once; each restore checks what they read |
 | Build scripts of your crates | run in each `target` | shared for the packages you list |
 | Dependencies across projects | not shared | shared by every project on the same volume |
-| `check` / `clippy` / `doc` | build their own dependencies | reuse build dependencies; fall back to a plain check when an entry does not verify |
+| `check` / `clippy` / `doc` | build their own dependencies | reuse build dependencies; when an entry does not verify, check the library once and store that check |
 | Where builds go | `./target` | where Cargo puts them; the store on their volume |
 | Reuse decided by | file times | the content of every input rustc and build scripts report, checked again on each restore (256-bit BLAKE3) |
 | Incremental cache in a new worktree | built by the first edit | shared (`RUSTC_BOOTSTRAP` for the crate compiled, feature gates closed); warmed in the background where it cannot be |
