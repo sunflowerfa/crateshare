@@ -126,7 +126,7 @@ Every switch goes in `[crateshare]` of a `.cargo/config.toml`.
 | **No duplicate metadata** | In `dev` profiles, a `.rlib` no longer embeds a second copy of its `.rmeta` | Less disk and I/O for every library | `no-embed-metadata` |
 | **Cranelift** | On nightly with `rustc-codegen-cranelift-preview` installed, workspace members in `dev` profiles compile with Cranelift; dependencies stay on LLVM | Faster code generation | `cranelift` |
 | **Parallel front end** | Gives rustc `-Zthreads=N`; outputs may then differ from run to run, which lowers cache hits | Can speed up large crates | `parallel-frontend`, off by default |
-| **Automatic cleaning** | Removes the versions edits went through right after the build; caps the store at 50 GiB; when the disk runs low, evicts what idle checkouts use; trims build directories; removes the object files rustc leaves beside libraries on macOS | Six worktrees after all the benchmark steps: 16.2 GB, 10.2 GB once cleaned; Cargo 51.6 GB | `max-size`, `max-unused` |
+| **Automatic cleaning** | Removes the versions edits went through right after the build; caps the store at 50 GiB; when the disk runs low, evicts what idle checkouts use; trims build directories and empties those of checkouts that have not built for a while; removes stores of older formats; removes the object files rustc leaves beside libraries on macOS | Six worktrees after all the benchmark steps: 16.2 GB, 10.2 GB once cleaned; Cargo 51.6 GB | `max-size`, `max-unused`, `max-idle` |
 
 `fast-dev = false` turns off the four options it groups (shared incremental
 caches, lean debug info, no duplicate metadata, Cranelift) and keeps only

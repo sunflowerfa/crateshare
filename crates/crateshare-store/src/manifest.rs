@@ -19,6 +19,11 @@ pub struct Manifest {
     /// For a unit whose output embeds a path inside the checkout it was built
     /// in: that checkout's root. Only that checkout may restore it.
     pub bound: Option<String>,
+    /// What bound the unit, for `cargo crateshare why`: the variables whose
+    /// value, a path inside the checkout, the output holds. Not part of the
+    /// entry's key, and left out of entries that are not bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_by: Option<String>,
     /// The output files, relative to the unit's output directory, and the
     /// hex content hash of each as stored (the dep-info file normalized).
     /// Restoring checks every file against it.

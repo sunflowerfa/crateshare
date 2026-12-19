@@ -1279,6 +1279,7 @@ impl ScriptStarted {
             inputs,
             env,
             bound: None,
+            bound_by: None,
             files,
             dep_info: None,
             stdout: lines(stdout),

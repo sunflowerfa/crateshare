@@ -76,6 +76,7 @@ build-scripts = ["my-sys"]        # path packages whose build script runs are sh
 unshared-build-scripts = ["cxx"]  # packages whose runs are never shared
 max-size = "40GB"
 max-unused = "10GB"
+max-idle = "7d"
 ```
 
 The store must be on the same volume as the build directories, where files
@@ -92,11 +93,14 @@ warning.
 | `crateshare.unshared-build-scripts` | packages whose build script runs are never shared, by name or `name@version`; `["*"]` for all |
 | `cargo crateshare status` | the release installed, whether crateshare is installed, and the store used here: its units, their size, which `max-size` limits, and that of the shared incremental caches |
 | `cargo crateshare sources <program>` | the units linked into a program, and the checkout and commit each was built in |
-| `cargo crateshare why` | what the last build here compiled, or ran, rather than restored, and why: the file that changed, the dependency that changed, the flags or the toolchain |
+| `cargo crateshare why` | what the last build here compiled, or ran, rather than restored, and why: the file that changed, the dependency that changed, the flags or the toolchain; and the units whose output holds a path inside the checkout, so that no other checkout can restore them, with the variable it came from |
 | `cargo crateshare usage` | the size of the store, and of each build directory using it: in all, restored from the store, incremental caches |
 | `crateshare.max-size` | the size `cargo crateshare gc` keeps the store's `units/` entries under (default `50 GiB`; `"none"` or `"unlimited"` disables the cap); under low disk space (`< min(5%, 20 GiB)` free, via `statvfs` or `GetDiskFreeSpaceExW`), `gc` also evicts entries from checkouts idle for more than 6 hours until actual free space recovers |
 | `crateshare.max-unused` | what the entries no build directory uses may take, which decides whether going back to a branch built days ago still restores; by default one eighth of what the build directories use, at least 256 MiB |
-| `cargo crateshare gc` | remove what the checkouts in use do not need; `-n` to see what, without removing anything; `--max <size\|none>` for another limit |
+| `crateshare.max-idle` | how long a build directory may go without building before `cargo crateshare gc` empties it of what Cargo built in it (the unit and incremental directories, and the programs and libraries Cargo put at the top of each profile directory and in `examples/`, wherever the profile directory is: `release`, `<target>/release`); what a test wrote there and what Cargo holds a lock on is left alone, and a later build restores the units from the store or compiles them. A time like `24h`, `7d`, `1w`; `"none"` turns it off; a month by default |
+| `crateshare.deny-checkout-paths = true` | fail a build that compiles or restores a unit whose output holds a path inside its checkout (see Limits), naming the unit and the variable; by default the build prints one warning line and `cargo crateshare why` lists them |
+| `crateshare.allowed-checkout-paths` | the packages, by name or `name@version`, that may hold such a path (a test that reads its `CARGO_TARGET_TMPDIR`, for one) |
+| `cargo crateshare gc` | remove what the checkouts in use do not need; `-n` to see what, without removing anything; `--max <size\|none>` for another limit; `--old-formats` to remove the stores of older formats at once |
 | `crateshare.warm-incremental = false` | do not warm the incremental caches of restored crates (used when `share-incremental` is off), see below |
 | `crateshare.share-incremental` | share incremental caches directly in the store across checkouts (with automatic cache reset and single retry on compiler ICE / corrupt session), through unstable rustc options, see below; on by default via `fast-dev` |
 | `crateshare.fast-dev` | one-stop switch enabling `share-incremental`, `no-embed-metadata` (for `dev`-root profiles only; `release` and private profiles such as `dist` keep stock behavior), `lean-dev`, and (on nightly with Cranelift installed, for workspace members without LTO/coverage) `cranelift`, unless individually overridden; on by default (`fast-dev = false` restores stock debuginfo and strictly stable options) |
@@ -239,8 +243,11 @@ included. The registration of a removed build
 directory is dropped once its entries are dealt with. One `gc` runs at a
 time, holding a lock in the store directory; `-n` takes no lock and
 writes nothing. The directory of a unit left without
-entries is removed once nothing changed in it for an hour. Stores of older formats, never read again, are
-listed, and removed only with `--old-formats`. When `crateshare` is
+entries is removed once nothing changed in it for an hour. Stores of older formats, which this version never reads
+(`v<N>` beside the store's current one), are removed by the hourly cleaning once nothing
+wrote to them for a day (an older version still installed writes to its own with every
+build, which keeps it), and at once with `--old-formats`; `-n` lists them and when they would go.
+A build that stopped using entries does not remove them. When `crateshare` is
 installed, a build that shared units starts `gc` in the background at its
 end, once an hour, or sooner when the builds since the last one stored
 more than half of `max-unused`.
@@ -364,7 +371,14 @@ beside a library (see below). Shared incremental caches in the store
 profile bucket, skipping directories locked by a running rustc). A unit removed is restored from the store,
 or compiled, when a build needs it again. A profile directory is skipped while any Cargo holds it: `gc`
 takes, without waiting, both the lock Cargo takes now and the one older
-Cargo takes.
+Cargo takes. A build directory that has not built for longer than
+`crateshare.max-idle` is emptied instead, in every profile directory
+(`release`, `<target>/release`, and so on): the unit directories and incremental
+caches, what the old layout left, and the programs and libraries Cargo put at the
+top and in `examples/`, as their dep-info files name them. Directories a test
+wrote there and files nobody claims stay; so does a profile directory a build
+holds. The registration is read again holding the profile's locks, so a build
+that started meanwhile keeps what it has.
 
 `cargo clean` removes the checkout's build directory only; the store is
 kept, and `gc` then counts the build directory as removed.
@@ -381,6 +395,13 @@ not stored.
   `include!(concat!(env!("OUT_DIR"), "/x.rs"))`, does not bind the unit:
   the files read through it are verified by content. A path the outputs
   hold in another form (encoded, compressed) is not found.
+  `cargo crateshare why` lists the units that hold one and the variable
+  it came from (`CARGO_MANIFEST_DIR`, for one), in the checkout that built or
+  restored them, and gives it as the reason a unit is compiled in another
+  checkout; `crateshare.deny-checkout-paths` turns them into an error. The
+  fix is to read the path while the program runs (`std::env::var` rather
+  than `env!`, or a path found from the executable) instead of when it is
+  compiled.
 - Paths inside the checkout are written relative to the workspace root in
   diagnostics, panics and debug info (`--remap-path-prefix`).
 - On macOS with unpacked debug info, the debug info of a restored program

@@ -583,6 +583,7 @@ mod tests {
             }],
             env: vec![],
             bound: None,
+            bound_by: None,
             files: vec![(
                 "libx.rlib".into(),
                 crate::hash::hash_bytes(b"rlib").to_hex(),

@@ -113,6 +113,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 opts.after_build,
                 opts.old_formats,
                 &configured_private()?,
+                configured_max_idle()?,
             )
         }
         ["preload", file] => preload::preload(Path::new(file)),
@@ -725,6 +726,18 @@ fn configured_size(key: &str) -> Result<Option<u64>> {
         }
     }
     Ok(None)
+}
+
+/// `crateshare.max-idle`: how long a build directory may go without building
+/// before `gc` empties it of what Cargo built; `None` when turned off.
+fn configured_max_idle() -> Result<Option<u64>> {
+    for (_, section) in sections()? {
+        if let Some(v) = section.get("max-idle").and_then(|v| v.as_str()) {
+            return gc::parse_duration(v)
+                .ok_or(format!("`crateshare.max-idle` is not a time: `{v}`"));
+        }
+    }
+    Ok(Some(gc::DEFAULT_MAX_IDLE))
 }
 
 /// `crateshare.private-profiles`, `["dist"]` by default.

@@ -102,7 +102,7 @@ crateshare-$tag-$target/cargo-crateshare install --from crateshare-$tag-$target
 | **不重复存元数据** | `dev` 档里 `.rlib` 不再内嵌一份 `.rmeta` | 每个库都省硬盘和读写 | `no-embed-metadata` |
 | **Cranelift** | nightly 且装了 `rustc-codegen-cranelift-preview` 时，`dev` 档的工作区成员用 Cranelift 生成代码，依赖仍用 LLVM | 代码生成更快 | `cranelift` |
 | **并行前端** | 给 rustc 加 `-Zthreads=N`；产物可能每次不一样，缓存命中会变少 | 大 crate 可能更快 | `parallel-frontend`，默认关 |
-| **自动清理** | 改代码途经的版本在构建完立即删；库上限 50 GiB；硬盘快满时清掉闲置副本占用的条目；修剪各副本的构建目录；macOS 上删掉 rustc 留在库旁边的目标文件 | 6 个 worktree 做完基准里全部操作：16.2 GB，清理后 10.2 GB；Cargo 是 51.6 GB | `max-size`、`max-unused` |
+| **自动清理** | 改代码途经的版本在构建完立即删；库上限 50 GiB；硬盘快满时清掉闲置副本占用的条目；修剪各副本的构建目录，久未构建的副本整个清空；删掉旧格式的库；macOS 上删掉 rustc 留在库旁边的目标文件 | 6 个 worktree 做完基准里全部操作：16.2 GB，清理后 10.2 GB；Cargo 是 51.6 GB | `max-size`、`max-unused`、`max-idle` |
 
 `fast-dev = false` 关掉它统管的四项（共享增量缓存、精简调试信息、不重复存元数据、Cranelift），只用稳定版 rustc 选项，调试信息按你的 profile 来。要发出去的发布构建（默认是 `dist` 档，见 `private-profiles`）从不读写共享库。
 

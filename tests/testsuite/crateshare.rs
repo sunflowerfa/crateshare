@@ -80,6 +80,12 @@ fn wait_past_stamp_slack() {
     std::thread::sleep(std::time::Duration::from_millis(2300));
 }
 
+/// The record of the last build of `p`.
+fn last_build(p: &Project) -> serde_json::Value {
+    let text = fs::read_to_string(p.root().join("target/crateshare/last-build.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
 /// Why the last build of `p` stored what it did not, as it says.
 fn not_stored(p: &Project) -> String {
     let text = fs::read_to_string(p.root().join("target/crateshare/last-build.json")).unwrap();
@@ -364,11 +370,103 @@ fn checkout_paths_bind_units() {
         r#"fn main() { println!("{} {}", bar::greet(), env!("CARGO_MANIFEST_DIR")); }"#,
     )]);
     shared(&a, "build").run();
+    // 记下是哪个单元、哪个变量带着副本的路径
+    let bound = last_build(&a)["bound"].to_string();
+    assert!(bound.contains("foo 0.1.0 (bin"), "{bound}");
+    assert!(
+        bound.contains("the value of `CARGO_MANIFEST_DIR`"),
+        "{bound}"
+    );
     shared(&b, "build").run();
     // 只有库被恢复：程序里嵌着副本自己的路径
     assert_eq!(report(&b), (1, 1));
     let out = run(&b, "debug").replace('\\', "/");
     assert!(out.ends_with("b/foo\n"), "{out}");
+    // b 为什么要自己编，也说明是哪个变量
+    let compiled = last_build(&b)["compiled"].to_string();
+    assert!(
+        compiled.contains(
+            "the stored build names another checkout's path: the value of `CARGO_MANIFEST_DIR`"
+        ),
+        "{compiled}"
+    );
+}
+
+/// Puts `config` in the `[crateshare]` table beside the store.
+fn set_config(config: &str) {
+    fs::write(
+        paths::root().join(".cargo/config.toml"),
+        format!("[crateshare]\nstore = \"store\"\n{config}\n"),
+    )
+    .unwrap();
+}
+
+/// The checkouts of `checkout_paths_bind_units`, with `config` set.
+fn bound_checkouts(config: &str) -> (Project, Project) {
+    let (a, b) = checkouts(&[(
+        "src/main.rs",
+        r#"fn main() { println!("{} {}", bar::greet(), env!("CARGO_MANIFEST_DIR")); }"#,
+    )]);
+    set_config(config);
+    (a, b)
+}
+
+/// What a build that holds a path of its checkout fails with.
+const DENIED: &str = "[ERROR] crateshare: the output of 1 unit names a path inside its checkout, so no other checkout can use it:";
+
+#[cargo_test]
+fn denied_checkout_paths_fail_the_build() {
+    let (a, b) = bound_checkouts("deny-checkout-paths = true");
+    shared(&a, "build")
+        .with_status(101)
+        .with_stderr_contains(DENIED)
+        .with_stderr_contains("  foo 0.1.0 (bin \"foo\"): the value of `CARGO_MANIFEST_DIR`")
+        .with_stderr_contains("[..]crateshare.allowed-checkout-paths[..]")
+        .run();
+    // 库里那份只有 a 能用：从库恢复出来的单元也一样报
+    shared(&a, "clean").run();
+    shared(&a, "build")
+        .with_status(101)
+        .with_stderr_contains(DENIED)
+        .run();
+    assert_eq!(report(&a), (2, 0));
+    // b 用不了 a 的那份，自己编出来还是带着路径
+    shared(&b, "build")
+        .with_status(101)
+        .with_stderr_contains(DENIED)
+        .run();
+}
+
+#[cargo_test]
+fn allowed_packages_may_hold_checkout_paths() {
+    let (a, _b) = bound_checkouts("deny-checkout-paths = true\nallowed-checkout-paths = [\"bar\"]");
+    // 列的是 bar，带着路径的是 foo
+    shared(&a, "build")
+        .with_status(101)
+        .with_stderr_contains("  foo 0.1.0 (bin \"foo\"): [..]")
+        .run();
+    // 带版本写也行；清掉后从库恢复，也按列表放行
+    set_config("deny-checkout-paths = true\nallowed-checkout-paths = [\"foo@0.1.0\"]");
+    shared(&a, "clean").run();
+    shared(&a, "build").run();
+    assert_eq!(report(&a), (2, 0));
+    set_config("deny-checkout-paths = true\nallowed-checkout-paths = [\"foo\"]");
+    shared(&a, "clean").run();
+    shared(&a, "build").run();
+}
+
+#[cargo_test]
+fn checkout_paths_are_allowed_unless_denied() {
+    let (a, _b) = bound_checkouts("");
+    // 没开报错时构建照常成功，只提示一行
+    shared(&a, "build")
+        .with_stderr_contains(
+            "[WARNING] crateshare: the output of 1 unit names a path inside this checkout, so no other checkout can reuse it (foo 0.1.0 (bin \"foo\")); [..]deny-checkout-paths = true[..]",
+        )
+        .run();
+    // 哪个变量记在 why 看的记录里
+    let bound = last_build(&a)["bound"].to_string();
+    assert!(bound.contains("CARGO_MANIFEST_DIR"), "{bound}");
 }
 
 #[cargo_test]

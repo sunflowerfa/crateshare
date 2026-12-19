@@ -18,6 +18,12 @@
 //!   builds now remove when they compile it (programs read the copies inside
 //!   the library).
 //!
+//! A build directory that has not built for longer than `crateshare.max-idle`
+//! is cleared instead: in each of its profile directories, everything Cargo
+//! built (the unit and incremental directories, what the old layout left, and
+//! the programs and libraries it put at the top and in `examples/`, as their
+//! dep-info files name them); what tests wrote there is left.
+//!
 //! A unit removed is restored from the store, or compiled, when a build
 //! needs it again. A profile directory is skipped while any Cargo holds it:
 //! `gc` takes both the lock Cargo takes now (`.cargo-build-lock`) and the one
@@ -253,6 +259,194 @@ pub fn clean_checkout(
         }
     }
     out
+}
+
+/// What clearing an idle build directory did, or would do.
+#[derive(Debug, Default, PartialEq)]
+pub struct Cleared {
+    /// Profile directories something was removed from.
+    pub profiles: usize,
+    pub bytes: u64,
+    /// Profile directories skipped while a build held them.
+    pub busy: usize,
+}
+
+/// The directories of a profile directory that hold only what Cargo built.
+const BUILT_DIRS: [&str; 4] = ["build", "deps", ".fingerprint", "incremental"];
+
+/// Clears the build directory `build`, which has not built for more than
+/// `max_idle` at `now`, or only counts what would go when `dry_run`: see the
+/// module documentation. The registration in `checkout_file` is read again
+/// holding each profile's locks, in case a build ran meanwhile.
+pub fn clear_idle(
+    build: &Path,
+    now: u64,
+    dry_run: bool,
+    max_idle: u64,
+    checkout_file: Option<&Path>,
+) -> Cleared {
+    let mut out = Cleared::default();
+    for profile in profile_dirs(build) {
+        let _locks = if dry_run {
+            ProfileLocks(Vec::new())
+        } else {
+            match lock_profile(&profile) {
+                Some(locks) => locks,
+                None => {
+                    out.busy += 1;
+                    continue;
+                }
+            }
+        };
+        let still_idle = checkout_file.is_none_or(|file| {
+            CheckoutUse::read_with_mtime(file)
+                .is_some_and(|used| now.saturating_sub(used.last_build) > max_idle)
+        });
+        if !still_idle {
+            continue;
+        }
+        let mut doomed: Vec<PathBuf> = BUILT_DIRS
+            .iter()
+            .map(|name| profile.join(name))
+            .filter(|d| real_dir(d))
+            .collect();
+        doomed.extend(uplifted(&profile));
+        let examples = profile.join("examples");
+        if real_dir(&examples) {
+            doomed.extend(uplifted(&examples));
+        }
+        let mut bytes = None;
+        for path in doomed {
+            let size = path_bytes(&path);
+            if !dry_run && remove_path(&path).is_err() {
+                continue;
+            }
+            *bytes.get_or_insert(0) += size;
+        }
+        if let Some(bytes) = bytes {
+            out.profiles += 1;
+            out.bytes += bytes;
+        }
+        if !dry_run {
+            // 只剩空目录的 examples 不留
+            let _ = fs::remove_dir(&examples);
+        }
+    }
+    out
+}
+
+/// What Cargo put in `dir`, a profile directory or its `examples/`: each
+/// dep-info file (`*.d`) and the outputs its first line names in `dir`, with
+/// what comes beside them (`.dSYM`, `.pdb`, the import library of a DLL).
+fn uplifted(dir: &Path) -> Vec<PathBuf> {
+    let Ok(here) = dir.canonicalize() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.ends_with(".d") || !e.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let Some(targets) = dep_info_targets(&e.path()) else {
+            continue;
+        };
+        // 名字里的输出全在这个目录里才是 Cargo 放上来的；指向别处的不动
+        let names: Option<Vec<String>> = targets
+            .iter()
+            .map(|t| {
+                let t = Path::new(t);
+                let parent = t.parent()?.canonicalize().ok()?;
+                (parent == here)
+                    .then(|| t.file_name()?.to_str().map(str::to_owned))
+                    .flatten()
+            })
+            .collect();
+        let Some(names) = names.filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        out.push(e.path());
+        for n in names {
+            for beside in companions(&n) {
+                let p = dir.join(beside);
+                if fs::symlink_metadata(&p).is_ok() {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// An output Cargo put up, and what comes beside it.
+fn companions(name: &str) -> Vec<String> {
+    let mut out = vec![name.to_owned(), format!("{name}.dSYM")];
+    if let Some(stem) = name.strip_suffix(".dll") {
+        out.extend([
+            format!("lib{stem}.dll.a"),
+            format!("{stem}.dll.lib"),
+            format!("{stem}.dll.exp"),
+            format!("{stem}.pdb"),
+        ]);
+    } else if let Some(stem) = name.strip_suffix(".exe") {
+        out.push(format!("{stem}.pdb"));
+    }
+    out
+}
+
+/// The outputs the first line of the dep-info file `path` names, before its
+/// `: ` (spaces in paths written `\ `).
+fn dep_info_targets(path: &Path) -> Option<Vec<String>> {
+    use std::io::BufRead;
+    let mut line = String::new();
+    io::BufReader::new(fs::File::open(path).ok()?)
+        .read_line(&mut line)
+        .ok()?;
+    let mut targets = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&' ') => {
+                cur.push(' ');
+                chars.next();
+            }
+            ':' if matches!(chars.peek(), Some(' ' | '\n' | '\r') | None) => {
+                if !cur.is_empty() {
+                    targets.push(cur);
+                }
+                return Some(targets);
+            }
+            ' ' => {
+                if !cur.is_empty() {
+                    targets.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    None
+}
+
+/// The bytes of a file, or of the files in a directory.
+fn path_bytes(path: &Path) -> u64 {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => tree_bytes(path),
+        Ok(m) => m.len(),
+        Err(_) => 0,
+    }
+}
+
+/// Removes a file, or a directory once renamed out of sight.
+fn remove_path(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        remove_out_of_sight(path)
+    } else {
+        fs::remove_file(path)
+    }
 }
 
 /// Moves the newest finished session of the crate directory `from` into
@@ -1269,6 +1463,123 @@ mod tests {
         let kept = clean_checkout(&build, &[], now, false, None, Some(DAY), Some(&reg));
         assert_eq!(kept.incremental, 0);
         assert!(inc2.exists());
+    }
+
+    #[test]
+    fn idle_build_directories_lose_what_cargo_built_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = dir.path().join("target");
+        let now = 1_000 * DAY;
+        let write = |rel: &str, text: &str| {
+            let p = build.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, text).unwrap();
+        };
+        let dep_info = |profile: &str, name: &str| {
+            let at = build.join(profile).canonicalize().unwrap().join(name);
+            format!("{}: /src/main.rs\n\n/src/main.rs:\n", at.display())
+        };
+        for profile in ["release", "x86_64-pc-windows-gnu/release"] {
+            write(&format!("{profile}/.cargo-build-lock"), "");
+            write(
+                &format!("{profile}/build/app/1111111111111111/out/app-1111"),
+                "program",
+            );
+            write(
+                &format!("{profile}/incremental/app-1/s-1-a/dep-graph.bin"),
+                "graph",
+            );
+            // 测试自己写进档位目录的东西
+            write(&format!("{profile}/trouble-plugin/x"), "kept");
+        }
+        write("release/deps/old", "old layout");
+        write("release/.fingerprint/old", "old layout");
+        write("release/app", "program");
+        write("release/app.d", &dep_info("release", "app"));
+        write("release/libapp.rlib", "rlib");
+        write("release/libapp.d", &dep_info("release", "libapp.rlib"));
+        write("release/examples/proto", "example");
+        write(
+            "release/examples/proto.d",
+            &dep_info("release/examples", "proto"),
+        );
+        // 没有 dep-info 认领的：别人放的，不动
+        write("release/examples/proto_copy", "copied by hand");
+        let win = "x86_64-pc-windows-gnu/release";
+        write(&format!("{win}/plugin.dll"), "dll");
+        write(&format!("{win}/libplugin.dll.a"), "import library");
+        write(&format!("{win}/plugin.d"), &dep_info(win, "plugin.dll"));
+        // 构建目录顶上测试写的目录
+        write("walk_live/frame.png", "kept");
+        let reg = dir.path().join("checkout.json");
+        let used = |last_build| CheckoutUse {
+            build_dir: build.to_string_lossy().into_owned(),
+            last_build,
+            ..CheckoutUse::default()
+        };
+        let register = |last_build: u64| {
+            fs::write(&reg, serde_json::to_vec(&used(last_build)).unwrap()).unwrap();
+            let t = FileTime::from_unix_time(last_build as i64, 0);
+            set_file_mtime(&reg, t).unwrap();
+        };
+        // 登记说刚构建过：锁里再看一次，不清
+        register(now - 60);
+        assert_eq!(
+            clear_idle(&build, now, false, DAY, Some(&reg)),
+            Cleared::default()
+        );
+        register(now - 2 * DAY);
+        let preview = clear_idle(&build, now, true, DAY, Some(&reg));
+        assert_eq!(preview.profiles, 2);
+        assert!(build.join("release/app").exists());
+        // 正在构建的档位跳过
+        let held = fs::OpenOptions::new()
+            .write(true)
+            .open(build.join(win).join(".cargo-build-lock"))
+            .unwrap();
+        held.lock().unwrap();
+        let done = clear_idle(&build, now, false, DAY, Some(&reg));
+        assert_eq!((done.profiles, done.busy), (1, 1));
+        assert!(build.join(win).join("plugin.dll").exists());
+        drop(held);
+        let mut rest = Cleared::default();
+        for _ in 0..100 {
+            rest = clear_idle(&build, now, false, DAY, Some(&reg));
+            if rest.busy == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!((rest.profiles, rest.busy), (1, 0));
+        let mut left: Vec<String> = Vec::new();
+        let mut stack = vec![build.clone()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).unwrap().flatten() {
+                if e.file_type().unwrap().is_dir() {
+                    stack.push(e.path());
+                } else {
+                    let rel = e
+                        .path()
+                        .strip_prefix(&build)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    left.push(rel.replace('\\', "/"));
+                }
+            }
+        }
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "release/.cargo-build-lock",
+                "release/examples/proto_copy",
+                "release/trouble-plugin/x",
+                "walk_live/frame.png",
+                "x86_64-pc-windows-gnu/release/.cargo-build-lock",
+                "x86_64-pc-windows-gnu/release/trouble-plugin/x",
+            ]
+        );
     }
 
     #[test]

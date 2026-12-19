@@ -126,12 +126,23 @@ struct Config {
     /// Whether builds of tests, examples and benches unify features across
     /// the whole workspace, see [`feature_unification`] (off unless `true`).
     unify_features: Option<bool>,
+    /// Whether a build fails when a unit it compiles or restores holds a path
+    /// inside its checkout, which no other checkout can use (off unless
+    /// `true`; `cargo crateshare why` names the unit and the variable either
+    /// way).
+    deny_checkout_paths: Option<bool>,
+    /// Packages, by name or `name@version`, whose units may hold such a path
+    /// when `deny-checkout-paths` is on.
+    allowed_checkout_paths: Option<Vec<String>>,
     /// Read by `cargo crateshare gc`; named here so Cargo does not warn about it.
     #[allow(dead_code, reason = "read by the gc tool")]
     max_size: Option<serde::de::IgnoredAny>,
     /// Read by `cargo crateshare gc`, as `max_size`.
     #[allow(dead_code, reason = "read by the gc tool")]
     max_unused: Option<serde::de::IgnoredAny>,
+    /// Read by `cargo crateshare gc`, as `max_size`.
+    #[allow(dead_code, reason = "read by the gc tool")]
+    max_idle: Option<serde::de::IgnoredAny>,
 }
 
 impl Config {
@@ -814,6 +825,8 @@ pub struct Session {
     private_profiles: Vec<String>,
     build_scripts: Vec<String>,
     unshared_build_scripts: Vec<String>,
+    deny_checkout_paths: bool,
+    allowed_checkout_paths: Vec<String>,
     /// The inherited variables build script runs are keyed by, see
     /// [`script::tool_env`].
     tool_env: Vec<(String, String)>,
@@ -873,12 +886,20 @@ struct Report {
     /// The units compiled, and build scripts run, here rather than
     /// restored, and why; see `cargo crateshare why`.
     compiled: Vec<Compiled>,
+    /// The units this build compiled or restored whose outputs hold a path
+    /// inside the checkout, so that no other checkout can restore them, and
+    /// what holds it; see `cargo crateshare why`.
+    bound: Vec<Compiled>,
 }
 
 #[derive(Serialize)]
 struct Compiled {
     unit: String,
     why: String,
+    /// The package of the unit, as `name` and `name@version`, which
+    /// `crateshare.allowed-checkout-paths` lists.
+    #[serde(skip)]
+    package: Option<(String, String)>,
 }
 
 /// Why a unit is compiled when no stored build of it was found.
@@ -914,6 +935,26 @@ fn listed(names: &[String]) -> String {
         n => format!("{} and {} more", quoted.join(", "), n - 2),
     }
 }
+
+/// What a unit holds a path of its checkout through, as [`Manifest::bound_by`]
+/// words it: `found` are the indexes of the paths a scan of its outputs found,
+/// and `vars` the variables each of the paths is the value of.
+fn held_in_outputs(found: &[usize], vars: &[Vec<String>]) -> String {
+    let mut names: Vec<String> = found
+        .iter()
+        .flat_map(|&i| vars[i].iter().cloned())
+        .collect();
+    names.sort();
+    names.dedup();
+    match names.len() {
+        0 => "a directory of the checkout outside the workspace".to_owned(),
+        1 => format!("the value of {}", listed(&names)),
+        _ => format!("the values of {}", listed(&names)),
+    }
+}
+
+/// What entries stored before [`Manifest::bound_by`] was recorded say.
+const BOUND_BY_UNKNOWN: &str = "a path inside the checkout";
 
 /// How a unit is named in `cargo crateshare why`.
 fn label(unit: &Unit) -> String {
@@ -1029,6 +1070,81 @@ impl Drop for BuildGuard {
         }
     }
 }
+
+/// Says so when a unit this build compiled or restored holds a path inside its
+/// checkout, which no other checkout can restore: a warning by default, an error
+/// with `crateshare.deny-checkout-paths`. Packages in
+/// `crateshare.allowed-checkout-paths` are left out.
+pub fn check_checkout_paths(build_runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
+    let session = build_runner
+        .rust_share_session
+        .inner
+        .lock()
+        .unwrap()
+        .clone()
+        .flatten();
+    let Some(session) = session else {
+        return Ok(());
+    };
+    // 入库在后台做，带不带路径要等它们做完才知道
+    session.flush_bg();
+    let report = session.report.lock().unwrap();
+    let mut bound: Vec<&Compiled> = report
+        .bound
+        .iter()
+        .filter(|b| {
+            !b.package.as_ref().is_some_and(|(name, versioned)| {
+                session
+                    .allowed_checkout_paths
+                    .iter()
+                    .any(|a| a == name || a == versioned)
+            })
+        })
+        .collect();
+    if bound.is_empty() {
+        return Ok(());
+    }
+    bound.sort_by(|a, b| a.unit.cmp(&b.unit));
+    let count = match bound.len() {
+        1 => "1 unit".to_owned(),
+        n => format!("{n} units"),
+    };
+    if !session.deny_checkout_paths {
+        let names: Vec<&str> = bound.iter().take(3).map(|b| b.unit.as_str()).collect();
+        let more = bound.len().saturating_sub(names.len());
+        build_runner.bcx.gctx.shell().warn(format!(
+            "crateshare: the output of {count} names a path inside this checkout, so no other \
+             checkout can reuse it ({}{}); `cargo crateshare why` shows which variable, \
+             `crateshare.deny-checkout-paths = true` makes this an error",
+            names.join(", "),
+            if more > 0 {
+                format!(", and {more} more")
+            } else {
+                String::new()
+            }
+        ))?;
+        return Ok(());
+    }
+    let mut msg = format!(
+        "crateshare: the output of {count} names a path inside its checkout, \
+         so no other checkout can use it:"
+    );
+    for b in bound.iter().take(SHOWN_BOUND) {
+        msg.push_str(&format!("\n  {}: {}", b.unit, b.why));
+    }
+    if bound.len() > SHOWN_BOUND {
+        msg.push_str(&format!("\n  ... and {} more", bound.len() - SHOWN_BOUND));
+    }
+    msg.push_str(
+        "\nhelp: read the path while the program runs instead of embedding it when compiling, \
+         or list the package in `crateshare.allowed-checkout-paths`; \
+         `crateshare.deny-checkout-paths = false` turns this check off",
+    );
+    anyhow::bail!(msg)
+}
+
+/// How many units [`check_checkout_paths`] lists before summing up the rest.
+const SHOWN_BOUND: usize = 20;
 
 impl Session {
     fn get(build_runner: &BuildRunner<'_, '_>) -> CargoResult<Option<Arc<Session>>> {
@@ -1197,6 +1313,8 @@ impl Session {
             private_profiles,
             build_scripts: config.build_scripts.unwrap_or_default(),
             unshared_build_scripts: config.unshared_build_scripts.unwrap_or_default(),
+            deny_checkout_paths: config.deny_checkout_paths.unwrap_or(false),
+            allowed_checkout_paths: config.allowed_checkout_paths.unwrap_or_default(),
             tool_env: script::tool_env(gctx.env()),
             toolchains: Mutex::new(BTreeMap::new()),
             index: RwLock::new(ContentIndex::load(&private_dir.join("index.json"))),
@@ -1319,7 +1437,24 @@ impl Session {
     /// Notes that `unit` is compiled, or run, here rather than restored.
     fn compiled(&self, unit: &str, why: String) {
         let unit = unit.to_owned();
-        self.count(|r| r.compiled.push(Compiled { unit, why }));
+        self.count(|r| {
+            r.compiled.push(Compiled {
+                unit,
+                why,
+                package: None,
+            })
+        });
+    }
+
+    /// Notes that `unit`, compiled or restored here, holds a path of the
+    /// checkout, `by` saying which variable it came from.
+    fn bound(&self, unit: &str, package: &(String, String), by: &str) {
+        let entry = Compiled {
+            unit: unit.to_owned(),
+            why: by.to_owned(),
+            package: Some(package.clone()),
+        };
+        self.count(|r| r.bound.push(entry));
     }
 
     /// `path` as `cargo crateshare why` shows it: relative to the checkout
@@ -1596,6 +1731,7 @@ impl Drop for Session {
         }
         self.start_warm();
         let report = self.report.get_mut().unwrap();
+        report.bound.sort_by(|a, b| a.unit.cmp(&b.unit));
         report.finished_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -1614,6 +1750,8 @@ pub struct UnitShare {
     session: Arc<Session>,
     /// The unit, as `cargo crateshare why` names it.
     label: String,
+    /// The package of the unit as `name` and `name@version`.
+    package: (String, String),
     out_dir: PathBuf,
     /// Output files expected from rustc, relative to `out_dir`.
     /// and whether rustc may leave them out (debug info).
@@ -1764,6 +1902,10 @@ impl UnitShare {
             built_dep_sig.is_some() && only_rmeta_needed_in_graph(build_runner, unit);
         Ok(Some(UnitShare {
             label: label(unit),
+            package: (
+                unit.pkg.name().to_string(),
+                format!("{}@{}", unit.pkg.name(), unit.pkg.version()),
+            ),
             names_itself,
             own_no_embed_metadata,
             built_dep_sig,
@@ -2438,6 +2580,10 @@ impl UnitShare {
             match self.restore_entry(&entry) {
                 Ok(replay) => {
                     session.count(|r| r.restored += 1);
+                    if m.bound.is_some() {
+                        let by = m.bound_by.as_deref().unwrap_or(BOUND_BY_UNKNOWN);
+                        session.bound(&self.label, &self.package, by);
+                    }
                     debug!("crateshare: restored {}", entry.dir.display());
                     self.list_warm(&entry, rustc);
                     self.preload(&entry, rustc);
@@ -2633,7 +2779,10 @@ impl UnitShare {
         let m = &entry.manifest;
         if let Some(bound) = &m.bound {
             if Path::new(bound) != session.roots.checkout() {
-                return Err("the stored build names another checkout's path".to_owned());
+                return Err(match &m.bound_by {
+                    Some(by) => format!("the stored build names another checkout's path: {by}"),
+                    None => "the stored build names another checkout's path".to_owned(),
+                });
             }
         }
         for input in &m.inputs {
@@ -3548,13 +3697,24 @@ impl Started {
         let bound = share
             .names_itself
             .then(|| roots.checkout().to_string_lossy().into_owned());
+        let bound_by = share
+            .names_itself
+            .then(|| "its install name (a dynamic library records its own path)".to_owned());
         let mut env = Vec::new();
         let mut needles: Vec<String> = Vec::new();
+        // 每个待查路径来自哪些变量，命中时写进 `bound_by`
+        let mut needle_vars: Vec<Vec<String>> = Vec::new();
         for (name, value) in &info.env {
             if bound.is_none() {
                 if let Some(v) = value.as_deref() {
-                    if roots.normalize(v) != v && !needles.iter().any(|n| n == v) {
-                        needles.push(v.to_owned());
+                    if roots.normalize(v) != v {
+                        match needles.iter().position(|n| n == v) {
+                            Some(i) => needle_vars[i].push(name.clone()),
+                            None => {
+                                needles.push(v.to_owned());
+                                needle_vars.push(vec![name.clone()]);
+                            }
+                        }
                     }
                 }
             }
@@ -3584,6 +3744,7 @@ impl Started {
                 for name in seed.outside() {
                     if !needles.contains(name) {
                         needles.push(name.clone());
+                        needle_vars.push(Vec::new());
                     }
                 }
             }
@@ -3600,7 +3761,11 @@ impl Started {
             inputs,
             env,
             bound,
+            bound_by,
             needles,
+            needle_vars,
+            label: share.label.clone(),
+            package: share.package.clone(),
             stdout,
             stderr,
             built_dep_sig: self.share.built_dep_sig,
@@ -3622,7 +3787,15 @@ struct PreparedPublish {
     inputs: Vec<Input>,
     env: Vec<(String, Option<String>)>,
     bound: Option<String>,
+    /// What bound the unit before its outputs were scanned, see
+    /// [`Manifest::bound_by`].
+    bound_by: Option<String>,
     needles: Vec<String>,
+    /// The variables each of `needles` is the value of.
+    needle_vars: Vec<Vec<String>>,
+    /// The unit and its package, as [`Session::bound`] takes them.
+    label: String,
+    package: (String, String),
     stdout: Vec<String>,
     stderr: Vec<String>,
     built_dep_sig: Option<Key>,
@@ -3684,6 +3857,7 @@ impl PreparedPublish {
         let roots = &session.roots;
         let staging = session.store.stage()?;
         let mut bound = self.bound;
+        let mut bound_by = self.bound_by;
         let finders: Vec<memchr::memmem::Finder<'_>> = self
             .needles
             .iter()
@@ -3722,11 +3896,16 @@ impl PreparedPublish {
                 // 单遍流式读取 staging 文件：同时算 BLAKE3 并扫全部待检路径，命中即短路
                 let staged = staging.file(name);
                 let hashed_at = now_nanos();
+                let mut found = Vec::new();
                 let (key, matched) = hash_file_with(&staged, max_needle, |chunk| {
-                    finders.iter().any(|f| f.find(chunk).is_some())
+                    found = (0..finders.len())
+                        .filter(|&i| finders[i].find(chunk).is_some())
+                        .collect();
+                    !found.is_empty()
                 })?;
                 if matched {
                     bound = Some(roots.checkout().to_string_lossy().into_owned());
+                    bound_by = Some(held_in_outputs(&found, &self.needle_vars));
                 }
                 session
                     .index
@@ -3751,6 +3930,7 @@ impl PreparedPublish {
             inputs: self.inputs,
             env: self.env,
             bound,
+            bound_by,
             files: stored,
             dep_info: Some(self.dep_info_name),
             stdout: lines(self.stdout),
@@ -3760,6 +3940,10 @@ impl PreparedPublish {
         let (dir, new) = session.store.publish(staging, &manifest)?;
         if new {
             session.stored(&dir);
+        }
+        if manifest.bound.is_some() {
+            let by = manifest.bound_by.as_deref().unwrap_or(BOUND_BY_UNKNOWN);
+            session.bound(&self.label, &self.package, by);
         }
         if let Some(sig) = &self.built_dep_sig
             && manifest.bound.is_none()

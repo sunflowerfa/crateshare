@@ -23,6 +23,8 @@ struct Report {
     finished_at: u64,
     #[serde(default)]
     compiled: Vec<Compiled>,
+    #[serde(default)]
+    bound: Vec<Compiled>,
 }
 
 #[derive(Deserialize)]
@@ -49,35 +51,56 @@ pub fn why(build_dir: Option<&Path>) -> Result<()> {
     })?;
     let report: Report = serde_json::from_str(&text)
         .map_err(|e| format!("cannot read `{}`: {e}", file.display()))?;
+    print!("{}", render(&report, &build, now()));
+    Ok(())
+}
+
+/// What `why` prints for `report`, the last build in `build`, `at` being now.
+fn render(report: &Report, build: &Path, at: u64) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
     let when = match report.finished_at {
         0 => String::new(),
-        at => format!(", {}", ago(now().saturating_sub(at))),
+        done => format!(", {}", ago(at.saturating_sub(done))),
     };
-    println!(
+    let _ = writeln!(
+        out,
         "last build that compiled or restored units in {}{when}:",
         build.display()
     );
-    println!("  restored from the store: {}", report.restored);
-    println!("  compiled and stored:     {}", report.published);
+    let _ = writeln!(out, "  restored from the store: {}", report.restored);
+    let _ = writeln!(out, "  compiled and stored:     {}", report.published);
     if report.compiled.is_empty() {
-        println!("  nothing was compiled or run here");
-        return Ok(());
+        let _ = writeln!(out, "  nothing was compiled or run here");
+    } else {
+        let _ = writeln!(out, "compiled, or run, here rather than restored:");
+        list(&mut out, &report.compiled);
     }
-    println!("compiled, or run, here rather than restored:");
-    let width = report
-        .compiled
+    if !report.bound.is_empty() {
+        let _ = writeln!(
+            out,
+            "named a path inside the checkout in their output, so only this checkout can restore them:"
+        );
+        list(&mut out, &report.bound);
+    }
+    out
+}
+
+/// Appends `units` and what is said about each, at most [`SHOWN`].
+fn list(out: &mut String, units: &[Compiled]) {
+    use std::fmt::Write;
+    let width = units
         .iter()
         .take(SHOWN)
         .map(|c| c.unit.len())
         .max()
         .unwrap_or(0);
-    for c in report.compiled.iter().take(SHOWN) {
-        println!("  {:width$}  {}", c.unit, c.why);
+    for c in units.iter().take(SHOWN) {
+        let _ = writeln!(out, "  {:width$}  {}", c.unit, c.why);
     }
-    if report.compiled.len() > SHOWN {
-        println!("  ... and {} more", report.compiled.len() - SHOWN);
+    if units.len() > SHOWN {
+        let _ = writeln!(out, "  ... and {} more", units.len() - SHOWN);
     }
-    Ok(())
 }
 
 /// The build directory of the current directory: `CARGO_BUILD_BUILD_DIR`
@@ -185,5 +208,56 @@ fn ago(secs: u64) -> String {
         60..3600 => format!("{} min ago", secs / 60),
         3600..86400 => format!("{} h ago", secs / 3600),
         _ => format!("{} days ago", secs / 86400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn why_names_the_variable_that_binds_a_unit() {
+        let text = r#"{
+            "restored": 3, "published": 1, "finished_at": 100,
+            "compiled": [
+                {"unit": "bar 0.1.0 (lib)",
+                 "why": "the stored build names another checkout's path: the value of `CARGO_MANIFEST_DIR`"}
+            ],
+            "bound": [
+                {"unit": "foo 0.1.0 (bin \"foo\")", "why": "the value of `CARGO_MANIFEST_DIR`"}
+            ]
+        }"#;
+        let report: Report = serde_json::from_str(text).unwrap();
+        let out = render(&report, Path::new("/w/target"), 160);
+        assert!(out.contains("in /w/target, 1 min ago"), "{out}");
+        assert!(out.contains("bar 0.1.0 (lib)  the stored build names another checkout's path: the value of `CARGO_MANIFEST_DIR`"), "{out}");
+        assert!(
+            out.contains("only this checkout can restore them:"),
+            "{out}"
+        );
+        assert!(
+            out.contains("foo 0.1.0 (bin \"foo\")  the value of `CARGO_MANIFEST_DIR`"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn why_reads_a_report_without_bound_units() {
+        let report: Report = serde_json::from_str(r#"{"restored": 2}"#).unwrap();
+        let out = render(&report, Path::new("/w/target"), 0);
+        assert!(out.contains("nothing was compiled or run here"), "{out}");
+        assert!(!out.contains("only this checkout"), "{out}");
+    }
+
+    #[test]
+    fn units_holding_a_path_show_even_when_nothing_was_compiled() {
+        let text = r#"{"restored": 1, "bound": [{"unit": "x 1.0.0 (lib)", "why": "a path inside the checkout"}]}"#;
+        let report: Report = serde_json::from_str(text).unwrap();
+        let out = render(&report, Path::new("/w/target"), 0);
+        assert!(out.contains("nothing was compiled or run here"), "{out}");
+        assert!(
+            out.contains("x 1.0.0 (lib)  a path inside the checkout"),
+            "{out}"
+        );
     }
 }

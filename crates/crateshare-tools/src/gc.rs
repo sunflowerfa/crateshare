@@ -29,9 +29,13 @@
 //! quick to link again and large, then the least recently used. Above the size limit
 //! (`crateshare.max-size`, or `--max`), the least recently used of the other
 //! entries are removed; when the entries kept alone are above it, nothing of
-//! theirs is removed. When a registration cannot be read, nothing is
-//! removed. Stores of older formats are listed, and only removed when asked
-//! (`--old-formats`).
+//! theirs is removed. A build directory that has not built for longer than
+//! `crateshare.max-idle` (a month by default) is emptied of what Cargo built
+//! in it, see [`crate::builds`]. When a registration cannot be read, nothing is
+//! removed. Stores of older formats, which this version never reads, are
+//! removed by the hourly cleaning once nothing wrote to them for a day (an
+//! older version still installed somewhere keeps writing to its own), and
+//! at once with `--old-formats`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -58,6 +62,11 @@ const RECENT: u64 = 10 * 60;
 const SPARE_FLOOR: u64 = 256 << 20;
 /// Default store size cap when `crateshare.max-size` is not configured.
 pub(crate) const DEFAULT_MAX_SIZE: u64 = 50 << 30;
+/// How long a build directory may go without building before `gc` empties it
+/// of what Cargo built, when `crateshare.max-idle` is not configured: by then
+/// the cleaning of its units has removed them all but those of private
+/// profiles and what was put at the top.
+pub(crate) const DEFAULT_MAX_IDLE: u64 = 30 * DAY;
 /// Upper bound on the free-disk threshold below which emergency eviction kicks
 /// in (`min(5% of volume, 20 GiB)`).
 const LOW_DISK_FLOOR: u64 = 20 << 30;
@@ -77,6 +86,12 @@ pub(crate) const GC_AGAIN: &str = "gc-again";
 pub(crate) const GC_FULL: &str = "gc-full";
 /// The most cleanings one `gc` does in a row, asked again meanwhile.
 const MAX_ROUNDS: usize = 5;
+/// How long a store of an older format stays after anything last wrote to
+/// it: an older version still in use writes to it with every build.
+const OLD_FORMAT_KEPT_FOR: u64 = DAY;
+/// What a store of an older format is renamed to before it is removed, so
+/// that what an interrupted removal leaves is still known for one.
+const OLD_FORMAT_GONE: &str = ".crateshare-gone-v";
 
 /// An entry of the store.
 pub struct EntryInfo {
@@ -459,7 +474,8 @@ impl<'a> LiveCheckoutsCache<'a> {
 /// Runs `cargo crateshare gc` on the store in `dir`, then on the build
 /// directories registered in it (see [`crate::builds`]) unless
 /// `after_build`, started by a build that stopped using entries;
-/// `old_formats` removes the stores of older formats too.
+/// `old_formats` removes the stores of older formats too; `max_idle` is
+/// `crateshare.max-idle`.
 #[expect(
     clippy::too_many_arguments,
     reason = "the options of `cargo crateshare gc`"
@@ -473,6 +489,7 @@ pub fn gc(
     after_build: bool,
     old_formats: bool,
     private_profiles: &[String],
+    max_idle: Option<u64>,
 ) -> Result<()> {
     let say = |msg: String| {
         if !auto {
@@ -490,7 +507,7 @@ pub fn gc(
         )
     })?;
     let Some(store) = opened else {
-        list_or_remove_old_formats(dir, dry_run, old_formats, false, &say)?;
+        list_or_remove_old_formats(dir, dry_run, old_formats, after_build, false, &say)?;
         say(format!("{} is empty", dir.display()));
         return Ok(());
     };
@@ -505,6 +522,7 @@ pub fn gc(
             after_build,
             old_formats,
             private_profiles,
+            max_idle,
             &say,
         );
     }
@@ -533,6 +551,7 @@ pub fn gc(
                 !full,
                 old_formats,
                 private_profiles,
+                max_idle,
                 &say,
             )?;
             rounds += 1;
@@ -567,6 +586,7 @@ fn clean(
     after_build: bool,
     old_formats: bool,
     private_profiles: &[String],
+    max_idle: Option<u64>,
     say: &dyn Fn(String),
 ) -> Result<()> {
     let now = now();
@@ -579,7 +599,7 @@ fn clean(
         return Ok(());
     };
     // 登记读得出来才动旧格式库
-    list_or_remove_old_formats(dir, dry_run, old_formats, true, say)?;
+    list_or_remove_old_formats(dir, dry_run, old_formats, after_build, true, say)?;
     let (entries, bare) = list_entries(store, now);
     let checkouts = registered
         .into_iter()
@@ -624,7 +644,15 @@ fn clean(
             ));
         }
         if !after_build {
-            clean_builds(store, &checkouts, private_profiles, now, true, say);
+            clean_builds(
+                store,
+                &checkouts,
+                private_profiles,
+                max_idle,
+                now,
+                true,
+                say,
+            );
         }
         return Ok(());
     }
@@ -729,17 +757,27 @@ fn clean(
         ));
     }
     if !after_build {
-        clean_builds(store, &checkouts, private_profiles, now, false, say);
+        clean_builds(
+            store,
+            &checkouts,
+            private_profiles,
+            max_idle,
+            now,
+            false,
+            say,
+        );
     }
     Ok(())
 }
 
-/// Cleans the build directories still there, then the incremental caches
-/// kept in the store, see [`crate::builds`].
+/// Cleans the build directories still there, emptying those that have not
+/// built for longer than `max_idle`, then the incremental caches kept in the
+/// store, see [`crate::builds`].
 fn clean_builds(
     store: &Store,
     checkouts: &[CheckoutInfo],
     private_profiles: &[String],
+    max_idle: Option<u64>,
     now: u64,
     dry_run: bool,
     say: &dyn Fn(String),
@@ -749,6 +787,31 @@ fn clean_builds(
             continue;
         }
         let build = Path::new(&c.used.build_dir);
+        // 构建一开始就刷新登记的修改时间：合进来才算得准多久没构建
+        let last_build =
+            CheckoutUse::read_with_mtime(&c.file).map_or(c.used.last_build, |u| u.last_build);
+        if let Some(limit) = max_idle
+            && now.saturating_sub(last_build) > limit
+        {
+            let done = crate::builds::clear_idle(build, now, dry_run, limit, Some(&c.file));
+            if done.profiles + done.busy > 0 {
+                say(format!(
+                    "{}: has not built for {}; {} what Cargo built in {} profile directories \
+                     ({}, part of it shared with the store){}",
+                    build.display(),
+                    ago(now.saturating_sub(last_build)),
+                    if dry_run { "would remove" } else { "removed" },
+                    done.profiles,
+                    size(done.bytes),
+                    if done.busy > 0 {
+                        format!("; {} profiles skipped while building", done.busy)
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+            continue;
+        }
         // 以前的版本登记的是旧布局的位置：不往那里放，那个版本的 gc 会认错
         let starts = c
             .used
@@ -1050,25 +1113,47 @@ fn lock_gc(dir: &Path) -> Result<Option<fs::File>> {
     Ok(lock.try_lock().is_ok().then_some(lock))
 }
 
-/// Lists the stores of older formats in `dir`, or removes them when asked
-/// and not previewing, holding the lock of `gc` (taken here unless
-/// `locked`).
+/// Lists the stores of older formats in `dir`, or removes, unless
+/// previewing, those nothing wrote to for [`OLD_FORMAT_KEPT_FOR`] (not in a
+/// cleaning started by a build, `after_build`) or all of them when asked
+/// (`remove`), holding the lock of `gc` (taken here unless `locked`).
 fn list_or_remove_old_formats(
     dir: &Path,
     dry_run: bool,
     remove: bool,
+    after_build: bool,
     locked: bool,
     say: &dyn Fn(String),
 ) -> Result<()> {
-    let old = older_formats(dir);
-    if old.is_empty() {
-        return Ok(());
-    }
-    if !remove || dry_run {
-        for path in old {
+    let now = now();
+    let old: Vec<(PathBuf, Option<u64>)> = older_formats(dir)
+        .into_iter()
+        .map(|p| {
+            let at = last_written(&p);
+            (p, at)
+        })
+        .collect();
+    let idle = |at: &Option<u64>| at.is_some_and(|t| now.saturating_sub(t) > OLD_FORMAT_KEPT_FOR);
+    let doomed: Vec<&PathBuf> = old
+        .iter()
+        .filter(|(_, at)| remove || (!after_build && idle(at)))
+        .map(|(p, _)| p)
+        .collect();
+    let leftovers = gone_old_formats(dir);
+    if dry_run || (doomed.is_empty() && leftovers.is_empty()) {
+        for (path, at) in &old {
+            let when = match at {
+                _ if remove => "would be removed".to_owned(),
+                Some(_) if idle(at) => "would be removed: nothing wrote to it for a day".to_owned(),
+                Some(t) => format!(
+                    "removed once nothing wrote to it for a day (last written {} ago), or at \
+                     once with `cargo crateshare gc --old-formats`",
+                    ago(now.saturating_sub(*t))
+                ),
+                None => "kept while it cannot be read".to_owned(),
+            };
             say(format!(
-                "`{}` is a store of an older format, never read again; remove it with \
-                 `cargo crateshare gc --old-formats`",
+                "`{}` is a store of an older format, never read again; {when}",
                 path.display()
             ));
         }
@@ -1086,8 +1171,23 @@ fn list_or_remove_old_formats(
             }
         }
     };
-    for path in old {
-        match remove_tree(&path) {
+    // 先改名再删：删到一半停下时剩下的仍认得出来，下次接着删；改名不成就原地删
+    for path in doomed {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let gone = dir.join(format!(
+            "{OLD_FORMAT_GONE}{}-{}",
+            name.trim_start_matches('v'),
+            std::process::id()
+        ));
+        let target = if fs::rename(path, &gone).is_ok() {
+            gone
+        } else {
+            path.clone()
+        };
+        match remove_tree(&target) {
             Ok(()) => say(format!(
                 "removed the store of an older format, `{}`",
                 path.display()
@@ -1095,7 +1195,56 @@ fn list_or_remove_old_formats(
             Err(e) => say(format!("cannot remove `{}`: {e}", path.display())),
         }
     }
+    for path in leftovers {
+        let _ = remove_tree(&path);
+    }
     Ok(())
+}
+
+/// What earlier removals of stores of older formats left in `dir`.
+fn gone_old_formats(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(OLD_FORMAT_GONE))
+                && fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_dir())
+        })
+        .map(|e| e.path())
+        .collect()
+}
+
+/// When anything last wrote to the store of an older format `old`, as far
+/// as the builds of its version show: the store, what it holds at its top,
+/// the registrations every build writes, its staging directory and the
+/// directories of its units' prefixes. `None` when one cannot be read.
+fn last_written(old: &Path) -> Option<u64> {
+    let mut newest = modified(old)?;
+    for sub in ["", "checkouts", "tmp", "units"] {
+        let dir = old.join(sub);
+        let list = match fs::read_dir(&dir) {
+            Ok(list) => list,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !sub.is_empty() => continue,
+            Err(_) => return None,
+        };
+        for e in list {
+            let m = e.ok()?.metadata().ok()?;
+            newest = newest.max(m.modified().ok().map(secs)?);
+        }
+    }
+    Some(newest)
+}
+
+/// `secs` seconds, roughly, in the largest unit that fits.
+fn ago(secs: u64) -> String {
+    match secs {
+        s if s >= DAY => format!("{} days", s / DAY),
+        s if s >= HOUR => format!("{} hours", s / HOUR),
+        s => format!("{} minutes", s / 60),
+    }
 }
 
 /// The stores of older formats in `dir`: directories `v<N>` holding only
@@ -1256,6 +1405,29 @@ pub fn parse_size(s: &str) -> Option<u64> {
     Some((num * mult as f64) as u64)
 }
 
+/// Parses `crateshare.max-idle`: a time like `24h`, `30d`, `1w`, `90m` or
+/// `3600` (seconds); `Some(None)` for `"none"` / `"never"`, which turn it off.
+pub fn parse_duration(s: &str) -> Option<Option<u64>> {
+    let s = s.trim();
+    if matches!(s.to_ascii_lowercase().as_str(), "none" | "never" | "off") {
+        return Some(None);
+    }
+    let split = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let num: f64 = num.parse().ok()?;
+    let mult: u64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "s" | "sec" | "secs" => 1,
+        "m" | "min" | "mins" => 60,
+        "h" | "hour" | "hours" => HOUR,
+        "d" | "day" | "days" => DAY,
+        "w" | "week" | "weeks" => 7 * DAY,
+        _ => return None,
+    };
+    (num >= 0.0).then(|| Some((num * mult as f64) as u64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1308,6 +1480,60 @@ mod tests {
     }
 
     #[test]
+    fn older_formats_go_once_nothing_wrote_to_them_for_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("v2");
+        for d in ["units/ab", "checkouts", "tmp"] {
+            fs::create_dir_all(old.join(d)).unwrap();
+        }
+        fs::write(old.join("checkouts/c.json"), b"{}").unwrap();
+        let quiet = |_: String| {};
+        let age_all = |secs: u64| {
+            let t = filetime::FileTime::from_unix_time((now() - secs) as i64, 0);
+            for p in [
+                "units/ab",
+                "units",
+                "checkouts/c.json",
+                "checkouts",
+                "tmp",
+                "",
+            ] {
+                filetime::set_file_mtime(old.join(p), t).unwrap();
+            }
+        };
+        // 两小时前还有构建写过：留着，构建触发的清理和预览也不删
+        age_all(2 * HOUR);
+        list_or_remove_old_formats(dir.path(), false, false, false, false, &quiet).unwrap();
+        assert!(old.exists());
+        // 一天多没写过：预览、构建触发的清理不删，每小时那次删
+        age_all(DAY + HOUR);
+        list_or_remove_old_formats(dir.path(), true, false, false, false, &quiet).unwrap();
+        list_or_remove_old_formats(dir.path(), false, false, true, false, &quiet).unwrap();
+        assert!(old.exists());
+        // 登记刚被旧版本写过：还在用
+        fs::write(old.join("checkouts/c.json"), b"{}").unwrap();
+        list_or_remove_old_formats(dir.path(), false, false, false, false, &quiet).unwrap();
+        assert!(old.exists());
+        age_all(DAY + HOUR);
+        list_or_remove_old_formats(dir.path(), false, false, false, false, &quiet).unwrap();
+        assert!(!old.exists());
+        // 删到一半停下的残余：下次删掉
+        let left = dir.path().join(format!("{OLD_FORMAT_GONE}3-1"));
+        fs::create_dir_all(left.join("units")).unwrap();
+        let recent = dir.path().join("v3");
+        fs::create_dir_all(recent.join("units")).unwrap();
+        // --old-formats：刚写过的也删
+        list_or_remove_old_formats(dir.path(), false, true, false, false, &quiet).unwrap();
+        assert!(!left.exists() && !recent.exists());
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["gc.lock"]);
+    }
+
+    #[test]
     fn units_left_without_entries_are_listed_once_idle() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
@@ -1339,15 +1565,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = Store::open(dir.path()).unwrap().root().to_path_buf();
         let held = lock_gc(dir.path()).unwrap().unwrap();
-        gc(dir.path(), None, None, false, false, true, false, &[]).unwrap();
+        gc(dir.path(), None, None, false, false, true, false, &[], None).unwrap();
         assert!(root.join(GC_AGAIN).exists() && !root.join(GC_FULL).exists());
-        gc(dir.path(), None, None, false, false, false, false, &[]).unwrap();
+        gc(
+            dir.path(),
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+        )
+        .unwrap();
         assert!(root.join(GC_FULL).exists());
         drop(held);
         // 拿到锁的这次把留下的请求都做掉。别的测试线程起子进程时，子进程 exec 之前会短暂
         // 继承这把锁：拿不到就稍后再试
         for _ in 0..100 {
-            gc(dir.path(), None, None, false, false, true, false, &[]).unwrap();
+            gc(dir.path(), None, None, false, false, true, false, &[], None).unwrap();
             if !root.join(GC_AGAIN).exists() {
                 break;
             }
@@ -1515,6 +1752,13 @@ mod tests {
         assert_eq!(parse_max_size("50GiB"), Some(MaxSize::Bytes(50 << 30)));
         assert_eq!(MaxSize::Default.into_limit(), Some(DEFAULT_MAX_SIZE));
         assert_eq!(MaxSize::Unlimited.into_limit(), None);
+        assert_eq!(parse_duration("24h"), Some(Some(DAY)));
+        assert_eq!(parse_duration("30d"), Some(Some(30 * DAY)));
+        assert_eq!(parse_duration("1.5 h"), Some(Some(HOUR * 3 / 2)));
+        assert_eq!(parse_duration("2w"), Some(Some(14 * DAY)));
+        assert_eq!(parse_duration("90"), Some(Some(90)));
+        assert_eq!(parse_duration("never"), Some(None));
+        assert_eq!(parse_duration("soon"), None);
     }
 
     #[test]
