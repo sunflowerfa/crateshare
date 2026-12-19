@@ -1230,7 +1230,9 @@ impl ScriptStarted {
                 && path.exists()
                 && !path.starts_with(&share.out_dir)
                 && !session.is_immutable(path)
-                && (path.starts_with(roots.build()) || !path.starts_with(roots.checkout()));
+                && (path.starts_with(roots.build())
+                    || roots.store().is_some_and(|s| path.starts_with(s))
+                    || !path.starts_with(roots.checkout()));
             if elsewhere {
                 return Ok(Err("an output names a path outside OUT_DIR"));
             }

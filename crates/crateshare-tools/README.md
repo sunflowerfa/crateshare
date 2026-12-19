@@ -299,10 +299,14 @@ compilation of those crates in the background, and the space of their
 caches.
 
 With `crateshare.share-incremental` (on by default via `fast-dev`), workspace crates
-point `-C incremental=` directly at `<store>/v4/shared-incremental/<rustc-key>/<bucket>`
+point `-C incremental=` directly at `<store>/v5/shared-incremental/<rustc-key>/<bucket>`
 instead of each checkout keeping a separate copy: a restored crate needs no
 warming, and a crate compiled in every checkout (one that embeds its own path)
-compiles incrementally from the first build. rustc keeps a cache only when its
+compiles incrementally from the first build. When rustc links an output such
+as `.rmeta` from a session another checkout wrote, crateshare replaces it with
+this checkout's own copy (a clone where the file system can), dated no earlier
+than the start of this compilation, so the crates that depend on it are
+rebuilt. rustc keeps a cache only when its
 command line is the one that made it, so these crates are compiled with
 `-Zremap-cwd-prefix=.` instead of `--remap-path-prefix`, and `--out-dir`
 relative to the workspace root: unstable options, given through
@@ -324,9 +328,9 @@ inside the store (symlinks are rejected and fall back to the local cache). On
 a nightly rustc, which takes unstable options as they are, neither
 `RUSTC_BOOTSTRAP` nor `-Zallow-features=` is given, and crates keep their
 feature gates. Access to each shared incremental bucket is coordinated by the
-store-level root lock `<store>/shared-incremental.lock` (outside `v4/`, so
+store-level root lock `<store>/shared-incremental.lock` (outside `v5/`, so
 `cargo crateshare clear` never moves it) and per-bucket lock files in
-`<store>/v4/shared-incremental-locks/`: `rustc` holds shared leases inherited
+`<store>/v5/shared-incremental-locks/`: `rustc` holds shared leases inherited
 by the child process via `pre_exec` on Unix; on Windows Cargo holds them until
 rustc ends, and rustc is killed with Cargo by the job object Cargo puts itself
 in (without that job, crates use the checkout's own caches) (units using shared incremental caches are

@@ -489,7 +489,7 @@ fn rustc(
 
         let timestamp = paths::set_invocation_time(&fingerprint_dir)?;
         let objects_before = loose_objects.as_ref().map(|o| o.list(&root));
-        let shared = share.and_then(|s| s.start(&mut rustc));
+        let shared = share.and_then(|s| s.start(&mut rustc, timestamp));
         if shared.as_ref().is_none_or(|s| !s.restored()) {
             if let Some(ref fallback) = check_fallback {
                 if shared.as_ref().is_none_or(|s| !s.degraded_to_check()) {

@@ -1071,9 +1071,6 @@ impl Session {
         let Some(checkout) = checkout_root(bcx) else {
             return Ok(None);
         };
-        let Some(roots) = Roots::new(&checkout, build) else {
-            return Ok(None);
-        };
 
         paths::create_dir_all(build)?;
         paths::create_dir_all(&store_dir)?;
@@ -1094,6 +1091,10 @@ impl Session {
                 debug!("crateshare: cannot open store {}: {e}", store_dir.display());
                 return Ok(None);
             }
+        };
+        let Some(roots) = Roots::new(&checkout, build).and_then(|r| r.with_store(store.root()))
+        else {
+            return Ok(None);
         };
 
         let mut remap = Vec::new();
@@ -1658,6 +1659,10 @@ pub struct Started {
     /// When rustc started: inputs the snapshot does not cover must not have
     /// changed since.
     since: SystemTime,
+    /// Invocation timestamp written to `fingerprint_dir` before running
+    /// `rustc`, used as the lower bound when detaching and freshening emitted
+    /// artifacts.
+    invocation_time: FileTime,
     /// Shared incremental cache `(local_dir, shared_dir, crate_name)` used by
     /// this compilation, protected by an external shared lease and healed once
     /// if rustc trips over a corrupted session before unblocking downstream.
@@ -1777,7 +1782,7 @@ impl UnitShare {
     /// lock and records its known inputs for [`Started::finish`]. `None` if
     /// the unit cannot be keyed.
     #[tracing::instrument(skip_all)]
-    pub fn start(self, rustc: &mut ProcessBuilder) -> Option<Started> {
+    pub fn start(self, rustc: &mut ProcessBuilder, invocation_time: FileTime) -> Option<Started> {
         // 先在候选副本上准备共享增量与并行前端参数，确认 pre_key 成功（即后续必然走
         // Runner 的租约执行路径）后才提交回 rustc；若查键失败返回 None，绝不让 rustc
         // 带着无租约的 -C incremental=<shared_dir> 执行
@@ -1831,7 +1836,16 @@ impl UnitShare {
                         });
                     }
                 }
-                return Some(self.started(pre_key, deps, Some(replay), None, rustc, None, false));
+                return Some(self.started(
+                    pre_key,
+                    deps,
+                    Some(replay),
+                    None,
+                    rustc,
+                    invocation_time,
+                    None,
+                    false,
+                ));
             }
             Err(why) => why,
         };
@@ -1850,7 +1864,16 @@ impl UnitShare {
                 why = self.explain(previous.as_ref(), &sketch);
             }
             self.session.compiled(&self.label, why);
-            return Some(self.started(pre_key, deps, None, None, rustc, None, true));
+            return Some(self.started(
+                pre_key,
+                deps,
+                None,
+                None,
+                rustc,
+                invocation_time,
+                None,
+                true,
+            ));
         }
         let lock = self.session.store.lock(&pre_key).ok();
         if lock.as_ref().is_some_and(|l| l.waited) {
@@ -1872,6 +1895,7 @@ impl UnitShare {
                         Some(replay),
                         None,
                         rustc,
+                        invocation_time,
                         None,
                         false,
                     ));
@@ -1884,7 +1908,16 @@ impl UnitShare {
             why = self.explain(previous.as_ref(), &sketch);
         }
         self.session.compiled(&self.label, why);
-        Some(self.started(pre_key, deps, None, lock, rustc, shared_inc, false))
+        Some(self.started(
+            pre_key,
+            deps,
+            None,
+            lock,
+            rustc,
+            invocation_time,
+            shared_inc,
+            false,
+        ))
     }
 
     /// Leaves the unit out of the store, counted as `counted`, with `why` it
@@ -1983,6 +2016,7 @@ impl UnitShare {
     }
 
     #[tracing::instrument(skip_all)]
+    #[expect(clippy::too_many_arguments, reason = "unit execution state")]
     fn started(
         self,
         pre_key: Key,
@@ -1990,6 +2024,7 @@ impl UnitShare {
         replay: Option<Replay>,
         lock: Option<UnitLock>,
         rustc: &ProcessBuilder,
+        invocation_time: FileTime,
         shared_inc: Option<(PathBuf, PathBuf, String)>,
         degraded_to_check: bool,
     ) -> Started {
@@ -2026,6 +2061,7 @@ impl UnitShare {
             _lock: lock,
             snapshot,
             since: SystemTime::now(),
+            invocation_time,
             shared_inc,
             degraded_to_check,
         }
@@ -2910,39 +2946,216 @@ impl Runner<'_> {
             replay.stdout.iter().try_for_each(|l| on_stdout_line(l))?;
             return replay.stderr.iter().try_for_each(|l| on_stderr_line(l));
         }
-        if let Some((local_dir, shared_dir, crate_name)) = &started.shared_inc {
+        let cwd = cmd.get_cwd().map(Path::to_path_buf);
+        let invocation_time = started.invocation_time;
+        let mut handle_stdout = |line: &str| {
+            started.stdout.borrow_mut().push(line.to_owned());
+            on_stdout_line(line)
+        };
+        let mut handle_stderr = |line: &str| {
+            // 在转发 --json=artifacts 放行流水线下游之前先拆硬链接并校准时间
+            detach_from_artifact_line(line, cwd.as_deref(), invocation_time);
+            started.stderr.borrow_mut().push(line.to_owned());
+            on_stderr_line(line)
+        };
+        let res = if let Some((local_dir, shared_dir, crate_name)) = &started.shared_inc {
             let store_root = started.share.session.store.root();
-            return exec_with_shared_incremental(
+            exec_with_shared_incremental(
                 store_root,
                 local_dir,
                 shared_dir,
                 crate_name,
                 cmd,
                 &mut |c, out, err| self.inner.exec(c, id, target, mode, out, err),
-                &mut |line| {
-                    started.stdout.borrow_mut().push(line.to_owned());
-                    on_stdout_line(line)
-                },
-                &mut |line| {
-                    started.stderr.borrow_mut().push(line.to_owned());
-                    on_stderr_line(line)
-                },
+                &mut handle_stdout,
+                &mut handle_stderr,
+            )
+        } else {
+            self.inner.exec(
+                cmd,
+                id,
+                target,
+                mode,
+                &mut handle_stdout,
+                &mut handle_stderr,
+            )
+        };
+        if res.is_ok() {
+            // rustc 退出前保存增量会话时会把 out/ 下的 .rmeta 再次硬链接进新会话，
+            // 这里无条件复查全部预期产物并兜底解链、校准时间
+            detach_outputs(
+                &started.share.out_dir,
+                &started.share.outputs,
+                invocation_time,
             );
         }
-        self.inner.exec(
-            cmd,
-            id,
-            target,
-            mode,
-            &mut |line| {
-                started.stdout.borrow_mut().push(line.to_owned());
-                on_stdout_line(line)
-            },
-            &mut |line| {
-                started.stderr.borrow_mut().push(line.to_owned());
-                on_stderr_line(line)
-            },
-        )
+        res
+    }
+}
+
+/// Ensures `path` (when it is a regular file) is a checkout-private copy
+/// (`nlink == 1`) whose modification time is not earlier than
+/// `invocation_time`.
+///
+/// When `rustc` reuses an incremental session from a shared cache, it may
+/// hard-link an older `metadata.rmeta` into this checkout's `out/` directory,
+/// preserving both the shared inode and its stale `mtime`. Replacing it with
+/// a same-directory copy (CoW clone on APFS/Btrfs/XFS) breaks the link and
+/// clamps `mtime` to `max(orig_mtime, invocation_time)` so downstream crates
+/// detect the update without advancing fresh timestamps past pipelined builds.
+fn detach_and_freshen(path: &Path, invocation_time: FileTime) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.file_type().is_file() {
+        return;
+    }
+    let orig_mtime = FileTime::from_last_modification_time(&meta);
+    let hard_linked = is_hard_linked(path, &meta);
+    let stale_mtime = orig_mtime < invocation_time;
+    if !hard_linked && !stale_mtime {
+        return;
+    }
+    let target_mtime = if stale_mtime {
+        invocation_time
+    } else {
+        orig_mtime
+    };
+    if !hard_linked {
+        // 已经是独立 inode 时直接调整修改时间，避免非 CoW 文件系统上多余复制大产物
+        if filetime::set_file_mtime(path, target_mtime).is_ok() {
+            return;
+        }
+    }
+    if let Err(e) = copy_replace_with_mtime(path, target_mtime) {
+        debug!(
+            "crateshare: failed to detach and freshen {}: {e}",
+            path.display()
+        );
+    }
+}
+
+/// Handles a single `--json=artifacts` stderr line from `rustc`, detaching and
+/// freshening the emitted artifact before the line is forwarded to Cargo to
+/// unblock pipelined downstream units.
+fn detach_from_artifact_line(line: &str, cwd: Option<&Path>, invocation_time: FileTime) {
+    let Some(event) = parse_artifact_notification(line) else {
+        return;
+    };
+    if !event.blocks_retry {
+        return;
+    }
+    let path = match cwd {
+        Some(cwd) => cwd.join(&event.artifact),
+        None => PathBuf::from(&event.artifact),
+    };
+    detach_and_freshen(&path, invocation_time);
+}
+
+/// Post-exec fallback pass ensuring every emitted output file in `out_dir` is
+/// detached from shared incremental caches and has `mtime >= invocation_time`.
+fn detach_outputs(out_dir: &Path, outputs: &[(String, bool)], invocation_time: FileTime) {
+    for (name, _) in outputs {
+        detach_and_freshen(&out_dir.join(name), invocation_time);
+    }
+}
+
+#[cfg(unix)]
+fn is_hard_linked(_path: &Path, meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() > 1
+}
+
+#[cfg(windows)]
+fn is_hard_linked(path: &Path, _meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetFileInformationByHandle,
+    };
+    let Ok(file) = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(path)
+    else {
+        return false;
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is a valid open handle and `info` is a stack local of the expected size.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    // 查不出链接数时保守当成硬链接，退回拷贝解链
+    ok == 0 || info.nNumberOfLinks > 1
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_hard_linked(_path: &Path, _meta: &fs::Metadata) -> bool {
+    false
+}
+
+fn copy_replace_with_mtime(path: &Path, target_mtime: FileTime) -> io::Result<()> {
+    static NEXT_DETACH: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return Ok(());
+    };
+    let seq = NEXT_DETACH.fetch_add(1, portable_atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{name}.crateshare-detach-{}-{seq}",
+        std::process::id()
+    ));
+    let res = (|| -> io::Result<()> {
+        fs::copy(path, &tmp)?;
+        ensure_writable(&tmp)?;
+        filetime::set_file_mtime(&tmp, target_mtime)?;
+        replace_file(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn ensure_writable(path: &Path) -> io::Result<()> {
+    let mut perm = fs::metadata(path)?.permissions();
+    if !perm.readonly() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perm.set_mode(perm.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "only the owner's bit on Windows"
+    )]
+    perm.set_readonly(false);
+    fs::set_permissions(path, perm)
+}
+
+fn replace_file(tmp: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp, dst)
+    }
+    #[cfg(windows)]
+    {
+        let mut last = None;
+        for attempt in 0..4 {
+            match fs::rename(tmp, dst) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && attempt < 3 => {
+                    last = Some(e);
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| io::Error::other("rename failed")))
     }
 }
 
@@ -3013,8 +3226,8 @@ fn exec_with_shared_incremental(
             Ok(())
         },
         &mut |line| {
-            if let Some(blocks_retry) = parse_artifact_notification(line) {
-                if blocks_retry {
+            if let Some(event) = parse_artifact_notification(line) {
+                if event.blocks_retry {
                     downstream_unblocked = true;
                 }
                 return emit_stderr(line);
@@ -3101,12 +3314,18 @@ fn exec_with_shared_incremental(
     res
 }
 
+/// Parsed `--json=artifacts` notification from `rustc`.
+struct ArtifactNotificationEvent {
+    artifact: String,
+    blocks_retry: bool,
+}
+
 /// Parses a `--json=artifacts` notification from `rustc`, matching Cargo's own
-/// `ArtifactNotification` schema. Returns `Some(blocks_retry)` for artifact
-/// messages, where `blocks_retry` is `true` only once an output that can
-/// unblock downstream or produce linked artifacts is emitted (not `dep-info`,
-/// which rustc emits before type-checking / ICE).
-fn parse_artifact_notification(line: &str) -> Option<bool> {
+/// `ArtifactNotification` schema. Returns `Some` for artifact messages, where
+/// `blocks_retry` is `true` only once an output that can unblock downstream or
+/// produce linked artifacts is emitted (not `dep-info`, which rustc emits
+/// before type-checking / ICE).
+fn parse_artifact_notification(line: &str) -> Option<ArtifactNotificationEvent> {
     #[derive(Deserialize)]
     struct ArtifactNotification<'a> {
         #[serde(borrow)]
@@ -3120,7 +3339,10 @@ fn parse_artifact_notification(line: &str) -> Option<bool> {
     }
     let msg = serde_json::from_str::<ArtifactNotification<'_>>(trimmed).ok()?;
     let blocks_retry = msg.artifact.ends_with(".rmeta") || msg.emit.as_deref() != Some("dep-info");
-    Some(blocks_retry)
+    Some(ArtifactNotificationEvent {
+        artifact: msg.artifact.into_owned(),
+        blocks_retry,
+    })
 }
 
 /// Whether `rustc`'s stderr indicates an internal compiler error or a
@@ -3979,7 +4201,9 @@ mod tests {
     #[test]
     fn shared_inc_heals_once_after_dep_info_ice_and_skips_rmeta_or_ordinary_error() {
         let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join("store/v4");
+        let store = dir
+            .path()
+            .join(format!("store/v{}", crateshare_store::FORMAT));
         let local = dir.path().join("local-inc");
         fs::create_dir_all(&store).unwrap();
         fs::create_dir_all(&local).unwrap();
@@ -4171,5 +4395,192 @@ mod tests {
         assert!(!args.contains(&"embed-metadata=no"));
         assert!(!args.contains(&"allow-features="));
         assert_eq!(cmd.get_env("RUSTC_BOOTSTRAP"), None);
+    }
+
+    #[test]
+    fn detach_and_freshen_breaks_hardlink_and_clamps_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = FileTime::from_unix_time(1_700_000_000, 0);
+        let invocation = FileTime::from_unix_time(1_700_000_100, 0);
+        let newer = FileTime::from_unix_time(1_700_000_200, 0);
+
+        // 1. 硬链接 + 过旧 mtime：必须解链并把副本时间夹紧到 invocation，同时不改共享源文件时间
+        let shared_old = dir.path().join("shared_old.rmeta");
+        let out_old = dir.path().join("out_old.rmeta");
+        fs::write(&shared_old, b"old-meta").unwrap();
+        filetime::set_file_mtime(&shared_old, old).unwrap();
+        fs::hard_link(&shared_old, &out_old).unwrap();
+
+        detach_and_freshen(&out_old, invocation);
+
+        assert_eq!(fs::read(&out_old).unwrap(), b"old-meta");
+        assert_eq!(
+            FileTime::from_last_modification_time(&fs::symlink_metadata(&out_old).unwrap()),
+            invocation
+        );
+        assert_eq!(
+            FileTime::from_last_modification_time(&fs::symlink_metadata(&shared_old).unwrap()),
+            old,
+            "shared incremental source mtime must not be mutated"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let s_meta = fs::symlink_metadata(&shared_old).unwrap();
+            let o_meta = fs::symlink_metadata(&out_old).unwrap();
+            assert_eq!(o_meta.nlink(), 1);
+            assert_eq!(s_meta.nlink(), 1);
+            assert_ne!(o_meta.ino(), s_meta.ino());
+        }
+
+        // 2. 硬链接 + 新 mtime（>= invocation）：必须解链，但保留原 mtime 不向前推进
+        let shared_new = dir.path().join("shared_new.rmeta");
+        let out_new = dir.path().join("out_new.rmeta");
+        fs::write(&shared_new, b"new-meta").unwrap();
+        filetime::set_file_mtime(&shared_new, newer).unwrap();
+        fs::hard_link(&shared_new, &out_new).unwrap();
+
+        detach_and_freshen(&out_new, invocation);
+
+        assert_eq!(
+            FileTime::from_last_modification_time(&fs::symlink_metadata(&out_new).unwrap()),
+            newer
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let s_meta = fs::symlink_metadata(&shared_new).unwrap();
+            let o_meta = fs::symlink_metadata(&out_new).unwrap();
+            assert_eq!(o_meta.nlink(), 1);
+            assert_ne!(o_meta.ino(), s_meta.ino());
+        }
+
+        // 3. 独立文件 + 过旧 mtime：刷新时间到 invocation 且内容完整
+        let solo_old = dir.path().join("solo_old.rlib");
+        fs::write(&solo_old, b"solo-old").unwrap();
+        filetime::set_file_mtime(&solo_old, old).unwrap();
+        detach_and_freshen(&solo_old, invocation);
+        assert_eq!(fs::read(&solo_old).unwrap(), b"solo-old");
+        assert_eq!(
+            FileTime::from_last_modification_time(&fs::symlink_metadata(&solo_old).unwrap()),
+            invocation
+        );
+
+        // 4. 独立文件 + 新 mtime：零拷贝无操作
+        let solo_new = dir.path().join("solo_new.rlib");
+        fs::write(&solo_new, b"solo-new").unwrap();
+        filetime::set_file_mtime(&solo_new, newer).unwrap();
+        #[cfg(unix)]
+        let before_ino = {
+            use std::os::unix::fs::MetadataExt;
+            fs::symlink_metadata(&solo_new).unwrap().ino()
+        };
+        detach_and_freshen(&solo_new, invocation);
+        assert_eq!(
+            FileTime::from_last_modification_time(&fs::symlink_metadata(&solo_new).unwrap()),
+            newer
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::symlink_metadata(&solo_new).unwrap().ino(), before_ino);
+        }
+
+        // 5. 目录与缺失路径安全无操作
+        let sub = dir.path().join("debug.dSYM");
+        fs::create_dir(&sub).unwrap();
+        detach_and_freshen(&sub, invocation);
+        detach_and_freshen(&dir.path().join("missing.rmeta"), invocation);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_line_detaches_before_unblocking_and_post_exec_rechecks() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir
+            .path()
+            .join(format!("store/v{}", crateshare_store::FORMAT));
+        let local = dir.path().join("local-inc");
+        let ws = dir.path().join("ws");
+        let out_dir = ws.join("target/release/build/demo/h/out");
+        fs::create_dir_all(&store).unwrap();
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        let shared = crateshare_store::incremental::ensure_shared_dir(
+            &store,
+            "rustc1",
+            Path::new("release/incremental"),
+        )
+        .unwrap();
+
+        let old_session = shared.join("demo-abc/s-old");
+        let new_session = shared.join("demo-abc/s-new");
+        fs::create_dir_all(&old_session).unwrap();
+        fs::create_dir_all(&new_session).unwrap();
+        let old_meta = old_session.join("metadata.rmeta");
+        fs::write(&old_meta, b"cached-rmeta").unwrap();
+        let old_time = FileTime::from_unix_time(1_700_000_000, 0);
+        let invocation = FileTime::from_unix_time(1_700_000_500, 0);
+        filetime::set_file_mtime(&old_meta, old_time).unwrap();
+
+        let out_rmeta = out_dir.join("libdemo-h.rmeta");
+        fs::hard_link(&old_meta, &out_rmeta).unwrap();
+        assert_eq!(fs::symlink_metadata(&out_rmeta).unwrap().nlink(), 2);
+
+        let mut cmd = mk_cmd(&shared);
+        cmd.cwd(&ws);
+        let mut saw_detached_in_downstream = false;
+        let res = exec_with_shared_incremental(
+            &store,
+            &local,
+            &shared,
+            "demo",
+            &cmd,
+            &mut |_c, _out, err| {
+                // 时机 A：rustc 发出相对 cwd 的 .rmeta 通知
+                err(
+                    r#"{"$message_type":"artifact","artifact":"target/release/build/demo/h/out/libdemo-h.rmeta","emit":"metadata"}"#,
+                )?;
+                // 模拟 rustc 退出前增量会话收尾再次把 out/ 里的 .rmeta 硬链接进新会话
+                fs::hard_link(&out_rmeta, new_session.join("metadata.rmeta")).unwrap();
+                assert_eq!(fs::symlink_metadata(&out_rmeta).unwrap().nlink(), 2);
+                Ok(())
+            },
+            &mut |_| Ok(()),
+            &mut |line| {
+                detach_from_artifact_line(line, cmd.get_cwd(), invocation);
+                if line.contains("libdemo-h.rmeta") {
+                    let m = fs::symlink_metadata(&out_rmeta).unwrap();
+                    assert_eq!(
+                        m.nlink(),
+                        1,
+                        "must be detached before unblocking downstream"
+                    );
+                    assert_eq!(FileTime::from_last_modification_time(&m), invocation);
+                    saw_detached_in_downstream = true;
+                }
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert!(saw_detached_in_downstream);
+
+        // 时机 B：rustc 返回后必须对所有预期输出复查并再次解链
+        let outputs = vec![("libdemo-h.rmeta".to_owned(), false)];
+        detach_outputs(&out_dir, &outputs, invocation);
+        let final_meta = fs::symlink_metadata(&out_rmeta).unwrap();
+        let saved_meta = fs::symlink_metadata(new_session.join("metadata.rmeta")).unwrap();
+        assert_eq!(final_meta.nlink(), 1);
+        assert_ne!(final_meta.ino(), saved_meta.ino());
+        assert_eq!(
+            FileTime::from_last_modification_time(&final_meta),
+            invocation
+        );
+        assert_eq!(
+            FileTime::from_last_modification_time(&fs::symlink_metadata(&old_meta).unwrap()),
+            old_time
+        );
     }
 }

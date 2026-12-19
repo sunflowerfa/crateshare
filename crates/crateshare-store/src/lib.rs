@@ -56,10 +56,12 @@ pub use volume::{
 /// units not bound to their checkout whose outputs name its `OUT_DIR`;
 /// version 3 stores predate direct shared incremental caches coordinated by
 /// the store-level `shared-incremental.lock` (so older v3 tools cannot clear
-/// an active v4 shared incremental cache).
+/// an active v4+ shared incremental cache); version 4 stores predate
+/// normalizing the store root in unit keys (so a store inside the main
+/// checkout produced keys that nested worktrees could not restore).
 ///
 /// Raise it too when the keys of units change: entries under the old keys
 /// are never restored again, and only those of an older version are cleared
-/// at once by gc instead of filling the store until they age out. Version 4
-/// holds keys of v1.100.0-cs.1 and of later versions.
-pub const FORMAT: u32 = 4;
+/// at once by gc instead of filling the store until they age out. Version 5
+/// normalizes store root paths via [`Roots`].
+pub const FORMAT: u32 = 5;

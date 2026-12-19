@@ -2851,3 +2851,458 @@ fn features_are_not_unified_by_default() {
         .with_stdout_contains("loud=false extra=false")
         .run();
 }
+
+/// Finds the `.rmeta` file emitted for `crate_name` under `build_dir`.
+fn find_rmeta(build_dir: &Path, crate_name: &str) -> std::path::PathBuf {
+    let prefix = format!("lib{crate_name}-");
+    let mut stack = vec![build_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(path);
+            } else if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".rmeta"))
+            {
+                return path;
+            }
+        }
+    }
+    panic!(
+        "no .rmeta found for `{crate_name}` in {}",
+        build_dir.display()
+    );
+}
+
+/// Collects `(dev, ino)` of every `metadata.rmeta` under `dir`.
+#[cfg(unix)]
+fn shared_metadata_inodes(dir: &Path) -> Vec<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(path);
+            } else if path.file_name().and_then(|n| n.to_str()) == Some("metadata.rmeta") {
+                if let Ok(meta) = fs::symlink_metadata(&path) {
+                    out.push((meta.dev(), meta.ino()));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cargo_test]
+fn shared_incremental_rmeta_mtime_never_regresses_across_checkouts() {
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[crateshare]\nstore = \"store\"\nshare-incremental = true\n",
+    )
+    .unwrap();
+
+    let make = |dir: &str| {
+        project_in(dir)
+            .file(
+                "Cargo.toml",
+                r#"
+                [workspace]
+                members = ["core-lib", "mid-lib", "app-lib"]
+                resolver = "2"
+
+                [profile.release]
+                opt-level = 1
+                incremental = true
+                lto = "off"
+                "#,
+            )
+            .file(
+                "core-lib/Cargo.toml",
+                r#"
+                [package]
+                name = "core-lib"
+                version = "0.1.0"
+                edition = "2021"
+                "#,
+            )
+            .file("core-lib/README.md", "v1\n")
+            .file("core-lib/src/lib.rs", "pub fn val() -> u32 { 1 }\n")
+            .file(
+                "mid-lib/Cargo.toml",
+                r#"
+                [package]
+                name = "mid-lib"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                core-lib = { path = "../core-lib" }
+                "#,
+            )
+            .file(
+                "mid-lib/src/lib.rs",
+                "pub fn mid_val() -> u32 { core_lib::val() + 10 }\n",
+            )
+            .file(
+                "app-lib/Cargo.toml",
+                r#"
+                [package]
+                name = "app-lib"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                core-lib = { path = "../core-lib" }
+                mid-lib = { path = "../mid-lib" }
+                "#,
+            )
+            .file(
+                "app-lib/src/lib.rs",
+                r#"
+                pub fn total() -> u32 {
+                    core_lib::val() + mid_lib::mid_val()
+                }
+
+                #[test]
+                fn check_total() {
+                    assert_eq!(total(), 12);
+                }
+                "#,
+            )
+            .build()
+    };
+
+    let (a, b) = (make("a"), make("b"));
+    let incremental = |p: &Project, args: &str| {
+        let mut e = shared(p, args);
+        e.env("CARGO_INCREMENTAL", "1");
+        e
+    };
+    // T0: 副本 b 在 V1 下编完并入库
+    incremental(&b, "test --release -p app-lib --lib").run();
+
+    // T1: 副本 a 把 core-lib 改到 V2 并编译，向共享增量目录写入 V2 的 metadata.rmeta
+    let core_v2 = "pub fn val() -> u32 { 1 }\npub fn extra() -> u32 { 2 }\n";
+    a.change_file("core-lib/src/lib.rs", core_v2);
+    incremental(&a, "build --release -p core-lib --lib").run();
+
+    // 等待超过文件系统时间粒度，使 T2 严格晚于 T1
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+
+    // T2: 副本 b 仍在 V1，清 target 后经 store 恢复，mid-lib 获得晚于 T1 的 mtime
+    fs::remove_dir_all(b.root().join("target")).unwrap();
+    incremental(&b, "test --release -p app-lib --lib").run();
+    let mid_rmeta = find_rmeta(&b.root().join("target/release/build"), "mid_lib");
+    let mid_mtime_t2 =
+        filetime::FileTime::from_last_modification_time(&fs::symlink_metadata(&mid_rmeta).unwrap());
+
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+
+    // T3: 副本 b 切到与 a 相同的 V2 源码，改非编译文件令 store 未命中从而走 rustc + 共享增量
+    b.change_file("core-lib/src/lib.rs", core_v2);
+    b.change_file("core-lib/README.md", "v2-miss-store\n");
+    incremental(&b, "build --release -p core-lib --lib").run();
+
+    let core_rmeta = find_rmeta(&b.root().join("target/release/build"), "core_lib");
+    let core_meta = fs::symlink_metadata(&core_rmeta).unwrap();
+    let core_mtime_t3 = filetime::FileTime::from_last_modification_time(&core_meta);
+    assert!(
+        core_mtime_t3 > mid_mtime_t2,
+        "core-lib .rmeta mtime regressed: core={core_mtime_t3:?}, mid_t2={mid_mtime_t2:?}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            core_meta.nlink(),
+            1,
+            "core-lib .rmeta must be detached from shared incremental cache"
+        );
+        let store_root = fs::read_dir(root.join("store"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.join("checkouts").is_dir())
+            .unwrap();
+        let shared_inodes = shared_metadata_inodes(&store_root.join("shared-incremental"));
+        assert!(
+            !shared_inodes.is_empty(),
+            "shared-incremental should hold metadata.rmeta sessions"
+        );
+        assert!(
+            !shared_inodes.contains(&(core_meta.dev(), core_meta.ino())),
+            "core-lib .rmeta must not share an inode with shared-incremental"
+        );
+    }
+    let (_, published_t3) = report(&b);
+    assert!(published_t3 >= 1, "T3 should publish core-lib into store");
+    assert!(
+        !not_stored(&b).contains("output changed while storing"),
+        "not_published should not report ctime race: {}",
+        not_stored(&b)
+    );
+    // 验证写回 store 的条目 stats.json 记录了校准后的 .rmeta mtime
+    let units_text = fs::read_to_string(b.root().join("target/crateshare/units.json")).unwrap();
+    let units_json: serde_json::Value = serde_json::from_str(&units_text).unwrap();
+    let core_entry_dir = units_json
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k.contains("/core-lib/"))
+        .and_then(|(_, v)| v["entry"].as_str())
+        .expect("core-lib unit should record its published store entry");
+    let stats_text = fs::read_to_string(Path::new(core_entry_dir).join("stats.json")).unwrap();
+    let stats_json: serde_json::Value = serde_json::from_str(&stats_text).unwrap();
+    let mid_t2_nanos = i128::from(mid_mtime_t2.unix_seconds()) * 1_000_000_000
+        + i128::from(mid_mtime_t2.nanoseconds());
+    let stored_rmeta_mtime = stats_json
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(name, _)| name.ends_with(".rmeta"))
+        .and_then(|(_, v)| v["mtime"].as_i64())
+        .map(i128::from)
+        .expect("published store stats should include .rmeta mtime");
+    assert!(
+        stored_rmeta_mtime > mid_t2_nanos,
+        "stored .rmeta stats mtime regressed: stored={stored_rmeta_mtime}, mid_t2={mid_t2_nanos}"
+    );
+
+    // T4: 触发编译 app-lib；Cargo 必须因 core-lib .rmeta 更新而重编 mid-lib，不再报 E0463
+    b.change_file(
+        "app-lib/src/lib.rs",
+        r#"
+        pub fn total() -> u32 {
+            core_lib::val() + mid_lib::mid_val() + core_lib::extra()
+        }
+
+        #[test]
+        fn check_total() {
+            assert_eq!(total(), 14);
+        }
+        "#,
+    );
+    incremental(&b, "test --release -p app-lib --lib")
+        .with_stderr_contains("[COMPILING] mid-lib [..]")
+        .with_stderr_does_not_contain("E0463")
+        .run();
+
+    // T5: 刚编完的流水线下游不得被误判过期而二次重编
+    incremental(&b, "test --release -p app-lib --lib")
+        .with_stderr_does_not_contain("[COMPILING] [..]")
+        .run();
+}
+
+#[cargo_test]
+fn store_inside_main_checkout_shares_incremental_workspace_units_with_worktree() {
+    let make = |dir: &str| {
+        project_in(dir)
+            .file(
+                "app/Cargo.toml",
+                r#"
+                [workspace]
+                members = ["core", "bin"]
+                resolver = "2"
+
+                [profile.release]
+                opt-level = 1
+                incremental = true
+                lto = "off"
+                "#,
+            )
+            .file(
+                "app/core/Cargo.toml",
+                r#"
+                [package]
+                name = "core"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                engine = { path = "../../engine" }
+                "#,
+            )
+            .file(
+                "app/core/src/lib.rs",
+                "pub fn answer() -> u32 { engine::base() + 1 }\n",
+            )
+            .file(
+                "app/bin/Cargo.toml",
+                r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                core = { path = "../core" }
+                "#,
+            )
+            .file(
+                "app/bin/src/main.rs",
+                "fn main() { println!(\"{}\", core::answer()); }\n",
+            )
+            .file(
+                "engine/Cargo.toml",
+                r#"
+                [workspace]
+
+                [package]
+                name = "engine"
+                version = "0.1.0"
+                edition = "2021"
+                "#,
+            )
+            .file("engine/src/lib.rs", "pub fn base() -> u32 { 41 }\n")
+            .build()
+    };
+
+    // 主副本根目录内放共享库，工作副本放在主副本子目录下（模拟主目录 + 子目录 worktree）
+    let main_proj = make("main-repo");
+    fs::create_dir_all(main_proj.root().join(".cargo")).unwrap();
+    fs::write(
+        main_proj.root().join(".cargo/config.toml"),
+        "[crateshare]\nstore = \".shared-store\"\nshare-incremental = true\n",
+    )
+    .unwrap();
+    let wt_proj = make("main-repo/foo/.worktrees/wt1");
+
+    let build_app = |p: &Project| {
+        let mut e = p.cargo("build --release");
+        e.cwd(p.root().join("app"))
+            .env("CRATESHARE", "1")
+            .env("CARGO_INCREMENTAL", "1");
+        e
+    };
+    let read_report = |p: &Project| -> serde_json::Value {
+        let text =
+            fs::read_to_string(p.root().join("app/target/crateshare/last-build.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+
+    // 提前放一个旧版 v4 目录确认本次使用 FORMAT=5 的 v5 目录且互不干扰
+    let store_base = main_proj.root().join(".shared-store");
+    fs::create_dir_all(store_base.join("v4/units")).unwrap();
+
+    // 1. 主副本编译并入库
+    build_app(&main_proj).run();
+    assert!(
+        store_base.join("v5/units").is_dir(),
+        "store should use format v5"
+    );
+    let r_main = read_report(&main_proj);
+    assert_eq!(r_main["restored"].as_u64(), Some(0), "{r_main}");
+    assert_eq!(r_main["published"].as_u64(), Some(3), "{r_main}");
+
+    // 2. 子目录工作副本直接从 store 恢复全部 3 个单元（含启用增量的工作区成员）
+    build_app(&wt_proj).run();
+    let r_wt = read_report(&wt_proj);
+    assert_eq!(r_wt["restored"].as_u64(), Some(3), "{r_wt}");
+    assert_eq!(r_wt["published"].as_u64(), Some(0), "{r_wt}");
+    assert_eq!(
+        r_wt["compiled"].as_array().map(Vec::len),
+        Some(0),
+        "worktree should restore all units without compiling: {r_wt}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let restored_rmeta = find_rmeta(&wt_proj.root().join("app/target/release/build"), "core");
+        assert_eq!(fs::symlink_metadata(&restored_rmeta).unwrap().nlink(), 1);
+    }
+
+    // 3. 反向：工作副本修改并编译后，主副本也能直接从 store 恢复
+    let updated = "pub fn answer() -> u32 { engine::base() + 2 }\n";
+    wt_proj.change_file("app/core/src/lib.rs", updated);
+    build_app(&wt_proj).run();
+
+    main_proj.change_file("app/core/src/lib.rs", updated);
+    build_app(&main_proj).run();
+    let r_main2 = read_report(&main_proj);
+    assert!(
+        r_main2["restored"].as_u64().unwrap_or(0) >= 2,
+        "main checkout should restore units compiled in worktree: {r_main2}"
+    );
+    assert_eq!(
+        r_main2["compiled"].as_array().map(Vec::len),
+        Some(0),
+        "main checkout should not recompile units already built in worktree: {r_main2}"
+    );
+}
+
+#[cargo_test]
+fn shared_incremental_check_isolates_rmeta_across_checkouts() {
+    let root = paths::root();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[crateshare]\nstore = \"store\"\nshare-incremental = true\n",
+    )
+    .unwrap();
+    let (a, b) = (
+        checkout("a", &[("bar/README.md", "v1\n")]),
+        checkout("b", &[("bar/README.md", "v1\n")]),
+    );
+    let check = |p: &Project| {
+        let mut e = shared(p, "check");
+        e.env("CARGO_INCREMENTAL", "1");
+        e
+    };
+
+    check(&a).run();
+    let a_rmeta = find_rmeta(&a.root().join("target/debug/build"), "bar");
+    let a_meta_before = fs::symlink_metadata(&a_rmeta).unwrap();
+    let a_mtime_before = filetime::FileTime::from_last_modification_time(&a_meta_before);
+    #[cfg(unix)]
+    let a_id_before = {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(a_meta_before.nlink(), 1);
+        (a_meta_before.dev(), a_meta_before.ino())
+    };
+
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+
+    // 改非编译文件令 b 未命中 store，走 rustc + shared-incremental 并触发 Check 模式的 mtime 刷新
+    b.change_file("bar/README.md", "v2-miss\n");
+    check(&b).run();
+    let b_rmeta = find_rmeta(&b.root().join("target/debug/build"), "bar");
+    let b_meta = fs::symlink_metadata(&b_rmeta).unwrap();
+    let a_mtime_after =
+        filetime::FileTime::from_last_modification_time(&fs::symlink_metadata(&a_rmeta).unwrap());
+    assert_eq!(
+        a_mtime_after, a_mtime_before,
+        "checkout b's check must not mutate checkout a's .rmeta mtime through a shared inode"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(b_meta.nlink(), 1);
+        assert_ne!((b_meta.dev(), b_meta.ino()), a_id_before);
+        let store_root = fs::read_dir(root.join("store"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.join("checkouts").is_dir())
+            .unwrap();
+        let shared_inodes = shared_metadata_inodes(&store_root.join("shared-incremental"));
+        assert!(!shared_inodes.is_empty());
+        assert!(!shared_inodes.contains(&(b_meta.dev(), b_meta.ino())));
+    }
+
+    // 副本 a 再次 check 时必须仍为 Fresh，不受副本 b 串扰
+    check(&a)
+        .with_stderr_does_not_contain("[CHECKING] [..]")
+        .run();
+}

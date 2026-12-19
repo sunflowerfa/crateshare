@@ -1019,7 +1019,7 @@ mod tests {
     fn shared_dir_rejects_traversal_and_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let store_dir = dir.path().join("store");
-        let store = store_dir.join("v4");
+        let store = store_dir.join(format!("v{}", crate::FORMAT));
         fs::create_dir_all(&store).unwrap();
         assert!(shared_dir(&store, "../escape", Path::new("debug/incremental")).is_none());
         assert!(shared_dir(&store, ".hidden", Path::new("debug/incremental")).is_none());
