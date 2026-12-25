@@ -130,8 +130,11 @@ unless the package is listed in `build-scripts`, by name or, to stop
 sharing when it is upgraded, with the version read. A shared run is stored
 and restored like a compiled unit. It is keyed by the script, the package, the environment
 Cargo gives the script, the inherited variables a C toolchain is found and
-configured by (`PATH`, `CC`, `AR`, `ARFLAGS`, `CFLAGS`, `CROSS_COMPILE`, `SDKROOT`, ... with
-their `HOST_`, `TARGET_` and per-target forms), and what the C and C++
+configured by (`CC`, `AR`, `ARFLAGS`, `CFLAGS`, `CROSS_COMPILE`, `SDKROOT`, ... with
+their `HOST_`, `TARGET_` and per-target forms), where `PATH` finds the programs
+build scripts commonly run (`cc`, `ar`, `make`, `cmake`, `pkg-config`, `python3`,
+...; other differences in `PATH`, such as the directories a terminal or an
+agent adds, do not matter; on Windows, `PATH` as it is), and what the C and C++
 compilers the `cc` crate would pick report with `--version` (for MSVC,
 the `cl.exe` it finds, by its path, which names the version of the tools,
 and the `INCLUDE` and `LIB` naming the Windows SDK; for macOS targets, the
@@ -229,8 +232,10 @@ build that uses the store (a build with nothing to do does not). An entry restor
 being in seconds.
 
 A build directory counts as removed only when it is reported missing and
-the nearest directory above it is on the volume it was registered on (on
-Windows, where volumes are not numbered: when its checkout is still there).
+the nearest directory above it is on the volume it was registered on, or on
+the store's, which is the same one: an external disk gets another number each
+time it is mounted (on Windows, where volumes are not numbered: when its
+checkout is still there).
 `gc` removes the entries only removed build directories used, the versions
 edits went through, and those no build directory uses that nothing used for
 a month, that only their checkout can restore, or above `max-unused`;

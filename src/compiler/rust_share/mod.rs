@@ -837,6 +837,8 @@ pub struct Session {
     /// The inherited variables build script runs are keyed by, see
     /// [`script::tool_env`].
     tool_env: Vec<(String, String)>,
+    /// What `PATH` finds, see [`script::path_programs`].
+    path_programs: std::sync::OnceLock<String>,
     /// What the C compilers of each target say they are, see `script`.
     toolchains: Mutex<BTreeMap<String, Option<String>>>,
     index: RwLock<ContentIndex>,
@@ -1323,6 +1325,7 @@ impl Session {
             deny_checkout_paths: config.deny_checkout_paths.unwrap_or(false),
             allowed_checkout_paths: config.allowed_checkout_paths.unwrap_or_default(),
             tool_env: script::tool_env(gctx.env()),
+            path_programs: std::sync::OnceLock::new(),
             toolchains: Mutex::new(BTreeMap::new()),
             index: RwLock::new(ContentIndex::load(&private_dir.join("index.json"))),
             index_path: private_dir.join("index.json"),
@@ -1351,6 +1354,13 @@ impl Session {
             rustc_path: bcx.rustc().path.clone(),
             roots,
         }))
+    }
+
+    /// What `path`, the inherited `PATH`, finds, see
+    /// [`script::path_programs`].
+    fn path_programs(&self, path: &str) -> &str {
+        self.path_programs
+            .get_or_init(|| script::path_programs(path))
     }
 
     /// The content hash and stat of a regular file, from the index when it
@@ -2307,6 +2317,8 @@ impl UnitShare {
                     "bin" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
                 )
         }) || args.contains(&"--test");
+        // 只有要链接的单元才用得到 PATH 里的程序
+        let path = links.then(|| rustc.get_env("PATH")).flatten();
         let mut native_dirs = Vec::new();
         let mut i = 0;
         while i < args.len() {
@@ -2362,7 +2374,7 @@ impl UnitShare {
                 ("-C", Some(v)) => {
                     i += 1;
                     h.str(&roots.normalize(v));
-                    self.hash_link_arg(&mut h, v);
+                    self.hash_link_arg(&mut h, v, path.as_deref());
                 }
                 ("--target", Some(v)) => {
                     i += 1;
@@ -2373,7 +2385,7 @@ impl UnitShare {
                 }
                 _ => {
                     if let Some(c) = arg.strip_prefix("-C") {
-                        self.hash_link_arg(&mut h, c);
+                        self.hash_link_arg(&mut h, c, path.as_deref());
                     }
                 }
             }
@@ -2391,14 +2403,20 @@ impl UnitShare {
                 None => h.str("\u{0}unset"),
             };
         }
-        let env_names = RUSTC_ENV.iter().chain(links.then_some(&"PATH"));
-        for name in env_names {
+        for name in RUSTC_ENV {
             if rustc.get_envs().contains_key(*name) {
                 continue;
             }
             h.str(name);
             match rustc.get_env(name) {
                 Some(v) => h.str(&norm(&v)?),
+                None => h.str("\u{0}unset"),
+            };
+        }
+        if links && !rustc.get_envs().contains_key("PATH") {
+            h.str("PATH");
+            match &path {
+                Some(v) => h.str(&roots.normalize(session.path_programs(v.to_str()?))),
                 None => h.str("\u{0}unset"),
             };
         }
@@ -2551,12 +2569,21 @@ impl UnitShare {
     }
 
     /// Hashes the content of files named by `-C link-arg(s)=`.
-    fn hash_link_arg(&self, h: &mut KeyHasher, codegen: &str) {
+    fn hash_link_arg(&self, h: &mut KeyHasher, codegen: &str, path: Option<&OsStr>) {
         let Some((opt, value)) = codegen.split_once('=') else {
             return;
         };
         if opt == "linker" {
-            if let Some((key, _)) = self.session.hash(Path::new(value)) {
+            // 只写了名字的链接器按 PATH 找，记找到的那个
+            let found = path
+                .and_then(OsStr::to_str)
+                .filter(|_| Path::new(value).components().count() == 1)
+                .and_then(|path| script::find_program(value, path));
+            if let Some(found) = &found {
+                h.str(&self.session.roots.normalize(&found.to_string_lossy()));
+            }
+            let linker = found.as_deref().unwrap_or(Path::new(value));
+            if let Some((key, _)) = self.session.hash(linker) {
                 h.key(&key);
             }
             return;

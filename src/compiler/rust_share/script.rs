@@ -44,8 +44,8 @@ use crate::util::CargoResult;
 /// Variables a C toolchain is found and configured by, which build scripts
 /// do not always declare (the `cc` crate does not when told not to). Also
 /// read with a `HOST_` or `TARGET_` prefix, or a target after `_` or `-`;
-/// with `PATH` and `*_DEPLOYMENT_TARGET`, their inherited values go into
-/// every key.
+/// with `*_DEPLOYMENT_TARGET`, their inherited values go into every key, and
+/// for `PATH` what it finds, see [`PATH_PROGRAMS`].
 const TOOL_ENV: &[&str] = &[
     "CC",
     "CXX",
@@ -68,6 +68,128 @@ const TOOL_ENV: &[&str] = &[
     "LIBCLANG_PATH",
     "BINDGEN_EXTRA_CLANG_ARGS",
 ];
+
+/// The programs linking and build scripts commonly run. Where `PATH` finds each
+/// goes into the keys of build script runs and of the units rustc links, not
+/// `PATH` itself: shells, editors and agents put directories of their own there,
+/// some a new one every time they start.
+#[cfg(unix)]
+const PATH_PROGRAMS: &[&str] = &[
+    "ar",
+    "as",
+    "autoconf",
+    "automake",
+    "autoreconf",
+    "awk",
+    "bash",
+    "brew",
+    "c++",
+    "cargo",
+    "cc",
+    "clang",
+    "clang++",
+    "cmake",
+    "cpp",
+    "flex",
+    "g++",
+    "gcc",
+    "git",
+    "gmake",
+    "install_name_tool",
+    "ld",
+    "ld.lld",
+    "ld64.lld",
+    "libtool",
+    "lipo",
+    "llvm-config",
+    "m4",
+    "make",
+    "meson",
+    "nasm",
+    "ninja",
+    "nm",
+    "node",
+    "objcopy",
+    "patch",
+    "perl",
+    "pkg-config",
+    "pkgconf",
+    "protoc",
+    "python",
+    "python3",
+    "ranlib",
+    "rustc",
+    "sed",
+    "sh",
+    "strip",
+    "swiftc",
+    "tar",
+    "xcodebuild",
+    "xcrun",
+    "yasm",
+    // 链接：没写 `linker` 时 rustc 按目标平台用的几个，和它们会带起来的
+    "arm-none-eabi-gcc",
+    "arm-none-eabi-ld",
+    "avr-gcc",
+    "dlltool",
+    "dsymutil",
+    "emcc",
+    "i686-w64-mingw32-ar",
+    "i686-w64-mingw32-dlltool",
+    "i686-w64-mingw32-gcc",
+    "lld",
+    "mold",
+    "rust-lld",
+    "wasm-ld",
+    "x86_64-w64-mingw32-ar",
+    "x86_64-w64-mingw32-dlltool",
+    "x86_64-w64-mingw32-gcc",
+];
+
+/// Where `path` finds each of [`PATH_PROGRAMS`].
+#[cfg(unix)]
+pub(super) fn path_programs(path: &str) -> String {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in std::env::split_paths(path) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    let mut out = String::new();
+    for program in PATH_PROGRAMS {
+        if let Some(found) = first_in(dirs.iter().cloned(), program) {
+            out.push_str(&format!("{program}: {}\n", found.display()));
+        }
+    }
+    out
+}
+
+/// The program `path` finds for `name`.
+#[cfg(unix)]
+pub(super) fn find_program(name: &str, path: &str) -> Option<PathBuf> {
+    first_in(std::env::split_paths(path), name)
+}
+
+#[cfg(unix)]
+fn first_in(mut dirs: impl Iterator<Item = PathBuf>, name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    dirs.find_map(|dir| {
+        let program = dir.join(name);
+        fs::metadata(&program)
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .then_some(program)
+    })
+}
+
+#[cfg(not(unix))]
+pub(super) fn find_program(_name: &str, _path: &str) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(unix))]
+pub(super) fn path_programs(path: &str) -> String {
+    path.to_owned()
+}
 
 /// Whether `name` is one of [`TOOL_ENV`].
 fn is_tool_env(name: &str) -> bool {
@@ -750,7 +872,11 @@ impl ScriptShare {
                 continue;
             }
             h.str(name);
-            h.str(&roots.normalize(value));
+            if name == "PATH" {
+                h.str(&roots.normalize(session.path_programs(value)));
+            } else {
+                h.str(&roots.normalize(value));
+            }
         }
         h.str(&toolchain(session, cmd)?);
         Some(h.finish())

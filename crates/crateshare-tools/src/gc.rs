@@ -984,9 +984,9 @@ fn in_use_for(max_idle: Option<u64>) -> u64 {
 
 /// Whether a registered build directory is in use, idle, gone, or cannot
 /// be told. Gone only when it is reported missing, and the nearest directory
-/// above it that exists is on the volume it was registered on (or, for
-/// registrations without one, the store's): a volume not mounted, or an
-/// error reading, is not taken for a removal.
+/// above it that exists is on the volume it was registered on, see
+/// [`on_registered_volume`]: a volume not mounted, or an error reading, is not
+/// taken for a removal.
 pub(crate) fn checkout_state(
     used: &CheckoutUse,
     store_root: &Path,
@@ -996,7 +996,7 @@ pub(crate) fn checkout_state(
     let build = Path::new(&used.build_dir);
     match fs::metadata(build) {
         // 同一路径上出现的是另一块卷上的目录（原来的盘掉了）：看不出来
-        Ok(m) if m.is_dir() && !same_registered_volume(&m, used) => {
+        Ok(m) if m.is_dir() && !same_registered_volume(&m, used, store_root) => {
             return CheckoutState::Unknown;
         }
         Ok(m) if m.is_dir() => {
@@ -1028,16 +1028,19 @@ pub(crate) fn checkout_state(
 /// Whether an existing build directory is on the volume it was registered
 /// on, where volumes are numbered.
 #[cfg(unix)]
-fn same_registered_volume(found: &fs::Metadata, used: &CheckoutUse) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    used.volume.is_none_or(|v| v == found.dev())
+fn same_registered_volume(found: &fs::Metadata, used: &CheckoutUse, store_root: &Path) -> bool {
+    let build = Path::new(&used.build_dir);
+    used.volume.is_none() || on_registered_volume(found, build, used, store_root)
 }
 
 #[cfg(not(unix))]
-fn same_registered_volume(_found: &fs::Metadata, _used: &CheckoutUse) -> bool {
+fn same_registered_volume(_found: &fs::Metadata, _used: &CheckoutUse, _store_root: &Path) -> bool {
     true
 }
 
+/// Whether `found` has the volume number registered, or is on the store's
+/// volume: builds only share with a store on their own volume, and an external
+/// disk gets another number each time it is mounted.
 #[cfg(unix)]
 fn on_registered_volume(
     found: &fs::Metadata,
@@ -1046,14 +1049,8 @@ fn on_registered_volume(
     store_root: &Path,
 ) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let registered = match used.volume {
-        Some(v) => v,
-        None => match fs::metadata(store_root) {
-            Ok(m) => m.dev(),
-            Err(_) => return false,
-        },
-    };
-    found.dev() == registered
+    used.volume == Some(found.dev())
+        || fs::metadata(store_root).is_ok_and(|m| m.dev() == found.dev())
 }
 
 /// Without volume numbers: gone only when the checkout itself is still there
@@ -1722,6 +1719,29 @@ mod tests {
         ];
         let p = plan(&entries, &checkouts, Some(20), None, NOW);
         assert_eq!(p.remove_other, ["bin-new"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_external_disk_mounted_again_is_the_same_volume() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let build_dir = dir.path().join("work/target");
+        fs::create_dir_all(&build_dir).unwrap();
+        let state = |build_dir: &Path| {
+            let used = CheckoutUse {
+                build_dir: build_dir.to_string_lossy().into_owned(),
+                last_build: NOW,
+                volume: Some(fs::metadata(dir.path()).unwrap().dev() + 1),
+                ..CheckoutUse::default()
+            };
+            checkout_state(&used, dir.path(), NOW, None)
+        };
+        assert_eq!(state(&build_dir), CheckoutState::InUse);
+        fs::remove_dir_all(dir.path().join("work")).unwrap();
+        assert_eq!(state(&build_dir), CheckoutState::Gone);
+        // 离它最近的目录在别的卷上：原来的盘可能只是没挂上
+        assert_eq!(state(Path::new("/dev/gone/target")), CheckoutState::Unknown);
     }
 
     #[test]

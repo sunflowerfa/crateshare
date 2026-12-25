@@ -645,6 +645,67 @@ fn build_script_runs_are_shared() {
     assert_eq!(run(&b, "debug"), "generated\n");
 }
 
+/// Puts `program` in the new directory `dir`, and it first in `PATH`.
+#[cfg(unix)]
+fn first_in_path(dir: &str, program: &str, text: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = paths::root().join(dir);
+    fs::create_dir_all(&dir).unwrap();
+    let program = dir.join(program);
+    fs::write(&program, text).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    format!("{}:{}", dir.display(), std::env::var("PATH").unwrap())
+}
+
+/// Directories put in `PATH` do not matter, unless they hold a program that
+/// linking or build scripts commonly run.
+#[cfg(unix)]
+#[cargo_test]
+fn build_script_runs_are_shared_whatever_else_path_holds() {
+    let (a, b) = script_checkouts(DECLARING_SCRIPT);
+    let helper = "#!/bin/sh\n";
+    shared(&a, "build -v")
+        .env("PATH", first_in_path("session-1", "helper", helper))
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+    shared(&b, "build -v")
+        .env("PATH", first_in_path("session-2", "helper", helper))
+        .with_stderr_does_not_contain("[RUNNING] `[..]/build_script_build`")
+        .run();
+    // 构建脚本程序和主程序是链接出来的，也从库里来
+    assert_eq!(report(&b), (4, 0));
+
+    // 换了一个 make：构建脚本可能用到它，重跑
+    fs::remove_dir_all(b.root().join("target")).unwrap();
+    shared(&b, "build -v")
+        .env("PATH", first_in_path("session-3", "make", helper))
+        .with_stderr_contains("[RUNNING] `[..]/build_script_build`")
+        .run();
+}
+
+/// A linker given by name is the one `PATH` finds.
+#[cfg(unix)]
+#[cargo_test]
+fn linkers_given_by_name_are_told_apart() {
+    let (a, b) = checkouts(&[]);
+    fs::write(
+        paths::root().join(".cargo/config.toml"),
+        "[crateshare]\nstore = \"store\"\n[target.'cfg(unix)']\nlinker = \"my-cc\"\n",
+    )
+    .unwrap();
+    let linker = "#!/bin/sh\nexec cc \"$@\"\n";
+    let path = first_in_path("tools", "my-cc", linker);
+    shared(&a, "build").env("PATH", &path).run();
+    shared(&b, "build").env("PATH", &path).run();
+    assert_eq!(report(&b), (2, 0));
+
+    // 换了链接器，要链接的重来，库照样共用
+    fs::remove_dir_all(b.root().join("target")).unwrap();
+    let other = first_in_path("other-tools", "my-cc", linker);
+    shared(&b, "build").env("PATH", &other).run();
+    assert_eq!(report(&b), (1, 1));
+}
+
 /// Two checkouts of `foo`, depending on the registry package `baz` whose
 /// build script is `script`, and `[crateshare]` set to `config`.
 fn registry_checkouts(script: &str, config: &str) -> (Project, Project) {
