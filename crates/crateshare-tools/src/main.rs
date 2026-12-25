@@ -123,7 +123,7 @@ fn run(args: Vec<String>) -> Result<()> {
         ["update", release] => update::update(&layout, Some(release), opts.check, opts.auto),
         ["why"] => report::why(opts.build_dir.as_deref()),
         ["usage"] => match find_store(&opts)? {
-            Found::Store(dir) => report::usage(&dir),
+            Found::Store(dir) => report::usage(&dir, configured_max_idle()?),
             Found::Off(why) => Err(format!("no store here ({why})")),
         },
         _ => {

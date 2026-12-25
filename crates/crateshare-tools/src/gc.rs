@@ -8,8 +8,9 @@
 //! the entries they restore, and when they start the entries their build
 //! directory uses, as used. The entries of the build directories in use are
 //! kept, with those they used before their last change and before the run
-//! of changes they are in: those that exist and built in the last week, and
-//! those whose state cannot be told (a volume that is not mounted, an error
+//! of changes they are in: those that exist and built in the last week, or
+//! within `crateshare.max-idle` when that is shorter (they are emptied after
+//! it), and those whose state cannot be told (a volume that is not mounted, an error
 //! reading it) for a month. So are the entries stored or restored in the last ten minutes,
 //! which builds running now may be restoring (removing one a build stored
 //! and has not registered yet only keeps other checkouts from restoring
@@ -27,8 +28,8 @@
 //! (`crateshare.max-unused`, by default an eighth of what the build
 //! directories use and at least 256 MiB): above it, programs go first, being
 //! quick to link again and large, then the least recently used. Above the size limit
-//! (`crateshare.max-size`, or `--max`), the least recently used of the other
-//! entries are removed; when the entries kept alone are above it, nothing of
+//! (`crateshare.max-size`, or `--max`), the other entries are removed,
+//! programs first, then the least recently used; when the entries kept alone are above it, nothing of
 //! theirs is removed. A build directory that has not built for longer than
 //! `crateshare.max-idle` (a month by default) is emptied of what Cargo built
 //! in it, see [`crate::builds`]. When a registration cannot be read, nothing is
@@ -49,7 +50,8 @@ use crate::{Result, remove_tree, size};
 
 const HOUR: u64 = 60 * 60;
 pub(crate) const DAY: u64 = 24 * HOUR;
-/// How long a build directory that does not build stays in use.
+/// How long a build directory that does not build stays in use, at most: see
+/// [`in_use_for`].
 const IN_USE_FOR: u64 = 7 * DAY;
 /// How long a build directory whose state cannot be told stays in use.
 const UNKNOWN_KEPT_FOR: u64 = 30 * DAY;
@@ -337,7 +339,13 @@ pub fn plan_with_disk(
         gone_now.insert(e.rel.as_str());
     }
     candidates.retain(|(_, e)| !gone_now.contains(e.rel.as_str()));
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.rel.cmp(&b.1.rel)));
+    // 和没人用的条目一个次序：同样多的字节，程序重链比库重编便宜得多
+    candidates.sort_by(|a, b| {
+        b.1.program
+            .cmp(&a.1.program)
+            .then(a.0.cmp(&b.0))
+            .then(a.1.rel.cmp(&b.1.rel))
+    });
     if let Some(max) = max {
         let mut kept_candidates = Vec::new();
         for (when, e) in candidates {
@@ -376,6 +384,7 @@ pub fn plan_with_disk(
 /// `previous` and in-run `base` undo entries) are never evicted.
 struct LiveCheckoutsCache<'a> {
     store: &'a Store,
+    max_idle: Option<u64>,
     fingerprint: Option<Vec<(String, crateshare_store::Stat)>>,
     protected: BTreeSet<String>,
     recent_protected: BTreeSet<String>,
@@ -383,9 +392,10 @@ struct LiveCheckoutsCache<'a> {
 }
 
 impl<'a> LiveCheckoutsCache<'a> {
-    fn new(store: &'a Store) -> Self {
+    fn new(store: &'a Store, max_idle: Option<u64>) -> Self {
         Self {
             store,
+            max_idle,
             fingerprint: None,
             protected: BTreeSet::new(),
             recent_protected: BTreeSet::new(),
@@ -426,7 +436,7 @@ impl<'a> LiveCheckoutsCache<'a> {
         };
         self.unreadable = false;
         for (_, used) in registered {
-            let state = checkout_state(&used, self.store.root(), now);
+            let state = checkout_state(&used, self.store.root(), now, self.max_idle);
             let keep = match state {
                 CheckoutState::InUse => true,
                 CheckoutState::Unknown => now.saturating_sub(used.last_build) <= UNKNOWN_KEPT_FOR,
@@ -604,7 +614,7 @@ fn clean(
     let checkouts = registered
         .into_iter()
         .map(|(file, used)| {
-            let state = checkout_state(&used, store.root(), now);
+            let state = checkout_state(&used, store.root(), now, max_idle);
             CheckoutInfo { file, used, state }
         })
         .collect::<Vec<_>>();
@@ -660,7 +670,7 @@ fn clean(
     let (mut removed, mut removed_bytes, mut skipped) = (0, 0, 0);
     let mut all_gone_removed = true;
     let recently = now.saturating_sub(RECENT);
-    let mut live = LiveCheckoutsCache::new(store);
+    let mut live = LiveCheckoutsCache::new(store, max_idle);
     let gone = plan.remove_gone.iter().map(|r| (r, true, recently));
     let other = plan.remove_other.iter().map(|r| (r, false, recently));
     // 提前删的条目也可能是已删副本用过的：没删成就先不注销；
@@ -714,7 +724,9 @@ fn clean(
     if all_gone_removed {
         for file in &plan.forget {
             let again = CheckoutUse::read_with_mtime(file);
-            if again.is_some_and(|u| checkout_state(&u, store.root(), now) == CheckoutState::Gone) {
+            if again.is_some_and(|u| {
+                checkout_state(&u, store.root(), now, max_idle) == CheckoutState::Gone
+            }) {
                 let _ = fs::remove_file(file);
             }
         }
@@ -963,12 +975,24 @@ pub(crate) fn tree_bytes(dir: &Path) -> u64 {
     bytes
 }
 
+/// How long a build directory that does not build stays in use: a week, or
+/// `crateshare.max-idle` when that is shorter. `gc` empties it then, and what
+/// only it used would otherwise stay in the store above the size limit.
+fn in_use_for(max_idle: Option<u64>) -> u64 {
+    max_idle.map_or(IN_USE_FOR, |idle| idle.min(IN_USE_FOR))
+}
+
 /// Whether a registered build directory is in use, idle, gone, or cannot
 /// be told. Gone only when it is reported missing, and the nearest directory
 /// above it that exists is on the volume it was registered on (or, for
 /// registrations without one, the store's): a volume not mounted, or an
 /// error reading, is not taken for a removal.
-pub(crate) fn checkout_state(used: &CheckoutUse, store_root: &Path, now: u64) -> CheckoutState {
+pub(crate) fn checkout_state(
+    used: &CheckoutUse,
+    store_root: &Path,
+    now: u64,
+    max_idle: Option<u64>,
+) -> CheckoutState {
     let build = Path::new(&used.build_dir);
     match fs::metadata(build) {
         // 同一路径上出现的是另一块卷上的目录（原来的盘掉了）：看不出来
@@ -976,7 +1000,7 @@ pub(crate) fn checkout_state(used: &CheckoutUse, store_root: &Path, now: u64) ->
             return CheckoutState::Unknown;
         }
         Ok(m) if m.is_dir() => {
-            return if now.saturating_sub(used.last_build) <= IN_USE_FOR {
+            return if now.saturating_sub(used.last_build) <= in_use_for(max_idle) {
                 CheckoutState::InUse
             } else {
                 CheckoutState::Idle
@@ -1686,6 +1710,43 @@ mod tests {
     }
 
     #[test]
+    fn the_limit_removes_programs_first() {
+        let entries = [
+            entry("lib-old", 10, NOW - 10 * DAY),
+            entry("bin-new", 30, NOW - 2 * DAY),
+            entry("used", 10, NOW - 10 * DAY),
+        ];
+        let checkouts = [
+            checkout(CheckoutState::Idle, NOW - 2 * DAY, &["lib-old", "bin-new"]),
+            checkout(CheckoutState::InUse, NOW, &["used"]),
+        ];
+        let p = plan(&entries, &checkouts, Some(20), None, NOW);
+        assert_eq!(p.remove_other, ["bin-new"]);
+    }
+
+    #[test]
+    fn a_build_directory_is_idle_once_gc_empties_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let build_dir = dir.path().join("target");
+        fs::create_dir_all(&build_dir).unwrap();
+        let state = |ago: u64, max_idle: Option<u64>| {
+            let used = CheckoutUse {
+                build_dir: build_dir.to_string_lossy().into_owned(),
+                last_build: NOW - ago,
+                ..CheckoutUse::default()
+            };
+            checkout_state(&used, dir.path(), NOW, max_idle)
+        };
+        assert_eq!(state(8 * HOUR, Some(8 * HOUR)), CheckoutState::InUse);
+        assert_eq!(state(8 * HOUR + 1, Some(8 * HOUR)), CheckoutState::Idle);
+        // 不清空，或者一周以后才清空：还是按一周算
+        for max_idle in [None, Some(DEFAULT_MAX_IDLE)] {
+            assert_eq!(state(7 * DAY, max_idle), CheckoutState::InUse);
+            assert_eq!(state(7 * DAY + 1, max_idle), CheckoutState::Idle);
+        }
+    }
+
+    #[test]
     fn unknown_checkouts_and_unused_entries_expire() {
         let entries = [
             entry("lost", 10, NOW - 40 * DAY),
@@ -1811,7 +1872,7 @@ mod tests {
         let old_time = filetime::FileTime::from_unix_time((NOW - 2 * DAY) as i64, 0);
         filetime::set_file_mtime(&reg_file, old_time).unwrap();
 
-        let mut cache = LiveCheckoutsCache::new(&store);
+        let mut cache = LiveCheckoutsCache::new(&store, None);
         // 初始 2 天前构建：低磁盘模式下（6 小时窗口）不保护
         assert!(!cache.is_protected("e-prev", NOW, true));
         assert!(!cache.is_protected("e-base", NOW, true));

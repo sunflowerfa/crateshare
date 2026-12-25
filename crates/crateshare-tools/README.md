@@ -193,8 +193,9 @@ It marks as used the entries it restores and, when it starts, those its
 build directory uses. `cargo crateshare gc` keeps:
 
 - the entries of the build directories in use: those that exist on the
-  volume they were registered on and built in the last week, and, for a
-  month after they last built, those whose state cannot be told (a volume
+  volume they were registered on and built in the last week, or within
+  `crateshare.max-idle` when that is shorter (`gc` empties them after it),
+  and, for a month after they last built, those whose state cannot be told (a volume
   that is not mounted, another volume at the same path, an error reading
   it);
 - the entries stored or restored in the last ten minutes, which builds may
@@ -233,7 +234,8 @@ Windows, where volumes are not numbered: when its checkout is still there).
 `gc` removes the entries only removed build directories used, the versions
 edits went through, and those no build directory uses that nothing used for
 a month, that only their checkout can restore, or above `max-unused`;
-then, above the size limit, the least recently used of the others. What it keeps is not
+then, above the size limit, the others: programs first, then the least
+recently used. What it keeps is not
 removed, with a warning when that alone is above the limit. Right before
 removing an entry it checks again that no build holds its unit and that it
 was not used meanwhile; a build that starts using it after that check

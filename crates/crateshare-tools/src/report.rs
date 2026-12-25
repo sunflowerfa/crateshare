@@ -119,8 +119,8 @@ fn find_build_dir() -> Result<PathBuf> {
 }
 
 /// Prints the size of the store in `dir` and of each build directory
-/// registered in it.
-pub fn usage(dir: &Path) -> Result<()> {
+/// registered in it; `max_idle` is `crateshare.max-idle`.
+pub fn usage(dir: &Path, max_idle: Option<u64>) -> Result<()> {
     let store = Store::open(dir).map_err(|e| format!("cannot open the store: {e}"))?;
     println!("store {}: {}", dir.display(), measure(&store));
     let Some(mut registered) = store.checkouts() else {
@@ -134,7 +134,7 @@ pub fn usage(dir: &Path) -> Result<()> {
         "state", "build dir", "restored", "incremental", "checkout, last build"
     );
     for (_, used) in &registered {
-        let state = checkout_state(used, store.root(), now);
+        let state = checkout_state(used, store.root(), now, max_idle);
         let build = Path::new(&used.build_dir);
         let label = match state {
             CheckoutState::InUse => "in use",
